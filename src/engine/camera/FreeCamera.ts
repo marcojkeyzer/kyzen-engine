@@ -11,12 +11,16 @@ export class FreeCamera {
   private readonly startPos: THREE.Vector3;
   private readonly startPitch: number;
   private readonly startYaw: number;
+  private readonly startSpeed: number;
 
   private yaw = 0;
   private pitch = -0.46;
   private lastX = 0;
   private lastY = 0;
   private dragging = false;
+  private speed = 16;
+  private static readonly minSpeed = 1;
+  private static readonly maxSpeed = 500;
 
   constructor(
     readonly camera: THREE.PerspectiveCamera,
@@ -26,42 +30,48 @@ export class FreeCamera {
     this.startPos = camera.position.clone();
     this.startPitch = this.pitch;
     this.startYaw = this.yaw;
+    this.startSpeed = this.speed;
     this.applyOrientation();
     this.bind();
+  }
+
+  /** Read the current fly speed (so the UI can display it). */
+  getSpeed(): number {
+    return this.speed;
   }
 
   /** Reset camera to its starting pose. */
   reset(): void {
     this.pitch = this.startPitch;
     this.yaw = this.startYaw;
+    this.speed = this.startSpeed;
     this.camera.position.copy(this.startPos);
     this.applyOrientation();
   }
 
   /** Advance movement by frame delta (seconds). */
   update(delta: number): void {
-    const sprint = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
-    const speed = sprint ? 60 : 16;
-
+    // Fly along the actual view direction (including pitch), not just the ground plane.
     const fwd = new THREE.Vector3();
-    this.camera.getWorldDirection(fwd);
-    fwd.y = 0;
-    fwd.normalize();
+    this.camera.getWorldDirection(fwd); // normalized 3D view direction
     const right = new THREE.Vector3().crossVectors(fwd, this.camera.up).normalize();
 
+    const forward = (this.keys.has('KeyW') || this.keys.has('ArrowUp') ? 1 : 0) -
+                    (this.keys.has('KeyS') || this.keys.has('ArrowDown') ? 1 : 0);
+    const strafe = (this.keys.has('KeyD') || this.keys.has('ArrowRight') ? 1 : 0) -
+                   (this.keys.has('KeyA') || this.keys.has('ArrowLeft') ? 1 : 0);
+    const vertical = (this.keys.has('Space') ? 1 : 0) -
+                     (this.keys.has('ControlLeft') || this.keys.has('ControlRight') ? 1 : 0);
+
     const move = new THREE.Vector3();
-    if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) move.add(fwd);
-    if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) move.sub(fwd);
-    if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) move.add(right);
-    if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) move.sub(right);
-    if (this.keys.has('Space')) move.y += 1;
-    if (this.keys.has('ControlLeft') || this.keys.has('ControlRight')) move.y -= 1;
+    move.addScaledVector(fwd, forward);
+    move.addScaledVector(right, strafe);
+    move.y += vertical;
 
     if (move.lengthSq() > 0) {
-      // Normalize horizontal movement so diagonal isn't faster; keep Y as-is.
-      move.y = 0;
-      if (move.lengthSq() > 0) move.normalize();
-      move.y = (this.keys.has('Space') ? 1 : 0) - (this.keys.has('ControlLeft') || this.keys.has('ControlRight') ? 1 : 0);
+      move.normalize();
+      const sprint = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
+      const speed = this.speed * (sprint ? 3 : 1);
       this.camera.position.addScaledVector(move, speed * delta);
     }
   }
@@ -105,11 +115,17 @@ export class FreeCamera {
     };
     const onKeyUp = (e: KeyboardEvent) => this.keys.delete(e.code);
     const onBlur = () => this.keys.clear();
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 1.25 : 0.8;
+      this.speed = Math.min(FreeCamera.maxSpeed, Math.max(FreeCamera.minSpeed, this.speed * factor));
+    };
 
     this.dom.addEventListener('mousedown', onDown);
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
     this.dom.addEventListener('contextmenu', (e) => e.preventDefault());
+    this.dom.addEventListener('wheel', onWheel, { passive: false });
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
     window.addEventListener('blur', onBlur);

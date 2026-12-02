@@ -17,6 +17,7 @@ export class SettingsPanel {
   private readonly body: HTMLElement;
   private readonly toggle: HTMLButtonElement;
   private readonly fpsValue: HTMLSpanElement;
+  private readonly speedValue: HTMLSpanElement;
 
   constructor(private readonly settings: Settings) {
     this.el = document.createElement('div');
@@ -41,23 +42,33 @@ export class SettingsPanel {
     this.body = document.createElement('div');
     this.body.className = 'kyzen-settings-body';
 
-    // FPS readout.
-    const fpsRow = document.createElement('div');
-    fpsRow.className = 'kyzen-fps-row';
+    // FPS + fly speed readout.
+    const statsRow = document.createElement('div');
+    statsRow.className = 'kyzen-stats-row';
+
     const fpsLabel = document.createElement('span');
     fpsLabel.textContent = 'FPS';
     this.fpsValue = document.createElement('span');
-    this.fpsValue.className = 'kyzen-fps-value';
+    this.fpsValue.className = 'kyzen-stat';
     this.fpsValue.textContent = '—';
-    fpsRow.appendChild(fpsLabel);
-    fpsRow.appendChild(this.fpsValue);
-    this.body.appendChild(fpsRow);
+    statsRow.appendChild(fpsLabel);
+    statsRow.appendChild(this.fpsValue);
+
+    const speedLabel = document.createElement('span');
+    speedLabel.textContent = 'Speed';
+    this.speedValue = document.createElement('span');
+    this.speedValue.className = 'kyzen-stat';
+    this.speedValue.textContent = '—';
+    statsRow.appendChild(speedLabel);
+    statsRow.appendChild(this.speedValue);
+
+    this.body.appendChild(statsRow);
 
     // Controls hint (moved out of the bottom-left so it doesn't overlay UI).
     const hint = document.createElement('div');
     hint.className = 'kyzen-hint';
     hint.innerHTML =
-      '<b>Controls:</b> Drag to look · WASD move · Space/Ctrl up/down · Shift sprint';
+      '<b>Controls:</b> Drag to look · WASD fly · Space/Ctrl up/down · Shift sprint · Scroll = speed';
     this.body.appendChild(hint);
 
     for (const def of settings.defs) {
@@ -70,6 +81,11 @@ export class SettingsPanel {
   /** Update the FPS readout (call once per frame). */
   setFps(fps: number): void {
     this.fpsValue.textContent = fps.toFixed(0);
+  }
+
+  /** Update the fly-speed readout (call when speed changes). */
+  setSpeed(speed: number): void {
+    this.speedValue.textContent = speed.toFixed(0);
   }
 
   private toggleCollapsed(): void {

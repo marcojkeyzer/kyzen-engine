@@ -73,12 +73,13 @@ const engine = new Engine(
     cam.update(delta);
     terrain.update(renderer.camera);
 
-    // Update FPS readout ~4x/sec.
+    // Update FPS + speed readouts ~4x/sec.
     fpsAccum += delta;
     fpsFrames++;
     const now = performance.now();
     if (now - lastFpsUpdate >= 250) {
       panel.setFps(fpsAccum > 0 ? fpsFrames / fpsAccum : 0);
+      panel.setSpeed(cam.getSpeed());
       fpsAccum = 0;
       fpsFrames = 0;
       lastFpsUpdate = now;
