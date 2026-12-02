@@ -46,12 +46,18 @@ Snapping/grid-geomorphing reduced but could not remove that, since it's inherent
 camera-centered window. **World-anchored chunks remove it by construction.** (A naive clipmap also
 bundles all LOD resolution changes into a few big transitions; chunks distribute them per-chunk.)
 
-**Seam handling (DONE):** adjacent LOD bands have different vertex spacings, so along their shared
-boundary the fine chunk's dense edges meet the coarse chunk's sparse edges → T-junction cracks
-(visible as "rings of gaps" at band boundaries). Fixed with **skirts**: boundary vertices facing a
-different-LOD chunk (or the render edge) are displaced DOWN in the vertex shader (a per-vertex
-`aSkirt` attribute) to seal the cracks. Internal same-LOD edges stay un-skirted so chunks within a
-band remain perfectly seamless. Skirt depth is a live UI setting (`Seam skirt`).
+**Seam handling (DONE, two complementary fixes):**
+1. **Boundary snapping:** a finer chunk's boundary row that faces a coarser neighbor is snapped onto
+the coarser grid at build time, so both sides share coincident vertices along the whole seam → no
+T-junction cracks.
+2. **Coarse-edge skirt:** at a band boundary, the fine and coarse chunks of *different sizes* overlap
+by design (variable-size chunk LOD can't tile a curved boundary without overlap). The coarse chunk's
+inner edges are displaced DOWN in the shader (per-vertex `aSkirt`) so they can't poke up through the
+fine surface — removing the visible "ring" at the overlap. Depth is a live UI setting (`Seam skirt`).
+
+Known limit: because variable-size chunks inherently overlap at LOD boundaries, this is a mitigation,
+not perfection. A fully airtight alternative is unified-size chunks or quadtree-block LOD (no overlap
+by construction); that's a larger rewrite left as an option if seams remain.
 
 **Remaining refinement (logged, not yet done):** when a chunk crosses an LOD-band boundary it
 regenerates at a new density — a small discrete "pop" (now crack-free thanks to skirts). Future:

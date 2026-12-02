@@ -68,9 +68,10 @@ const VERTEX_GLSL = /* glsl */ `
   ${NOISE_GLSL}
 
   void main(){
-    // position.xz are world-space coords (baked at merge time, y=0).
-    // Boundary vertices facing a different-LOD chunk are skirted DOWN under the
-    // neighbor surface to seal T-junction cracks (D1 seam fix).
+    // position.xz are world-space coords (baked at merge time, y=0). Boundary
+    // rows are snapped onto the coarser neighbor's grid at build time (no
+    // T-junctions), and coarse edges facing a finer band are skirted DOWN so they
+    // can't poke up through the fine surface at the band overlap (D1 seam fix).
     vec3 wpos = vec3(position.x, height(position.xz) * uAmplitude - aSkirt * uSkirt, position.z);
     vWorld = wpos;
     gl_Position = projectionMatrix * modelViewMatrix * vec4(wpos, 1.0);
@@ -178,7 +179,6 @@ export class Terrain {
       const template = new THREE.PlaneGeometry(lod.edge, lod.edge, lod.cells, lod.cells);
       template.rotateX(-Math.PI / 2);
       template.translate(lod.edge / 2, 0, lod.edge / 2);
-      // 1 on perimeter vertices facing a different-LOD chunk -> skirted in shader.
       template.setAttribute(
         'aSkirt',
         new THREE.BufferAttribute(new Float32Array(template.attributes.position.count), 1),
@@ -298,8 +298,9 @@ export class Terrain {
         const d = Math.max(Math.abs(cx - camX), Math.abs(cz - camZ));
         if (d >= r0 && d < r1) {
           const g = lm.template.clone();
-          g.translate(i * e, 0, j * e);
-          this.markSkirts(g, e, i, j, camX, camZ, r0, r1);
+          this.adaptBoundary(g, lod.spacing, lod.edge, i, j, camX, camZ, r1);
+          this.markFinerSkirt(g, lod.edge, i, j, camX, camZ, r0);
+          g.translate(i * lod.edge, 0, j * lod.edge);
           pieces.push(g);
         }
       }
@@ -316,11 +317,59 @@ export class Terrain {
   }
 
   /**
-   * Set aSkirt=1 on perimeter vertices of `geo` (a chunk at cell i,j) that face
-   * a neighbor in a DIFFERENT LOD band (or the far edge). Internal same-LOD
-   * edges stay un-skirted so chunks within a band remain perfectly seamless.
+   * Boundary snapping (D1 seam fix). `geo` is a chunk at cell (i,j) with spacing
+   * `s` and local xz in [0, edge]. For each edge whose neighbor lives in a COARSER
+   * band (spacing 2*s), snap this chunk's boundary-row vertices onto that neighbor's
+   * grid. Both sides then share coincident vertices along the whole seam -> no
+   * T-junctions, no cracks. (The finer side does the adapting. Edges facing a
+   * finer/same band are left untouched — the finer chunk adapts to us instead.)
    */
-  private markSkirts(
+  private adaptBoundary(
+    geo: THREE.BufferGeometry,
+    s: number,
+    edge: number,
+    i: number,
+    j: number,
+    camX: number,
+    camZ: number,
+    r1: number,
+  ): void {
+    // Neighbor is coarser iff its center lies beyond this band's outer radius.
+    const coarser = (ni: number, nj: number) => {
+      const cx = (ni + 0.5) * edge;
+      const cz = (nj + 0.5) * edge;
+      const d = Math.max(Math.abs(cx - camX), Math.abs(cz - camZ));
+      return d >= r1;
+    };
+    const snapW = coarser(i - 1, j);
+    const snapE = coarser(i + 1, j);
+    const snapS = coarser(i, j - 1);
+    const snapN = coarser(i, j + 1);
+    if (!snapW && !snapE && !snapS && !snapN) return;
+
+    const pos = geo.attributes.position as THREE.BufferAttribute;
+    const step = 2 * s;
+    const eps = 1e-3;
+    for (let k = 0; k < pos.count; k++) {
+      const x = pos.getX(k);
+      const z = pos.getZ(k);
+      const onW = x < eps;
+      const onE = x > edge - eps;
+      const onS = z < eps;
+      const onN = z > edge - eps;
+      if ((onW && snapW) || (onE && snapE)) pos.setZ(k, Math.round(z / step) * step);
+      if ((onS && snapS) || (onN && snapN)) pos.setX(k, Math.round(x / step) * step);
+    }
+    pos.needsUpdate = true;
+  }
+
+  /**
+   * Coarse-band seam skirt: mark the perimeter edges that face a FINER band with
+   * aSkirt so those edges dip below the fine surface in the shader. Prevents the
+   * coarse chunk from poking up through the fine surface at the band overlap
+   * (the visible "ring"). Complements boundary snapping.
+   */
+  private markFinerSkirt(
     geo: THREE.BufferGeometry,
     edge: number,
     i: number,
@@ -328,21 +377,20 @@ export class Terrain {
     camX: number,
     camZ: number,
     r0: number,
-    r1: number,
   ): void {
-    const sameBand = (ni: number, nj: number) => {
+    const finer = (ni: number, nj: number) => {
       const cx = (ni + 0.5) * edge;
       const cz = (nj + 0.5) * edge;
       const d = Math.max(Math.abs(cx - camX), Math.abs(cz - camZ));
-      return d >= r0 && d < r1;
+      return d < r0;
     };
-    const skirt = {
-      w: !sameBand(i - 1, j),
-      e: !sameBand(i + 1, j),
-      s: !sameBand(i, j - 1),
-      n: !sameBand(i, j + 1),
+    const sk = {
+      w: finer(i - 1, j),
+      e: finer(i + 1, j),
+      s: finer(i, j - 1),
+      n: finer(i, j + 1),
     };
-    if (!skirt.w && !skirt.e && !skirt.s && !skirt.n) return;
+    if (!sk.w && !sk.e && !sk.s && !sk.n) return;
 
     const pos = geo.attributes.position as THREE.BufferAttribute;
     const a = geo.attributes.aSkirt as THREE.BufferAttribute;
@@ -354,9 +402,7 @@ export class Terrain {
       const onE = x > edge - eps;
       const onS = z < eps;
       const onN = z > edge - eps;
-      if ((onW && skirt.w) || (onE && skirt.e) || (onS && skirt.s) || (onN && skirt.n)) {
-        a.setX(k, 1);
-      }
+      if ((onW && sk.w) || (onE && sk.e) || (onS && sk.s) || (onN && sk.n)) a.setX(k, 1);
     }
     a.needsUpdate = true;
   }
