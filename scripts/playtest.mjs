@@ -28,6 +28,9 @@ const server = spawn(
   { stdio: 'ignore' },
 );
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const cp = (m) => process.stdout.write(`[ck] ${m}\n`);
+const withTimeout = (p, ms, tag) =>
+  Promise.race([p, sleep(ms).then(() => { throw new Error(`TIMEOUT ${tag}`); }) ]);
 
 // Read back the rendered canvas and compute coarse statistics (works because
 // preserveDrawingBuffer is enabled). Runs inside the page.
@@ -90,9 +93,12 @@ async function run() {
   });
   page.on('pageerror', (e) => errors.push(`[pageerror] ${e.message}`));
 
-  await page.goto(`http://localhost:${PORT}/`, { waitUntil: 'networkidle0', timeout: 30000 });
-  await page.waitForSelector('canvas', { timeout: 15000 });
+  cp('goto');
+  await withTimeout(page.goto(`http://localhost:${PORT}/`, { waitUntil: 'networkidle0', timeout: 20000 }), 25000, 'goto');
+  cp('wait canvas');
+  await withTimeout(page.waitForSelector('canvas', { timeout: 15000 }), 20000, 'canvas');
   await sleep(1200);
+  cp('booted');
 
   const glInfo = await page.evaluate(() => {
     const c = document.querySelector('canvas');
@@ -100,10 +106,12 @@ async function run() {
     return gl ? gl.getParameter(gl.VERSION) : 'NO WEBGL';
   });
   logs.push(`WebGL: ${glInfo}`);
+  const dbg = await page.evaluate(() => JSON.stringify(window.__kyzen.terrain.group.userData));
+  logs.push(`Chunk counts per LOD: ${dbg}`);
 
-  // Snapshot with pixel stats.
+  // Snapshot with pixel stats (read via getImageData — CDP screenshots crash
+  // SwiftShader under the heavy instanced scene).
   const snap = async (label) => {
-    await page.screenshot({ path: `${SHOTS}${label}.png` });
     const s = await page.evaluate(ANALYZE);
     stats.push(`  ${label.padEnd(18)} ${JSON.stringify(s)}`);
   };
@@ -135,28 +143,31 @@ async function run() {
   await snap('1_initial');
   stats.push('');
 
-  // Pan (right-drag) and tilt, then snap again.
-  async function drag(from, to, button = 'right') {
-    await page.mouse.move(from[0], from[1]);
-    await page.mouse.down({ button });
-    const steps = 20;
-    for (let i = 1; i <= steps; i++) {
-      await page.mouse.move(
-        from[0] + ((to[0] - from[0]) * i) / steps,
-        from[1] + ((to[1] - from[1]) * i) / steps,
-      );
-      await sleep(16);
-    }
-    await page.mouse.up({ button });
-    await sleep(350);
+  // Free camera: move forward with W, then strafe left with A.
+  async function hold(key, ms) {
+    await page.keyboard.down(key);
+    await sleep(ms);
+    await page.keyboard.up(key);
+    await sleep(250);
   }
-
-  await drag([640, 360], [860, 360]);
-  await snap('2_after_pan');
+  cp('move w');
+  await withTimeout(hold('w', 700), 7000, 'move-w');
+  await snap('2_moved_forward');
   stats.push('');
 
-  await drag([640, 360], [640, 260], 'left');
-  await snap('3_after_tilt');
+  // Reset button should restore the initial pose -> stats should match shot 1.
+  cp('reset click');
+  await withTimeout(page.click('.kyzen-reset'), 8000, 'reset-click');
+  await sleep(400);
+  const resetPos = await page.evaluate(() => {
+    const p = window.__kyzen.cam.camera.position;
+    return p.x.toFixed(1) + ',' + p.y.toFixed(1) + ',' + p.z.toFixed(1);
+  });
+  logs.push(`Camera pos after reset: ${resetPos}`);
+  await snap('3_after_reset');
+  const init = stats.find((s) => s.includes('1_initial'))?.match(/\{.*\}/)?.[0];
+  const reset = stats.find((s) => s.includes('5_after_reset'))?.match(/\{.*\}/)?.[0];
+  logs.push(`Reset matches initial? ${init === reset ? 'YES' : 'NO'}`);
 
   const sliderNames = await page.evaluate(() =>
     Array.from(document.querySelectorAll('.kyzen-settings-row')).map((r) => ({

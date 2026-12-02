@@ -32,8 +32,12 @@ npm run preview   # serve the production build
 ```
 
 You should see procedurally generated rolling terrain with grass, stretching to a fogged
-horizon (nothing is distance-culled). Use the **Settings** panel (top-right) to live-tweak
-terrain height, feature scale, render range, foliage, and fog. Drag to orbit.
+horizon (nothing is distance-culled, and the LOD chunk grid is world-anchored so it stays
+stable as you move). Use the **Settings** panel (top-right) to live-tweak terrain height,
+feature scale, render range, foliage, and fog.
+
+Controls: **drag to look**, **WASD/arrows** to move, **Space/Ctrl** up/down, **Shift** sprint,
+and the **Reset camera** button (top-left).
 
 See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the full architectural decisions log.
 

@@ -1,29 +1,35 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import type { Settings } from '../settings/Settings';
 
 /**
- * Procedural terrain via a camera-centered clipmap (D1 + D2).
+ * Procedural terrain as a WORLD-ANCHORED LOD chunk grid (D1 + D2).
  *
- * Concentric square rings around the camera. Each ring has a coarser vertex
- * spacing than the one inside it, and every ring extends to a far horizon with
- * NO distance culling. All heights are a function of world XZ, so adjacent rings
- * agree at coincident vertices (no cracks) and the terrain stays pinned in world
- * space while the "window" follows the camera.
+ * The world is divided into square chunks locked to a fixed world grid. Each
+ * chunk's LOD (vertex density) is chosen by its distance from the camera.
+ * Because chunks are world-anchored, a given world point ALWAYS renders at the
+ * same resolution and height regardless of camera position — no camera-centered
+ * sliding, no "pull up/down" as you move (unlike a naive moving clipmap).
  *
- * Texturing is fully procedural (D2): slope-based grass/rock + world-space noise
- * for foliage detail. This is Milestone 1; the SSDM-style screen-space foliage
- * geometry is Milestone 2.
+ * All chunks of a LOD band are merged into ONE BufferGeometry (one draw call per
+ * band), keeping draw-call count tiny despite thousands of chunks. Chunk world
+ * xz is baked into vertex positions at merge time; heights are computed per-
+ * vertex in the shader so settings changes apply live. Nothing is culled —
+ * bands extend to the horizon (~8 km) and get coarser with range.
+ *
+ * Texturing is fully procedural (D2). Milestone 2 adds SSDM-style foliage.
  */
 
-// Ring definitions: { inner, outer, spacing, cellsAcross }.
-// cellsAcross covers the FULL square (2*outer/spacing); the inner square is
-// collapsed to the inner boundary in the vertex shader, forming an annulus.
-const BASE_RINGS = [
-  { outer: 32,  spacing: 2,  inner: 0 },     // 0 .. 32 m       (tight/dense)
-  { outer: 128,  spacing: 4,  inner: 32 },   // 32 .. 128 m
-  { outer: 512,  spacing: 8,  inner: 128 },  // 128 .. 512 m
-  { outer: 2048, spacing: 16, inner: 512 },  // 512 .. 2048 m
-  { outer: 8192, spacing: 32, inner: 2048 }, // 2048 .. 8192 m (far/coarse)
+// LOD bands. radius = outer edge of band (metres); band i covers
+// [radius of band i-1, radius of band i]. spacing * cells = edge, all powers of
+// two so vertices align across the whole world grid (no cracks between chunks).
+const LODS = [
+  { spacing: 2, edge: 32, cells: 16, radius: 256 },   // high-poly near
+  { spacing: 4, edge: 64, cells: 16, radius: 512 },
+  { spacing: 8, edge: 128, cells: 16, radius: 1024 },
+  { spacing: 16, edge: 256, cells: 16, radius: 2048 },
+  { spacing: 32, edge: 512, cells: 16, radius: 4096 },
+  { spacing: 64, edge: 1024, cells: 16, radius: 8192 }, // coarse horizon
 ];
 
 /** Shared GLSL: value noise + fBm + height field. Injected into both stages. */
@@ -54,26 +60,13 @@ const VERTEX_GLSL = /* glsl */ `
   uniform float uAmplitude;
   uniform float uFeatureScale;
   uniform float uDetailAmount;
-  uniform vec3 uCam;
-  uniform float uInner;
-  uniform float uOuter;
-  uniform float uSkirt;
   varying vec3 vWorld;
 
   ${NOISE_GLSL}
 
   void main(){
-    vec2 gp = position.xy * 2.0;          // cell coord in [-1,1]
-    vec2 p = gp * uOuter;                 // world-space offset
-    float m = max(abs(p.x), abs(p.y));
-    float y = height(vec2(uCam.x + p.x, uCam.z + p.y)) * uAmplitude;
-    if (m < uInner){
-      // Collapse inner square -> annulus, and tuck under the inner ring so the
-      // overlapping seam doesn't z-fight (D1 cleanup).
-      p *= uInner / max(m, 1e-5);
-      y -= uSkirt;
-    }
-    vec3 wpos = vec3(uCam.x + p.x, y, uCam.z + p.y);
+    // position.xz are world-space Chunky coords (baked at merge time, y=0).
+    vec3 wpos = vec3(position.x, height(position.xz) * uAmplitude, position.z);
     vWorld = wpos;
     gl_Position = projectionMatrix * modelViewMatrix * vec4(wpos, 1.0);
   }
@@ -153,101 +146,134 @@ const FRAGMENT_GLSL = /* glsl */ `
   }
 `;
 
+interface LodMesh {
+  mesh: THREE.Mesh;
+  template: THREE.BufferGeometry;
+  lod: (typeof LODS)[number];
+}
+
 export class Terrain {
   readonly group = new THREE.Group();
   readonly fogColor = new THREE.Color(0xbcd2e6);
 
-  private rings: { mesh: THREE.Mesh; outer: number; inner: number }[] = [];
+  private readonly lodMeshes: LodMesh[] = [];
+  private readonly material: THREE.ShaderMaterial;
   private readonly cam = new THREE.Vector3();
   private readonly lightDir = new THREE.Vector3(0.6, 0.9, 0.35).normalize();
   private range = 1;
-  private s0 = BASE_RINGS[0].spacing; // finest grid step (snap unit)
+  private snapX = 0;
+  private snapZ = 0;
 
   constructor(private readonly settings: Settings) {
-    this.build();
-  }
-
-  /** Update the clipmap window + live settings. Call every frame. */
-  update(camera: THREE.Camera): void {
-    this.maybeRebuild();
-    // Snap the ring window to the finest grid step so the piecewise-linear
-    // approximation stays locked to a world grid (no "slosh" while panning).
-    const s0 = this.s0;
-    this.cam.set(
-      Math.round(camera.position.x / s0) * s0,
-      0,
-      Math.round(camera.position.z / s0) * s0,
-    );
-    const s = this.settings;
-    for (const ring of this.rings) {
-      const u = (ring.mesh.material as THREE.ShaderMaterial).uniforms;
-      u.uCam.value.set(this.cam.x, 0, this.cam.z);
-      u.uAmplitude.value = s.get('terrainAmplitude', 7);
-      u.uFeatureScale.value = s.get('featureScale', 1.6);
-      u.uDetailAmount.value = s.get('detailAmount', 0.9);
-      u.uGrassAmount.value = s.get('grassAmount', 0.85);
-      u.uGrassDensity.value = s.get('grassDensity', 24);
-      u.uBump.value = s.get('bumpStrength', 1.1);
-      u.uFogDensity.value = s.get('fogDensity', 0.0025);
-    }
-  }
-
-  /** Rebuild ring geometry if the "terrain range" setting changed. */
-  private maybeRebuild(): void {
-    const next = this.settings.get('terrainRange', 1);
-    if (next !== this.range) {
-      this.range = next;
-      this.clear();
-      this.build();
-    }
-  }
-
-  private build(): void {
-    for (const def of BASE_RINGS) {
-      const outer = def.outer * this.range;
-      const inner = def.inner * this.range;
-      const spacing = def.spacing * this.range;
-      const cells = Math.round((2 * outer) / spacing);
-
-      const geometry = new THREE.PlaneGeometry(1, 1, cells, cells);
-      const material = new THREE.ShaderMaterial({
-        vertexShader: VERTEX_GLSL,
-        fragmentShader: FRAGMENT_GLSL,
-        side: THREE.DoubleSide,
-        uniforms: {
-          uAmplitude: { value: this.settings.get('terrainAmplitude', 7) },
-          uFeatureScale: { value: this.settings.get('featureScale', 1.6) },
-          uDetailAmount: { value: this.settings.get('detailAmount', 0.9) },
-          uCam: { value: new THREE.Vector3() },
-          uInner: { value: inner },
-          uOuter: { value: outer },
-          uSkirt: { value: Math.max(def.spacing, 0.25) * this.range * 0.5 },
-          uGrassAmount: { value: this.settings.get('grassAmount', 0.85) },
-          uGrassDensity: { value: this.settings.get('grassDensity', 24) },
-          uBump: { value: this.settings.get('bumpStrength', 1.1) },
-          uFogDensity: { value: this.settings.get('fogDensity', 0.0025) },
-          uGrassColor: { value: new THREE.Color(0x6fae4a) },
-          uGrassColor2: { value: new THREE.Color(0x3d7a34) },
-          uDirtColor: { value: new THREE.Color(0x6b5638) },
-          uRockColor: { value: new THREE.Color(0x7d8088) },
-          uFogColor: { value: this.fogColor },
-          uLightDir: { value: this.lightDir },
-        },
-      });
-
-      const mesh = new THREE.Mesh(geometry, material);
-      mesh.frustumCulled = false; // these are camera-centered; avoid dropping rings
+    this.material = this.buildMaterial();
+    LODS.forEach((lod) => {
+      const template = new THREE.PlaneGeometry(lod.edge, lod.edge, lod.cells, lod.cells);
+      template.rotateX(-Math.PI / 2);
+      template.translate(lod.edge / 2, 0, lod.edge / 2);
+      const mesh = new THREE.Mesh(new THREE.BufferGeometry(), this.material);
+      mesh.frustumCulled = false;
       this.group.add(mesh);
-      this.rings.push({ mesh, outer, inner });
-    }
+      this.lodMeshes.push({ mesh, template, lod });
+    });
   }
 
-  private clear(): void {
-    for (const ring of this.rings) {
-      this.group.remove(ring.mesh);
-      ring.mesh.geometry.dispose();
-      (ring.mesh.material as THREE.Material).dispose();
+  /** Update chunk placement + live settings. Call every frame. */
+  update(camera: THREE.Camera): void {
+    this.cam.copy(camera.position);
+
+    // Rebuild chunks only when the snapped camera crosses a 32m world step, so
+    // the chunk grid is stable between steps (no per-frame churn / sliding).
+    const snap = 32;
+    const sx = Math.round(this.cam.x / snap) * snap;
+    const sz = Math.round(this.cam.z / snap) * snap;
+    const range = this.settings.get('terrainRange', 1);
+    if (sx !== this.snapX || sz !== this.snapZ || range !== this.range) {
+      this.snapX = sx;
+      this.snapZ = sz;
+      this.range = range;
+      this.rebuild(sx, sz);
     }
-    this.rings = [];
+
+    const s = this.settings;
+    const u = this.material.uniforms;
+    u.uCam.value.copy(this.cam);
+    u.uAmplitude.value = s.get('terrainAmplitude', 7);
+    u.uFeatureScale.value = s.get('featureScale', 1.6);
+    u.uDetailAmount.value = s.get('detailAmount', 0.9);
+    u.uGrassAmount.value = s.get('grassAmount', 0.85);
+    u.uGrassDensity.value = s.get('grassDensity', 24);
+    u.uBump.value = s.get('bumpStrength', 1.1);
+    u.uFogDensity.value = s.get('fogDensity', 0.0025);
+  }
+
+  private buildMaterial(): THREE.ShaderMaterial {
+    return new THREE.ShaderMaterial({
+      vertexShader: VERTEX_GLSL,
+      fragmentShader: FRAGMENT_GLSL,
+      side: THREE.DoubleSide,
+      uniforms: {
+        uAmplitude: { value: 7 },
+        uFeatureScale: { value: 1.6 },
+        uDetailAmount: { value: 0.9 },
+        uCam: { value: new THREE.Vector3() },
+        uGrassAmount: { value: 0.85 },
+        uGrassDensity: { value: 24 },
+        uBump: { value: 1.1 },
+        uFogDensity: { value: 0.0025 },
+        uGrassColor: { value: new THREE.Color(0x6fae4a) },
+        uGrassColor2: { value: new THREE.Color(0x3d7a34) },
+        uDirtColor: { value: new THREE.Color(0x6b5638) },
+        uRockColor: { value: new THREE.Color(0x7d8088) },
+        uFogColor: { value: this.fogColor },
+        uLightDir: { value: this.lightDir },
+      },
+    });
+  }
+
+  private rebuild(camX: number, camZ: number): void {
+    const range = this.range;
+    LODS.forEach((lod, li) => {
+      const lm = this.lodMeshes[li];
+      const e = lod.edge;
+      const r1 = lod.radius * range;
+      const r0 = li === 0 ? 0 : LODS[li - 1].radius * range;
+
+      const iMin = Math.floor((camX - r1) / e);
+      const iMax = Math.floor((camX + r1) / e);
+      const jMin = Math.floor((camZ - r1) / e);
+      const jMax = Math.floor((camZ + r1) / e);
+
+      const pieces: THREE.BufferGeometry[] = [];
+      for (let i = iMin; i <= iMax; i++) {
+        for (let j = jMin; j <= jMax; j++) {
+          const cx = (i + 0.5) * e;
+          const cz = (j + 0.5) * e;
+          const d = Math.max(Math.abs(cx - camX), Math.abs(cz - camZ));
+          if (d >= r0 && d < r1) {
+            const g = lm.template.clone();
+            g.translate(i * e, 0, j * e);
+            pieces.push(g);
+          }
+        }
+      }
+
+      const merged = pieces.length ? mergeGeometries(pieces, false) : null;
+      lm.mesh.geometry.dispose();
+      lm.mesh.geometry = merged ?? new THREE.BufferGeometry();
+    });
+
+    // Debug: expose instance counts for the playtest harness.
+    (this.group as unknown as { userData: { [k: string]: number } }).userData = Object.fromEntries(
+      LODS.map((_, i) => [String(i), this.lodMeshes[i].mesh.geometry.attributes.position?.count ?? 0]),
+    );
+  }
+
+  dispose(): void {
+    for (const lm of this.lodMeshes) {
+      this.group.remove(lm.mesh);
+      lm.mesh.geometry.dispose();
+      lm.template.dispose();
+    }
+    this.material.dispose();
   }
 }

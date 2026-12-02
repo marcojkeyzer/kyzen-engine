@@ -1,5 +1,4 @@
 import * as THREE from 'three';
-import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import type { Renderer } from '../Renderer';
 
 /**
@@ -18,7 +17,6 @@ export class ThreeRenderer implements Renderer {
   readonly camera: THREE.PerspectiveCamera;
 
   private readonly renderer: THREE.WebGLRenderer;
-  private readonly controls: OrbitControls;
 
   constructor(container: HTMLElement) {
     this.renderer = new THREE.WebGLRenderer({
@@ -36,11 +34,9 @@ export class ThreeRenderer implements Renderer {
     this.scene.background = new THREE.Color(0xbcd2e6);
 
     this.camera = new THREE.PerspectiveCamera(60, 1, 0.5, 40000);
-    this.camera.position.set(0, 30, 40);
-
-    this.controls = new OrbitControls(this.camera, this.domElement);
-    this.controls.enableDamping = true;
-    this.controls.maxPolarAngle = Math.PI / 2.05; // don't go under the terrain
+    // Free-fly camera starts its pose; the FreeCamera controller drives this object.
+    this.camera.position.set(0, 20, 40);
+    this.camera.lookAt(0, 0, 0);
 
     const size = container.getBoundingClientRect();
     this.resize(size.width, size.height);
@@ -54,12 +50,10 @@ export class ThreeRenderer implements Renderer {
 
   /** @inheritdoc */
   render(): void {
-    this.controls.update();
     this.renderer.render(this.scene, this.camera);
   }
 
   dispose(): void {
-    this.controls.dispose();
     this.scene.traverse((obj) => {
       if (obj instanceof THREE.Mesh) {
         obj.geometry.dispose();

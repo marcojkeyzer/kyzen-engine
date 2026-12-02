@@ -32,20 +32,23 @@ Distance culling is the enemy of that. We pay the cost of drawing far geometry b
 *proportionally fewer triangles*, keeping total triangle/vertex count bounded and
 predictable while never creating visible "empty" distance.
 
-**Implementation:** a **camera-centered clipmap** of concentric square rings, each
-coarser than the last:
-- Ring N spans `[inner_N, outer_N]` meters at vertex spacing `s_N`.
-- `s_{N+1} = 2·s_N`; inner boundary of ring `N+1` = outer boundary of ring `N`.
-- All heights are a function of **world XZ** (`height(worldXZ)`), so adjacent rings
-  agree at coincident vertices → no cracks. The ring window simply re-centers as the
-  camera moves; terrain stays pinned to world space (it does not swim).
-- Ring boundaries currently reach ~8 km. No mesh is culled at any distance.
+**Implementation (current, DONE): a world-anchored LOD chunk grid.** The world is divided into
+square chunks **locked to a fixed world grid**; each chunk's LOD (vertex density) is chosen by
+its distance from the camera. Key property: a given world point ALWAYS renders at the same
+resolution and height, regardless of camera position. All chunks of a LOD band are merged into
+one geometry (one draw call per band), so five bands ≈ five draw calls.
 
-**Grid snapping (DONE, fixes panning slosh):** the clipmap window is snapped to multiples of the
-finest grid step (`2 m`). Because every ring spacing is a multiple of that step, all rings stay
-locked to a fixed world grid. Without snapping, ring vertices follow the continuous camera
-position, so the piecewise-linear surface approximation slides continuously and the terrain
-appears to "wobble/swim" while panning. Snapping removes that entirely.
+**Why we abandoned the camera-centered clipmap (worked, then rejected):** an earlier version used
+concentric rings centered on the camera. Because ring boundaries sweep across the world as you
+pan, the SAME world point gets sampled at DIFFERENT resolutions over time — the terrain appeared
+constantly "pulled up/down" (fine ring over a peak vs coarse ring) and distant terrain "jumped".
+Snapping/grid-geomorphing reduced but could not remove that, since it's inherent to a
+camera-centered window. **World-anchored chunks remove it by construction.** (A naive clipmap also
+bundles all LOD resolution changes into a few big transitions; chunks distribute them per-chunk.)
+
+**Remaining refinement (logged, not yet done):** when a chunk crosses an LOD-band boundary it
+regenerates at a new density — a small discrete "pop". Fine now; later we add per-vertex
+geomorphing so band transitions blend instead of popping (Transvoxel-style).
 
 **Verification (DONE):** see `scripts/playtest.mjs` — headless-Chromium/SwiftShader harness that
 captures shader errors, measures frame-to-frame stability (drift = 0 when still), drives the
