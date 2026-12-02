@@ -61,13 +61,17 @@ const VERTEX_GLSL = /* glsl */ `
   uniform float uAmplitude;
   uniform float uFeatureScale;
   uniform float uDetailAmount;
+  uniform float uSkirt;
+  attribute float aSkirt;
   varying vec3 vWorld;
 
   ${NOISE_GLSL}
 
   void main(){
-    // position.xz are world-space Chunky coords (baked at merge time, y=0).
-    vec3 wpos = vec3(position.x, height(position.xz) * uAmplitude, position.z);
+    // position.xz are world-space coords (baked at merge time, y=0).
+    // Boundary vertices facing a different-LOD chunk are skirted DOWN under the
+    // neighbor surface to seal T-junction cracks (D1 seam fix).
+    vec3 wpos = vec3(position.x, height(position.xz) * uAmplitude - aSkirt * uSkirt, position.z);
     vWorld = wpos;
     gl_Position = projectionMatrix * modelViewMatrix * vec4(wpos, 1.0);
   }
@@ -174,6 +178,11 @@ export class Terrain {
       const template = new THREE.PlaneGeometry(lod.edge, lod.edge, lod.cells, lod.cells);
       template.rotateX(-Math.PI / 2);
       template.translate(lod.edge / 2, 0, lod.edge / 2);
+      // 1 on perimeter vertices facing a different-LOD chunk -> skirted in shader.
+      template.setAttribute(
+        'aSkirt',
+        new THREE.BufferAttribute(new Float32Array(template.attributes.position.count), 1),
+      );
       const mesh = new THREE.Mesh(new THREE.BufferGeometry(), this.material);
       mesh.frustumCulled = false;
       this.group.add(mesh);
@@ -209,6 +218,7 @@ export class Terrain {
     u.uGrassAmount.value = s.get('grassAmount', 0.85);
     u.uGrassDensity.value = s.get('grassDensity', 24);
     u.uBump.value = s.get('bumpStrength', 1.1);
+    u.uSkirt.value = s.get('seamSkirt', 2);
     u.uFogDensity.value = s.get('fogDensity', 0.0025);
   }
 
@@ -226,6 +236,7 @@ export class Terrain {
         uGrassDensity: { value: 24 },
         uBump: { value: 1.1 },
         uFogDensity: { value: 0.0025 },
+        uSkirt: { value: 2 },
         uGrassColor: { value: new THREE.Color(0x6fae4a) },
         uGrassColor2: { value: new THREE.Color(0x3d7a34) },
         uDirtColor: { value: new THREE.Color(0x6b5638) },
@@ -288,6 +299,7 @@ export class Terrain {
         if (d >= r0 && d < r1) {
           const g = lm.template.clone();
           g.translate(i * e, 0, j * e);
+          this.markSkirts(g, e, i, j, camX, camZ, r0, r1);
           pieces.push(g);
         }
       }
@@ -301,6 +313,52 @@ export class Terrain {
     // Debug: expose vertex counts for the playtest harness.
     const ud = (this.group as unknown as { userData: Record<string, number> }).userData;
     ud[String(li)] = lm.mesh.geometry.attributes.position?.count ?? 0;
+  }
+
+  /**
+   * Set aSkirt=1 on perimeter vertices of `geo` (a chunk at cell i,j) that face
+   * a neighbor in a DIFFERENT LOD band (or the far edge). Internal same-LOD
+   * edges stay un-skirted so chunks within a band remain perfectly seamless.
+   */
+  private markSkirts(
+    geo: THREE.BufferGeometry,
+    edge: number,
+    i: number,
+    j: number,
+    camX: number,
+    camZ: number,
+    r0: number,
+    r1: number,
+  ): void {
+    const sameBand = (ni: number, nj: number) => {
+      const cx = (ni + 0.5) * edge;
+      const cz = (nj + 0.5) * edge;
+      const d = Math.max(Math.abs(cx - camX), Math.abs(cz - camZ));
+      return d >= r0 && d < r1;
+    };
+    const skirt = {
+      w: !sameBand(i - 1, j),
+      e: !sameBand(i + 1, j),
+      s: !sameBand(i, j - 1),
+      n: !sameBand(i, j + 1),
+    };
+    if (!skirt.w && !skirt.e && !skirt.s && !skirt.n) return;
+
+    const pos = geo.attributes.position as THREE.BufferAttribute;
+    const a = geo.attributes.aSkirt as THREE.BufferAttribute;
+    const eps = 1e-3;
+    for (let k = 0; k < pos.count; k++) {
+      const x = pos.getX(k);
+      const z = pos.getZ(k);
+      const onW = x < eps;
+      const onE = x > edge - eps;
+      const onS = z < eps;
+      const onN = z > edge - eps;
+      if ((onW && skirt.w) || (onE && skirt.e) || (onS && skirt.s) || (onN && skirt.n)) {
+        a.setX(k, 1);
+      }
+    }
+    a.needsUpdate = true;
   }
 
   dispose(): void {

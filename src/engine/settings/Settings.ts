@@ -22,10 +22,43 @@ export class Settings {
   private readonly map = new Map<string, SettingDef>();
   readonly onChange: () => void;
 
+  private static readonly STORAGE_KEY = 'kyzen.engine.settings.v1';
+
   constructor(defs: SettingDef[], onChange: () => void) {
     this.defs = defs;
     this.onChange = onChange;
     for (const d of defs) this.map.set(d.key, d);
+    this.load();
+  }
+
+  /** Restore previously saved values (survive reloads). */
+  private load(): void {
+    try {
+      const raw = localStorage.getItem(Settings.STORAGE_KEY);
+      if (!raw) return;
+      const stored = JSON.parse(raw) as Record<string, number>;
+      for (const d of this.defs) {
+        if (typeof stored[d.key] === 'number') this.setSilent(d.key, stored[d.key]);
+      }
+    } catch {
+      /* ignore corrupt/unavailable storage */
+    }
+  }
+
+  private setSilent(key: string, value: number): void {
+    const def = this.map.get(key);
+    if (!def) return;
+    def.value = Math.min(def.max, Math.max(def.min, value));
+  }
+
+  private save(): void {
+    try {
+      const o: Record<string, number> = {};
+      for (const d of this.defs) o[d.key] = d.value;
+      localStorage.setItem(Settings.STORAGE_KEY, JSON.stringify(o));
+    } catch {
+      /* storage may be unavailable */
+    }
   }
 
   /** Read the current value of a setting. */
@@ -33,12 +66,13 @@ export class Settings {
     return this.map.get(key)?.value ?? fallback;
   }
 
-  /** Set a value (clamped to its range) and notify subscribers. */
+  /** Set a value (clamped to its range), notify subscribers, and persist. */
   set(key: string, value: number): void {
     const def = this.map.get(key);
     if (!def) return;
     def.value = Math.min(def.max, Math.max(def.min, value));
     this.onChange();
+    this.save();
   }
 
   /** Refresh a control's displayed value (call when programmatically set). */
@@ -56,5 +90,6 @@ export const DEFAULT_SETTINGS = (): SettingDef[] => [
   { key: 'grassAmount', label: 'Grass coverage', min: 0, max: 1, step: 0.02, value: 0.85 },
   { key: 'grassDensity', label: 'Foliage density', min: 2, max: 80, step: 1, value: 24 },
   { key: 'bumpStrength', label: 'Foliage bump', min: 0, max: 3, step: 0.1, value: 1.1 },
+  { key: 'seamSkirt', label: 'Seam skirt', min: 0, max: 8, step: 0.5, value: 2 },
   { key: 'fogDensity', label: 'Fog (render distance)', min: 0.0002, max: 0.02, step: 0.0001, value: 0.0025 },
 ];

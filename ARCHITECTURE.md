@@ -46,9 +46,17 @@ Snapping/grid-geomorphing reduced but could not remove that, since it's inherent
 camera-centered window. **World-anchored chunks remove it by construction.** (A naive clipmap also
 bundles all LOD resolution changes into a few big transitions; chunks distribute them per-chunk.)
 
+**Seam handling (DONE):** adjacent LOD bands have different vertex spacings, so along their shared
+boundary the fine chunk's dense edges meet the coarse chunk's sparse edges → T-junction cracks
+(visible as "rings of gaps" at band boundaries). Fixed with **skirts**: boundary vertices facing a
+different-LOD chunk (or the render edge) are displaced DOWN in the vertex shader (a per-vertex
+`aSkirt` attribute) to seal the cracks. Internal same-LOD edges stay un-skirted so chunks within a
+band remain perfectly seamless. Skirt depth is a live UI setting (`Seam skirt`).
+
 **Remaining refinement (logged, not yet done):** when a chunk crosses an LOD-band boundary it
-regenerates at a new density — a small discrete "pop". Fine now; later we add per-vertex
-geomorphing so band transitions blend instead of popping (Transvoxel-style).
+regenerates at a new density — a small discrete "pop" (now crack-free thanks to skirts). Future:
+per-vertex geomorphing so band transitions blend instead of popping (Transvoxel-style), and an
+optional skirt for the outermost render edge.
 
 **Verification (DONE):** see `scripts/playtest.mjs` — headless-Chromium/SwiftShader harness that
 captures shader errors, measures frame-to-frame stability (drift = 0 when still), drives the
