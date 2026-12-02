@@ -161,6 +161,7 @@ export class Terrain {
   private readonly cam = new THREE.Vector3();
   private readonly lightDir = new THREE.Vector3(0.6, 0.9, 0.35).normalize();
   private range = 1;
+  private s0 = BASE_RINGS[0].spacing; // finest grid step (snap unit)
 
   constructor(private readonly settings: Settings) {
     this.build();
@@ -169,7 +170,14 @@ export class Terrain {
   /** Update the clipmap window + live settings. Call every frame. */
   update(camera: THREE.Camera): void {
     this.maybeRebuild();
-    this.cam.copy(camera.position);
+    // Snap the ring window to the finest grid step so the piecewise-linear
+    // approximation stays locked to a world grid (no "slosh" while panning).
+    const s0 = this.s0;
+    this.cam.set(
+      Math.round(camera.position.x / s0) * s0,
+      0,
+      Math.round(camera.position.z / s0) * s0,
+    );
     const s = this.settings;
     for (const ring of this.rings) {
       const u = (ring.mesh.material as THREE.ShaderMaterial).uniforms;

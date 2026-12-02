@@ -41,6 +41,16 @@ coarser than the last:
   camera moves; terrain stays pinned to world space (it does not swim).
 - Ring boundaries currently reach ~8 km. No mesh is culled at any distance.
 
+**Grid snapping (DONE, fixes panning slosh):** the clipmap window is snapped to multiples of the
+finest grid step (`2 m`). Because every ring spacing is a multiple of that step, all rings stay
+locked to a fixed world grid. Without snapping, ring vertices follow the continuous camera
+position, so the piecewise-linear surface approximation slides continuously and the terrain
+appears to "wobble/swim" while panning. Snapping removes that entirely.
+
+**Verification (DONE):** see `scripts/playtest.mjs` — headless-Chromium/SwiftShader harness that
+captures shader errors, measures frame-to-frame stability (drift = 0 when still), drives the
+camera + sliders, and records pixel statistics + screenshots.
+
 **Later refinement (logged, not yet done):** vertex-shader geomorphing and transvoxel-style
 seam stitching for even cleaner boundary transitions, and non-linear (power) vertex
 distribution so density falls off faster with distance.

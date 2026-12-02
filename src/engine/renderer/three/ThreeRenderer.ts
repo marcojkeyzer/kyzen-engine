@@ -25,6 +25,7 @@ export class ThreeRenderer implements Renderer {
       antialias: true,
       powerPreference: 'high-performance',
       logarithmicDepthBuffer: true, // avoids z-fighting across the huge depth range (D1)
+      preserveDrawingBuffer: true, // enables screenshot/readback for the playtest harness
     });
     this.domElement = this.renderer.domElement;
     container.appendChild(this.domElement);
