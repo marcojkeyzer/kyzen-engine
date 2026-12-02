@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type { Renderer } from '../Renderer';
+import type { FoliagePass } from '../ssdm/FoliagePass';
 
 /**
  * Three.js-backed renderer (WebGL2 today; Three supports a WebGPU backend
@@ -18,7 +19,7 @@ export class ThreeRenderer implements Renderer {
 
   private readonly renderer: THREE.WebGLRenderer;
 
-  constructor(container: HTMLElement) {
+  constructor(container: HTMLElement, private readonly foliage?: FoliagePass) {
     this.renderer = new THREE.WebGLRenderer({
       antialias: true,
       powerPreference: 'high-performance',
@@ -44,16 +45,22 @@ export class ThreeRenderer implements Renderer {
 
   resize(width: number, height: number): void {
     this.renderer.setSize(width, height, false);
+    this.foliage?.resize(width, height);
     this.camera.aspect = width / Math.max(1, height);
     this.camera.updateProjectionMatrix();
   }
 
   /** @inheritdoc */
   render(): void {
-    this.renderer.render(this.scene, this.camera);
+    if (this.foliage) {
+      this.foliage.renderToScreen(this.renderer, this.scene, this.camera);
+    } else {
+      this.renderer.render(this.scene, this.camera);
+    }
   }
 
   dispose(): void {
+    this.foliage?.dispose();
     this.scene.traverse((obj) => {
       if (obj instanceof THREE.Mesh) {
         obj.geometry.dispose();

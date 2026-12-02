@@ -15,7 +15,11 @@
 
 - **Milestone 1 (DONE):** Procedural clipmap terrain with distance-based LOD (resolution
   reduction, no culling), procedural texturing, and a tweakable settings UI.
-- **Milestone 2 (NEXT):** Screen-space foliage (SSDM-style) pass on top of the terrain.
+- **Milestone 2 (DONE, first cut):** Screen-space foliage (SSDM-style) pass on the terrain —
+  see `src/engine/renderer/ssdm/FoliagePass.ts`. Renders terrain to a color+depth FBO, then a
+  fullscreen pass raymarches a world-anchored grass field in a grass shell. See D3 for details.
+- **M2.1 (NEXT):** foliage pass writes perturbed depth so blades occlude dynamic objects
+  (`gl_FragDepth`, GLSL3), then tile classification + distance-adaptive steps (M3).
 - **Milestone 3 (LATER):** Runtime SDF editing / destruction, worker-thread generation.
 
 ---
@@ -161,7 +165,8 @@ same object every frame (cheap), so UI changes take effect immediately.
 
 - [x] **M1:** Procedural clipmap terrain (distance-based LOD, no culling) + procedural texturing + settings UI.
 - [ ] **M1.5 (optional, deferred):** overlap-free LOD via uniform-size or quadtree-block chunks — removes LOD-band seams by construction. Contained to `Terrain.ts`; not required to proceed.
-- [ ] **M2:** Screen-space foliage (SSDM-style) pass: coarse G-Buffer → world-anchored screen-space displacement.
+- [x] **M2:** Screen-space foliage (SSDM-style) pass: FBO capture → world-anchored screen-space grass raymarch (`FoliagePass`).
+- [ ] **M2.1:** grass pass writes perturbed depth (`gl_FragDepth`) so blades occlude objects.
 - [ ] **M3:** Tiled foliage classification (skip sky/rock tiles) + distance-adaptive raymarch steps.
 - [ ] **M4:** Seeded 3D SDF world (overhangs, caves) + destruction deltas + re-extraction.
 - [ ] **M5:** WebGPU renderer backend behind the same `Renderer` interface.

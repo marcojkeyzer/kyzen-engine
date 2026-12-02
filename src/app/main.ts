@@ -1,5 +1,6 @@
 import { Engine } from '../engine/Engine';
 import { FreeCamera } from '../engine/camera/FreeCamera';
+import { FoliagePass } from '../engine/renderer/ssdm/FoliagePass';
 import { ThreeRenderer } from '../engine/renderer/three/ThreeRenderer';
 import { Settings, DEFAULT_SETTINGS } from '../engine/settings/Settings';
 import { SettingsPanel } from '../engine/ui/SettingsPanel';
@@ -10,9 +11,8 @@ import './style.css';
 const app = document.getElementById('app');
 if (!app) throw new Error('#app not found');
 
-const renderer = new ThreeRenderer(app);
-
 const settings = new Settings(DEFAULT_SETTINGS(), () => {});
+const renderer = new ThreeRenderer(app, new FoliagePass(settings));
 const terrain = new Terrain(settings);
 renderer.scene.add(terrain.group);
 

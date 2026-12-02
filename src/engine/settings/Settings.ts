@@ -89,6 +89,7 @@ export const DEFAULT_SETTINGS = (): SettingDef[] => [
   { key: 'terrainRange', label: 'Render range', min: 0.25, max: 4, step: 0.25, value: 1 },
   { key: 'grassAmount', label: 'Grass coverage', min: 0, max: 1, step: 0.02, value: 0.85 },
   { key: 'grassDensity', label: 'Foliage density', min: 2, max: 80, step: 1, value: 24 },
+  { key: 'grassHeight', label: 'Grass height', min: 0, max: 1.5, step: 0.05, value: 0.35 },
   { key: 'bumpStrength', label: 'Foliage bump', min: 0, max: 3, step: 0.1, value: 1.1 },
   { key: 'seamSkirt', label: 'Seam skirt', min: 0, max: 8, step: 0.5, value: 0 },
   { key: 'fogDensity', label: 'Fog (render distance)', min: 0.0002, max: 0.02, step: 0.0001, value: 0.0025 },
