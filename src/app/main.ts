@@ -23,12 +23,34 @@ const cam = new FreeCamera(renderer.camera, renderer.domElement);
 const panel = new SettingsPanel(settings);
 app.appendChild(panel.el);
 
-// Reset-camera button (top-left).
+// Top-left toolbar: reset camera + fullscreen toggle.
+const toolbar = document.createElement('div');
+toolbar.className = 'kyzen-toolbar';
+
 const resetBtn = document.createElement('button');
-resetBtn.className = 'kyzen-reset';
+resetBtn.className = 'kyzen-btn';
 resetBtn.textContent = '⟲ Reset camera';
 resetBtn.addEventListener('click', () => cam.reset());
-app.appendChild(resetBtn);
+toolbar.appendChild(resetBtn);
+
+const fsBtn = document.createElement('button');
+fsBtn.className = 'kyzen-btn';
+fsBtn.textContent = '⛶ Fullscreen';
+const syncFSText = () => {
+  fsBtn.textContent = document.fullscreenElement ? '⛶ Exit fullscreen' : '⛶ Fullscreen';
+};
+fsBtn.addEventListener('click', async () => {
+  if (document.fullscreenElement) {
+    await document.exitFullscreen().catch(() => {});
+  } else {
+    await document.documentElement.requestFullscreen().catch(() => {});
+  }
+  syncFSText();
+});
+document.addEventListener('fullscreenchange', syncFSText);
+toolbar.appendChild(fsBtn);
+
+app.appendChild(toolbar);
 
 // Block browser hotkeys (Ctrl+S/D/W…) while the game runs.
 initShortcutGuard();

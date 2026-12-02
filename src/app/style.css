@@ -7,11 +7,16 @@ body {
   background: #0b0d12;
 }
 
-.kyzen-reset {
+.kyzen-toolbar {
   position: fixed;
   top: 12px;
   left: 16px;
   z-index: 10;
+  display: flex;
+  gap: 8px;
+}
+
+.kyzen-btn {
   padding: 6px 12px;
   font: 12px/1.4 system-ui, sans-serif;
   color: #dfe6f0;
@@ -22,7 +27,7 @@ body {
   backdrop-filter: blur(6px);
 }
 
-.kyzen-reset:hover {
+.kyzen-btn:hover {
   background: rgba(30, 36, 52, 0.9);
 }
 
