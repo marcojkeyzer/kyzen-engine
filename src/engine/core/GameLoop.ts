@@ -20,9 +20,10 @@ export class GameLoop {
   ) {}
 
   /** Start the loop. Pass the renderer's requestAnimationFrame if it has one. */
-  start(raf: (cb: FrameRequestCallback) => number = requestAnimationFrame): void {
+  start(raf: (cb: FrameRequestCallback) => number = requestAnimationFrame.bind(globalThis)): void {
     if (this.frameId !== null) return;
-    this.raf = raf;
+    // Bind the raf so its `this` stays correct (browser APIs require window).
+    this.raf = typeof raf.bind === 'function' ? raf.bind(globalThis) : raf;
     this.clock.start();
     const frame = (now: number) => {
       this.clock.tick(now);
