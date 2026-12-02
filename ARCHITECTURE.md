@@ -160,6 +160,7 @@ same object every frame (cheap), so UI changes take effect immediately.
 ## Roadmap (in dependency order)
 
 - [x] **M1:** Procedural clipmap terrain (distance-based LOD, no culling) + procedural texturing + settings UI.
+- [ ] **M1.5 (optional, deferred):** overlap-free LOD via uniform-size or quadtree-block chunks — removes LOD-band seams by construction. Contained to `Terrain.ts`; not required to proceed.
 - [ ] **M2:** Screen-space foliage (SSDM-style) pass: coarse G-Buffer → world-anchored screen-space displacement.
 - [ ] **M3:** Tiled foliage classification (skip sky/rock tiles) + distance-adaptive raymarch steps.
 - [ ] **M4:** Seeded 3D SDF world (overhangs, caves) + destruction deltas + re-extraction.
