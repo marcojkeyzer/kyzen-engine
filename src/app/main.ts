@@ -62,13 +62,27 @@ const resize = () => {
 };
 window.addEventListener('resize', resize);
 
+let fpsAccum = 0;
+let fpsFrames = 0;
+let lastFpsUpdate = performance.now();
+
 const engine = new Engine(
   renderer,
   {},
   (delta) => {
     cam.update(delta);
-    // Re-center clipmap rings on the camera and refresh shader uniforms.
     terrain.update(renderer.camera);
+
+    // Update FPS readout ~4x/sec.
+    fpsAccum += delta;
+    fpsFrames++;
+    const now = performance.now();
+    if (now - lastFpsUpdate >= 250) {
+      panel.setFps(fpsAccum > 0 ? fpsFrames / fpsAccum : 0);
+      fpsAccum = 0;
+      fpsFrames = 0;
+      lastFpsUpdate = now;
+    }
   },
 );
 engine.start();

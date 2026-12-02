@@ -157,7 +157,7 @@ async function run() {
 
   // Reset button should restore the initial pose -> stats should match shot 1.
   cp('reset click');
-  await withTimeout(page.click('.kyzen-reset'), 8000, 'reset-click');
+  await withTimeout(page.click('.kyzen-btn'), 8000, 'reset-click');
   await sleep(400);
   const resetPos = await page.evaluate(() => {
     const p = window.__kyzen.cam.camera.position;

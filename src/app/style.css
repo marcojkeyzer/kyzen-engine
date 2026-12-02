@@ -31,17 +31,7 @@ body {
   background: rgba(30, 36, 52, 0.9);
 }
 
-.kyzen-hint {
-  position: fixed;
-  bottom: 12px;
-  left: 16px;
-  z-index: 10;
-  font: 12px/1.5 system-ui, sans-serif;
-  color: #dfe6f0;
-  opacity: 0.7;
-  user-select: none;
-  pointer-events: none;
-}
+
 
 .kyzen-settings {
   position: fixed;
@@ -60,10 +50,29 @@ body {
 }
 
 .kyzen-settings-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   padding: 8px 12px;
   font-weight: 600;
-  cursor: pointer;
   border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.kyzen-settings-toggle {
+  background: none;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  color: #dfe6f0;
+  border-radius: 4px;
+  width: 22px;
+  height: 20px;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  padding: 0;
+}
+
+.kyzen-settings-toggle:hover {
+  background: rgba(255, 255, 255, 0.1);
 }
 
 .kyzen-settings-body {
@@ -75,6 +84,28 @@ body {
 
 .kyzen-settings.collapsed .kyzen-settings-body {
   display: none;
+}
+
+.kyzen-fps-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-weight: 600;
+  padding-bottom: 2px;
+}
+
+.kyzen-fps-value {
+  font-variant-numeric: tabular-nums;
+  color: #6fae4a;
+}
+
+.kyzen-hint {
+  font-size: 11px;
+  line-height: 1.5;
+  opacity: 0.8;
+  background: rgba(255, 255, 255, 0.05);
+  border-radius: 6px;
+  padding: 6px 8px;
 }
 
 .kyzen-settings-row {

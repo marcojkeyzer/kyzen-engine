@@ -1,11 +1,22 @@
 import type { Settings } from '../settings/Settings';
 
+/** Small inline minus/plus icons for the collapse button. */
+const MINUS_ICON =
+  '<svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M2 6h8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>';
+const PLUS_ICON =
+  '<svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M2 6h8M6 2v8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>';
+
 /**
- * Minimal dependency-free DOM settings panel (D5).
- * Binds a slider per setting definition; writes through to the Settings store.
+ * Settings panel (D5). Collapsible via a header [–]/[+] button. Holds the
+ * controls hint (moved here so it doesn't overlay the toolbar) and an FPS
+ * readout updated each frame through setFps().
  */
 export class SettingsPanel {
   readonly el: HTMLElement;
+
+  private readonly body: HTMLElement;
+  private readonly toggle: HTMLButtonElement;
+  private readonly fpsValue: HTMLSpanElement;
 
   constructor(private readonly settings: Settings) {
     this.el = document.createElement('div');
@@ -13,16 +24,58 @@ export class SettingsPanel {
 
     const header = document.createElement('div');
     header.className = 'kyzen-settings-header';
-    header.textContent = '⚙ Kyzen Settings';
-    header.addEventListener('click', () => this.el.classList.toggle('collapsed'));
+
+    const title = document.createElement('span');
+    title.textContent = '⚙ Kyzen';
+    header.appendChild(title);
+
+    this.toggle = document.createElement('button');
+    this.toggle.className = 'kyzen-settings-toggle';
+    this.toggle.innerHTML = MINUS_ICON;
+    this.toggle.setAttribute('aria-label', 'Collapse panel');
+    this.toggle.addEventListener('click', () => this.toggleCollapsed());
+    header.appendChild(this.toggle);
+
     this.el.appendChild(header);
 
-    const body = document.createElement('div');
-    body.className = 'kyzen-settings-body';
+    this.body = document.createElement('div');
+    this.body.className = 'kyzen-settings-body';
+
+    // FPS readout.
+    const fpsRow = document.createElement('div');
+    fpsRow.className = 'kyzen-fps-row';
+    const fpsLabel = document.createElement('span');
+    fpsLabel.textContent = 'FPS';
+    this.fpsValue = document.createElement('span');
+    this.fpsValue.className = 'kyzen-fps-value';
+    this.fpsValue.textContent = '—';
+    fpsRow.appendChild(fpsLabel);
+    fpsRow.appendChild(this.fpsValue);
+    this.body.appendChild(fpsRow);
+
+    // Controls hint (moved out of the bottom-left so it doesn't overlay UI).
+    const hint = document.createElement('div');
+    hint.className = 'kyzen-hint';
+    hint.innerHTML =
+      '<b>Controls:</b> Drag to look · WASD move · Space/Ctrl up/down · Shift sprint';
+    this.body.appendChild(hint);
+
     for (const def of settings.defs) {
-      body.appendChild(this.buildSlider(def.key, def.label));
+      this.body.appendChild(this.buildSlider(def.key, def.label));
     }
-    this.el.appendChild(body);
+
+    this.el.appendChild(this.body);
+  }
+
+  /** Update the FPS readout (call once per frame). */
+  setFps(fps: number): void {
+    this.fpsValue.textContent = fps.toFixed(0);
+  }
+
+  private toggleCollapsed(): void {
+    const collapsed = this.el.classList.toggle('collapsed');
+    this.toggle.innerHTML = collapsed ? PLUS_ICON : MINUS_ICON;
+    this.toggle.setAttribute('aria-label', collapsed ? 'Expand panel' : 'Collapse panel');
   }
 
   private buildSlider(key: string, label: string): HTMLElement {

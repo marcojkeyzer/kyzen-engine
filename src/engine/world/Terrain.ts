@@ -24,7 +24,8 @@ import type { Settings } from '../settings/Settings';
 // [radius of band i-1, radius of band i]. spacing * cells = edge, all powers of
 // two so vertices align across the whole world grid (no cracks between chunks).
 const LODS = [
-  { spacing: 2, edge: 32, cells: 16, radius: 256 },   // high-poly near
+  { spacing: 1, edge: 16, cells: 16, radius: 96 },     // highest-poly near
+  { spacing: 2, edge: 32, cells: 16, radius: 256 },
   { spacing: 4, edge: 64, cells: 16, radius: 512 },
   { spacing: 8, edge: 128, cells: 16, radius: 1024 },
   { spacing: 16, edge: 256, cells: 16, radius: 2048 },
@@ -163,6 +164,9 @@ export class Terrain {
   private range = 1;
   private snapX = 0;
   private snapZ = 0;
+  private readonly sigs: (string | null)[] = LODS.map(() => null);
+  private readonly queuedBands = new Set<number>();
+  private static readonly frameBudget = 1; // LOD merges per frame (spread the cost)
 
   constructor(private readonly settings: Settings) {
     this.material = this.buildMaterial();
@@ -191,8 +195,10 @@ export class Terrain {
       this.snapX = sx;
       this.snapZ = sz;
       this.range = range;
-      this.rebuild(sx, sz);
+      this.scheduleRebuild(sx, sz, range);
     }
+    // Spread LOD merges across frames so no single frame hitches.
+    this.processQueue();
 
     const s = this.settings;
     const u = this.material.uniforms;
@@ -230,42 +236,71 @@ export class Terrain {
     });
   }
 
-  private rebuild(camX: number, camZ: number): void {
-    const range = this.range;
-    LODS.forEach((lod, li) => {
-      const lm = this.lodMeshes[li];
-      const e = lod.edge;
-      const r1 = lod.radius * range;
-      const r0 = li === 0 ? 0 : LODS[li - 1].radius * range;
+  private bandRange(li: number, range: number) {
+    const lod = LODS[li];
+    const r1 = lod.radius * range;
+    const r0 = li === 0 ? 0 : LODS[li - 1].radius * range;
+    return { lod, r1, r0 };
+  }
 
+  /** Compute which LOD bands need rebuilding (chunk-coverage changed). */
+  private scheduleRebuild(camX: number, camZ: number, range: number): void {
+    LODS.forEach((_lod, li) => {
+      const { lod, r1 } = this.bandRange(li, range);
+      const e = lod.edge;
       const iMin = Math.floor((camX - r1) / e);
       const iMax = Math.floor((camX + r1) / e);
       const jMin = Math.floor((camZ - r1) / e);
       const jMax = Math.floor((camZ + r1) / e);
+      const sig = `${r1}|${iMin}|${iMax}|${jMin}|${jMax}`;
+      if (this.sigs[li] !== sig) this.queuedBands.add(li);
+    });
+  }
 
-      const pieces: THREE.BufferGeometry[] = [];
-      for (let i = iMin; i <= iMax; i++) {
-        for (let j = jMin; j <= jMax; j++) {
-          const cx = (i + 0.5) * e;
-          const cz = (j + 0.5) * e;
-          const d = Math.max(Math.abs(cx - camX), Math.abs(cz - camZ));
-          if (d >= r0 && d < r1) {
-            const g = lm.template.clone();
-            g.translate(i * e, 0, j * e);
-            pieces.push(g);
-          }
+  /** Rebuild up to frameBudget LOD band meshes per call (avoids a frame hitch). */
+  private processQueue(): void {
+    let built = 0;
+    for (const li of this.queuedBands) {
+      if (built >= Terrain.frameBudget) break;
+      this.queuedBands.delete(li);
+      this.rebuildBand(li, this.snapX, this.snapZ);
+      built++;
+    }
+  }
+
+  private rebuildBand(li: number, camX: number, camZ: number): void {
+    const range = this.range;
+    const { lod, r1, r0 } = this.bandRange(li, range);
+    const lm = this.lodMeshes[li];
+    const e = lod.edge;
+
+    const iMin = Math.floor((camX - r1) / e);
+    const iMax = Math.floor((camX + r1) / e);
+    const jMin = Math.floor((camZ - r1) / e);
+    const jMax = Math.floor((camZ + r1) / e);
+
+    const pieces: THREE.BufferGeometry[] = [];
+    for (let i = iMin; i <= iMax; i++) {
+      for (let j = jMin; j <= jMax; j++) {
+        const cx = (i + 0.5) * e;
+        const cz = (j + 0.5) * e;
+        const d = Math.max(Math.abs(cx - camX), Math.abs(cz - camZ));
+        if (d >= r0 && d < r1) {
+          const g = lm.template.clone();
+          g.translate(i * e, 0, j * e);
+          pieces.push(g);
         }
       }
+    }
+    this.sigs[li] = `${r1}|${iMin}|${iMax}|${jMin}|${jMax}`;
 
-      const merged = pieces.length ? mergeGeometries(pieces, false) : null;
-      lm.mesh.geometry.dispose();
-      lm.mesh.geometry = merged ?? new THREE.BufferGeometry();
-    });
+    const merged = pieces.length ? mergeGeometries(pieces, false) : null;
+    lm.mesh.geometry.dispose();
+    lm.mesh.geometry = merged ?? new THREE.BufferGeometry();
 
-    // Debug: expose instance counts for the playtest harness.
-    (this.group as unknown as { userData: { [k: string]: number } }).userData = Object.fromEntries(
-      LODS.map((_, i) => [String(i), this.lodMeshes[i].mesh.geometry.attributes.position?.count ?? 0]),
-    );
+    // Debug: expose vertex counts for the playtest harness.
+    const ud = (this.group as unknown as { userData: Record<string, number> }).userData;
+    ud[String(li)] = lm.mesh.geometry.attributes.position?.count ?? 0;
   }
 
   dispose(): void {
