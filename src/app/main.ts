@@ -1,11 +1,22 @@
 import { Engine } from '../engine/Engine';
 import { ThreeRenderer } from '../engine/renderer/three/ThreeRenderer';
+import { Settings, DEFAULT_SETTINGS } from '../engine/settings/Settings';
+import { SettingsPanel } from '../engine/ui/SettingsPanel';
+import { Terrain } from '../engine/world/Terrain';
 import './style.css';
 
 const app = document.getElementById('app');
 if (!app) throw new Error('#app not found');
 
 const renderer = new ThreeRenderer(app);
+
+const settings = new Settings(DEFAULT_SETTINGS(), () => {});
+const terrain = new Terrain(settings);
+renderer.scene.add(terrain.group);
+
+// Tweakable settings UI (D5) — reads the same store terrain/shader use.
+const panel = new SettingsPanel(settings);
+app.appendChild(panel.el);
 
 // Keep the canvas sized to its container.
 const resize = () => {
@@ -14,7 +25,14 @@ const resize = () => {
 };
 window.addEventListener('resize', resize);
 
-const engine = new Engine(renderer);
+const engine = new Engine(
+  renderer,
+  {},
+  () => {
+    // Re-center clipmap rings on the camera and refresh shader uniforms.
+    terrain.update(renderer.camera);
+  },
+);
 engine.start();
 
 // Basic cleanup for HMR-friendly dev.

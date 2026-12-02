@@ -13,9 +13,11 @@ export class Engine {
   constructor(
     readonly renderer: Renderer,
     private readonly world: unknown = {},
+    private readonly onFrame?: (delta: number, elapsed: number) => void,
   ) {
-    this.loop = new GameLoop((_delta, _elapsed) => {
-      // Future: run ECS/physics systems here, then render.
+    this.loop = new GameLoop((delta, elapsed) => {
+      // Future: run ECS/physics systems here, then update world, then render.
+      this.onFrame?.(delta, elapsed);
       this.renderer.render(this.world);
     });
   }

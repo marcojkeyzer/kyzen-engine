@@ -31,7 +31,11 @@ npm run build     # type-check + bundle to dist/
 npm run preview   # serve the production build
 ```
 
-You should see a box on a grid; drag to orbit.
+You should see procedurally generated rolling terrain with grass, stretching to a fogged
+horizon (nothing is distance-culled). Use the **Settings** panel (top-right) to live-tweak
+terrain height, feature scale, render range, foliage, and fog. Drag to orbit.
+
+See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the full architectural decisions log.
 
 ## Project layout
 
@@ -39,19 +43,22 @@ You should see a box on a grid; drag to orbit.
 src/
   engine/
     core/            # renderer-agnostic systems (Clock, GameLoop)
+    settings/        # typed settings store (D5)
+    ui/              # dependency-free settings panel
+    world/           # Terrain (procedural clipmap LOD, procedural texturing)
     renderer/        # Renderer interface + backends (three/…)
     Engine.ts        # engine facade (loop + renderer)
   app/
-    main.ts          # bootstrap: creates renderer + engine, handles resize
+    main.ts          # bootstrap: renderer + settings + terrain + engine
 ```
 
 ## Roadmap
 
-- [ ] ECS (entities / components / systems)
-- [ ] Fixed-timestep loop + interpolation
-- [ ] Input (keyboard / mouse / gamepad)
-- [ ] GLTF asset loading
-- [ ] WebGPU renderer backend
-- [ ] Batching / instancing performance passes
+- [x] Procedural clipmap terrain (distance-based LOD, no culling) + procedural texturing + settings UI
+- [ ] Screen-space foliage (SSDM-style) pass: coarse G-Buffer → world-anchored displacement
+- [ ] Tiled foliage classification + distance-adaptive raymarch steps
+- [ ] Seeded 3D SDF world (overhangs, caves) + destruction deltas
+- [ ] WebGPU renderer backend behind the same `Renderer` interface
+- [ ] Worker-thread / compute chunk generation
 
 MIT License.

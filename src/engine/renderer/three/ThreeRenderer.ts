@@ -6,35 +6,40 @@ import type { Renderer } from '../Renderer';
  * Three.js-backed renderer (WebGL2 today; Three supports a WebGPU backend
  * that can be swapped in behind the same interface).
  *
- * The scene graph lives here for now (Three's Object3D tree). As the engine
- * matures, the core should own its own scene graph and hand snapshots to the
- * renderer — that's the boundary that lets us swap in raw WebGPU or a WASM
- * core later without touching the app.
+ * Owns the scene, camera and renderer. Engine/world systems add their objects
+ * to `scene` and drive `update()` each frame. The scene graph lives here for
+ * now; as the core matures it will own its own scene graph and hand snapshots
+ * to the renderer — that's the boundary that lets us swap in raw WebGPU or a
+ * WASM core later without touching the app.
  */
 export class ThreeRenderer implements Renderer {
   readonly domElement: HTMLCanvasElement;
+  readonly scene: THREE.Scene;
+  readonly camera: THREE.PerspectiveCamera;
 
   private readonly renderer: THREE.WebGLRenderer;
-  private readonly scene: THREE.Scene;
-  private readonly camera: THREE.PerspectiveCamera;
   private readonly controls: OrbitControls;
 
   constructor(container: HTMLElement) {
-    this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+    this.renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      powerPreference: 'high-performance',
+      logarithmicDepthBuffer: true, // avoids z-fighting across the huge depth range (D1)
+    });
     this.domElement = this.renderer.domElement;
     container.appendChild(this.domElement);
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0x0b0d12);
+    // Sky color = procedural fog color; far plane reaches beyond the outermost
+    // LOD ring so nothing is ever clipped (D1: no distance culling).
+    this.scene.background = new THREE.Color(0xbcd2e6);
 
-    this.camera = new THREE.PerspectiveCamera(60, 1, 0.1, 1000);
-    this.camera.position.set(3, 2, 4);
+    this.camera = new THREE.PerspectiveCamera(60, 1, 0.5, 40000);
+    this.camera.position.set(0, 30, 40);
 
     this.controls = new OrbitControls(this.camera, this.domElement);
     this.controls.enableDamping = true;
-
-    this.addLights();
-    this.addDemoScene();
+    this.controls.maxPolarAngle = Math.PI / 2.05; // don't go under the terrain
 
     const size = container.getBoundingClientRect();
     this.resize(size.width, size.height);
@@ -63,31 +68,5 @@ export class ThreeRenderer implements Renderer {
     });
     this.renderer.dispose();
     this.domElement.remove();
-  }
-
-  private addLights(): void {
-    const ambient = new THREE.HemisphereLight(0xffffff, 0x444455, 0.6);
-    const key = new THREE.DirectionalLight(0xffffff, 2);
-    key.position.set(4, 6, 3);
-    this.scene.add(ambient, key);
-  }
-
-  private addDemoScene(): void {
-    const grid = new THREE.GridHelper(20, 20, 0x334, 0x222833);
-    this.scene.add(grid);
-
-    const box = new THREE.Mesh(
-      new THREE.BoxGeometry(1, 1, 1),
-      new THREE.MeshStandardMaterial({ color: 0x5a8dff, metalness: 0.3, roughness: 0.4 }),
-    );
-    box.position.y = 0.5;
-    this.scene.add(box);
-
-    const ground = new THREE.Mesh(
-      new THREE.PlaneGeometry(20, 20),
-      new THREE.MeshStandardMaterial({ color: 0x181b23, roughness: 0.9 }),
-    );
-    ground.rotation.x = -Math.PI / 2;
-    this.scene.add(ground);
   }
 }
