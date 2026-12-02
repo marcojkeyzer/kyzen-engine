@@ -3,6 +3,7 @@ import { FreeCamera } from '../engine/camera/FreeCamera';
 import { ThreeRenderer } from '../engine/renderer/three/ThreeRenderer';
 import { Settings, DEFAULT_SETTINGS } from '../engine/settings/Settings';
 import { SettingsPanel } from '../engine/ui/SettingsPanel';
+import { initShortcutGuard } from '../engine/ui/ShortcutGuard';
 import { Terrain } from '../engine/world/Terrain';
 import './style.css';
 
@@ -28,6 +29,9 @@ resetBtn.className = 'kyzen-reset';
 resetBtn.textContent = '⟲ Reset camera';
 resetBtn.addEventListener('click', () => cam.reset());
 app.appendChild(resetBtn);
+
+// Block browser hotkeys (Ctrl+S/D/W…) while the game runs.
+initShortcutGuard();
 
 // Keep the canvas sized to its container.
 const resize = () => {

@@ -98,6 +98,8 @@ export class FreeCamera {
       if (e.button === 2) e.preventDefault();
     };
     const onKeyDown = (e: KeyboardEvent) => {
+      // Don't treat Ctrl/Meta+letter combos (browser shortcuts) as movement.
+      if ((e.ctrlKey || e.metaKey) && e.code.startsWith('Key')) return;
       this.keys.add(e.code);
       if (['Space', 'ArrowUp', 'ArrowDown'].includes(e.code)) e.preventDefault();
     };
