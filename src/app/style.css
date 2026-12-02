@@ -1,0 +1,8 @@
+/* App-level styles. Engine styles live here until/unless split per feature. */
+html,
+body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  background: #0b0d12;
+}

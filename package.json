@@ -1,0 +1,28 @@
+{
+  "name": "kyzen-engine",
+  "version": "0.1.0",
+  "description": "Cross-compatible 3D game engine. Core is renderer-agnostic; renderer sits behind swappable backends.",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit"
+  },
+  "keywords": [
+    "3d",
+    "engine",
+    "game-engine",
+    "webgpu",
+    "webgl"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "three": "^0.170.0"
+  },
+  "devDependencies": {
+    "@types/three": "^0.170.0",
+    "typescript": "^5.6.3",
+    "vite": "^6.0.3"
+  }
+}
