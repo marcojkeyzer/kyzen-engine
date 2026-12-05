@@ -6,6 +6,13 @@ export interface CameraView {
   speed?: number;
 }
 
+export interface CameraPose {
+  pos: readonly [number, number, number];
+  yaw: number;
+  pitch: number;
+  speed: number;
+}
+
 /**
  * Free-fly camera: drag to look, WASD/arrows to move, Space/Control for vertical,
  * Shift to sprint. `reset()` returns it to its starting pose (wired to a UI button).
@@ -46,15 +53,7 @@ export class FreeCamera {
   /** Persist position/orientation/speed so a reload resumes the session. */
   private save(): void {
     try {
-      localStorage.setItem(
-        FreeCamera.STORAGE_KEY,
-        JSON.stringify({
-          pos: this.camera.position.toArray(),
-          yaw: this.yaw,
-          pitch: this.pitch,
-          speed: this.speed,
-        }),
-      );
+      localStorage.setItem(FreeCamera.STORAGE_KEY, JSON.stringify(this.getPose()));
     } catch {
       /* storage may be unavailable */
     }
@@ -79,6 +78,22 @@ export class FreeCamera {
   /** Read the current fly speed (so the UI can display it). */
   getSpeed(): number {
     return this.speed;
+  }
+
+  getPose(): CameraPose {
+    const { x, y, z } = this.camera.position;
+    return { pos: [x, y, z], yaw: this.yaw, pitch: this.pitch, speed: this.speed };
+  }
+
+  /** Restore both the rendered pose and the fly controller's input state. */
+  setPose({ pos, yaw, pitch, speed }: CameraPose): void {
+    this.keys.clear();
+    this.camera.position.set(...pos);
+    this.yaw = yaw;
+    this.pitch = pitch;
+    this.speed = Math.min(FreeCamera.maxSpeed, Math.max(FreeCamera.minSpeed, speed));
+    this.applyOrientation();
+    this.save();
   }
 
   /** Jump to a preset and synchronize drag-to-look and reload persistence. */

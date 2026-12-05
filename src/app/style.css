@@ -135,8 +135,19 @@ body {
   cursor: pointer;
 }
 
-.kyzen-preset:hover {
+.kyzen-preset:hover:not(:disabled) {
   background: rgba(111, 174, 74, 0.28);
+}
+
+.kyzen-preset:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.kyzen-preset-status {
+  grid-column: 1 / -1;
+  font-size: 11px;
+  opacity: 0.75;
 }
 
 .kyzen-preset:focus-visible {

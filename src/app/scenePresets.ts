@@ -1,5 +1,5 @@
-import type { CameraView } from '../engine/camera/FreeCamera';
-import { DEFAULT_SETTINGS } from '../engine/settings/Settings';
+import type { CameraPose, CameraView, FreeCamera } from '../engine/camera/FreeCamera';
+import { DEFAULT_SETTINGS, type Settings } from '../engine/settings/Settings';
 
 interface ScenePreset {
   id: string;
@@ -11,6 +11,48 @@ interface ScenePreset {
 // Start each scene from defaults so its appearance doesn't depend on the
 // previous preset or any manual slider changes. IDs match gallery filenames.
 export const PRESET_DEFAULTS = Object.fromEntries(DEFAULT_SETTINGS().map(({ key, value }) => [key, value]));
+
+const CUSTOM_PRESET_KEY = 'kyzen.engine.custom-preset.v1';
+
+function isCameraPose(value: unknown): value is CameraPose {
+  if (!value || typeof value !== 'object') return false;
+  const pose = value as Partial<CameraPose>;
+  return Array.isArray(pose.pos) && pose.pos.length === 3 && pose.pos.every(Number.isFinite) &&
+    Number.isFinite(pose.yaw) && Number.isFinite(pose.pitch) && Number.isFinite(pose.speed);
+}
+
+export function createCustomPreset(settings: Settings, camera: FreeCamera) {
+  const read = () => {
+    try {
+      const raw = localStorage.getItem(CUSTOM_PRESET_KEY);
+      if (!raw) return null;
+      const saved = JSON.parse(raw) as { settings?: unknown; camera?: unknown } | null;
+      const values = settings.parseSnapshot(saved?.settings);
+      return values && isCameraPose(saved?.camera) ? { values, pose: saved.camera } : null;
+    } catch {
+      return null;
+    }
+  };
+  return {
+    hasSaved: () => read() !== null,
+    save(): boolean {
+      try {
+        // One write ties the view to the settings, separate from live saves.
+        localStorage.setItem(CUSTOM_PRESET_KEY, JSON.stringify({ settings: settings.snapshot(), camera: camera.getPose() }));
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    load(): boolean {
+      const saved = read();
+      if (!saved) return false;
+      settings.apply(saved.values);
+      camera.setPose(saved.pose);
+      return true;
+    },
+  };
+}
 
 export const SCENE_PRESETS: readonly ScenePreset[] = [
   {

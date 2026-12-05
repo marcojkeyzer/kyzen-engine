@@ -265,6 +265,18 @@ async function run() {
   assert.ok(tall.direction[0] > 0.3 && tall.direction[2] < -0.8, 'Tall grass camera must aim at its preset target');
   assert.deepEqual([tall.height, tall.density, tall.range, tall.speed], [1.05, 36, 1, 6]);
   assert.deepEqual(tall.sliderMismatches, []);
+  const customLoad = '[data-custom-preset="load"]';
+  const customStatus = () => page.$eval('.kyzen-preset-status', (status) => status.textContent);
+  const liveSettings = () => page.evaluate(() =>
+    Object.fromEntries(window.__kyzen.terrain.settings.defs.map(({ key, value }) => [key, value])));
+  assert.equal(await page.$eval(customLoad, (button) => button.disabled), true);
+  await setSlider('Snow relief (m)', 0.47);
+  await setSlider('Gust strength', 0.95);
+  await page.evaluate(() => window.__kyzen.cam.setView({ position: [8.5, 3, 17], target: [2, 0, -4], speed: 9 }));
+  const customSettings = await liveSettings();
+  const savedView = await presetSnapshot();
+  await page.click('[data-custom-preset="save"]');
+  assert.equal(await customStatus(), 'Custom preset saved.');
   // A new tab in the same browser context loads the same saved settings
   // and pose without reloading a live SwiftShader context in place.
   cp('reopen for preset persistence');
@@ -272,7 +284,7 @@ async function run() {
   page = await withTimeout(openPage(), 25000, 'reopen');
   await page.waitForFunction(() => !!window.__kyzen);
   const restored = await presetSnapshot();
-  assert.deepEqual(restored, tall, 'Both camera and settings should survive reload');
+  assert.deepEqual(restored, savedView, 'Both camera and settings should survive reload');
   await page.click('[data-view-preset="grass-ground-level"]');
   const ground = await presetSnapshot();
   assert.deepEqual(ground.position, [6, 1.4, 20]);
@@ -290,6 +302,14 @@ async function run() {
   assert.deepEqual([overview.density, overview.fog, overview.speed, overview.mountain], [24, 0.0008, 16, 0]);
   assert.deepEqual([...ground.sliderMismatches, ...overview.sliderMismatches], []);
   logs.push('Scene presets: settings, sliders, camera orientation and reload passed');
+
+  assert.equal(await page.$eval(customLoad, (button) => button.disabled), false);
+  assert.notDeepEqual(await liveSettings(), customSettings, 'Switching scenes changes the live settings');
+  await page.click(customLoad);
+  assert.equal(await customStatus(), 'Custom preset loaded.');
+  assert.deepEqual(await liveSettings(), customSettings, 'Custom snapshot survives reopening and switching scenes');
+  assert.deepEqual(await presetSnapshot(), savedView, 'Load restores settings, camera position, direction, and speed');
+  logs.push('Custom preset: persistent settings and camera snapshot, with slider sync, passed');
 }
 
 try {

@@ -42,6 +42,10 @@ view is calm; raise **Wind speed** or load **Tall grass** to see it in motion.
 Controls: **drag to look**, **WASD/arrows** to move, **Space/Ctrl** up/down, **Shift** sprint,
 and the **Reset camera** button (top-left).
 
+Under **Custom preset**, **Save** stores the current settings and camera view in one
+browser-local slot. **Load** restores both, even after switching scenes or reopening the
+app. Saving again replaces the slot.
+
 See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the full architectural decisions log.
 Run `npm run playtest` for Chromium checks of terrain tiling, seeded ranges, material
 depth, selective wind, and settings tabs.

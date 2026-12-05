@@ -32,21 +32,29 @@ export class Settings {
     this.defs = defs;
     this.onChange = onChange;
     for (const d of defs) this.map.set(d.key, d);
-    this.load();
-  }
-
-  /** Restore previously saved values (survive reloads). */
-  private load(): void {
     try {
       const raw = localStorage.getItem(Settings.STORAGE_KEY);
-      if (!raw) return;
-      const stored = JSON.parse(raw) as Record<string, number>;
-      for (const d of this.defs) {
-        if (typeof stored[d.key] === 'number') this.setSilent(d.key, stored[d.key]);
-      }
+      const saved = raw ? this.parseSnapshot(JSON.parse(raw)) : null;
+      if (saved) for (const [key, value] of Object.entries(saved)) this.setSilent(key, value);
     } catch {
       /* ignore corrupt/unavailable storage */
     }
+  }
+
+  snapshot(): Record<string, SettingValue> {
+    return Object.fromEntries(this.defs.map(({ key, value }) => [key, value]));
+  }
+
+  /** Accept known numeric settings only, so snapshots may outlive UI changes. */
+  parseSnapshot(parsed: unknown): Record<string, SettingValue> | null {
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const stored = parsed as Record<string, unknown>;
+    const values: Record<string, SettingValue> = {};
+    for (const { key } of this.defs) {
+      const value = stored[key];
+      if (typeof value === 'number' && Number.isFinite(value)) values[key] = value;
+    }
+    return Object.keys(values).length ? values : null;
   }
 
   private setSilent(key: string, value: number): void {
@@ -57,9 +65,7 @@ export class Settings {
 
   private save(): void {
     try {
-      const o: Record<string, number> = {};
-      for (const d of this.defs) o[d.key] = d.value;
-      localStorage.setItem(Settings.STORAGE_KEY, JSON.stringify(o));
+      localStorage.setItem(Settings.STORAGE_KEY, JSON.stringify(this.snapshot()));
     } catch {
       /* storage may be unavailable */
     }

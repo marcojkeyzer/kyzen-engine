@@ -15,6 +15,8 @@ hardware. Keep the existing low-poly tile stitching and fixed-scale grass.
 
 ## Recently done
 
+- Added one browser-local Custom preset slot that saves settings and camera pose
+  together. The playtest verifies both restore after reopening and switching scenes.
 - Replaced the one-off peaks with seeded, warped range belts, ridges, and valley
   incision. The existing stitched tile heights sample the same continuous field.
 - SSDM capture now has separate grass/snow/stone/dirt masks. All four materials

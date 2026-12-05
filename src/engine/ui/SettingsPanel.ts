@@ -6,6 +6,12 @@ interface PresetAction {
   apply(): void;
 }
 
+interface CustomPresetActions {
+  hasSaved(): boolean;
+  save(): boolean;
+  load(): boolean;
+}
+
 /** Small inline minus/plus icons for the collapse button. */
 const MINUS_ICON =
   '<svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M2 6h8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>';
@@ -26,7 +32,7 @@ export class SettingsPanel {
   private readonly speedValue: HTMLSpanElement;
   private readonly syncSliders: (() => void)[] = [];
 
-  constructor(private readonly settings: Settings, presets: readonly PresetAction[] = []) {
+  constructor(private readonly settings: Settings, presets: readonly PresetAction[] = [], custom?: CustomPresetActions) {
     this.el = document.createElement('div');
     this.el.className = 'kyzen-settings';
 
@@ -79,6 +85,7 @@ export class SettingsPanel {
     this.body.appendChild(hint);
 
     if (presets.length) this.body.appendChild(this.buildPresets(presets));
+    if (custom) this.body.appendChild(this.buildCustomPreset(custom));
     this.buildTabs();
     this.el.appendChild(this.body);
   }
@@ -117,6 +124,55 @@ export class SettingsPanel {
       });
       group.appendChild(button);
     }
+    return group;
+  }
+
+  private buildCustomPreset(custom: CustomPresetActions): HTMLElement {
+    const group = document.createElement('fieldset');
+    group.className = 'kyzen-presets';
+    const legend = document.createElement('legend');
+    legend.textContent = 'Custom preset';
+
+    const save = document.createElement('button');
+    save.type = 'button';
+    save.className = 'kyzen-preset';
+    save.dataset.customPreset = 'save';
+    save.textContent = 'Save';
+    save.setAttribute('aria-label', 'Save custom preset');
+    save.title = 'Save current settings and camera, replacing the previous custom preset';
+
+    const load = document.createElement('button');
+    load.type = 'button';
+    load.className = 'kyzen-preset';
+    load.dataset.customPreset = 'load';
+    load.textContent = 'Load';
+    load.setAttribute('aria-label', 'Load custom preset');
+    load.title = 'Restore saved settings and camera';
+    load.disabled = !custom.hasSaved();
+
+    const status = document.createElement('div');
+    status.className = 'kyzen-preset-status';
+    status.setAttribute('role', 'status');
+    status.textContent = load.disabled ? 'No custom preset saved.' : 'Custom preset ready.';
+    save.addEventListener('click', () => {
+      if (custom.save()) {
+        load.disabled = false;
+        status.textContent = 'Custom preset saved.';
+      } else {
+        status.textContent = 'Could not save: browser storage is unavailable.';
+      }
+    });
+    load.addEventListener('click', () => {
+      if (custom.load()) {
+        for (const sync of this.syncSliders) sync();
+        status.textContent = 'Custom preset loaded.';
+      } else {
+        load.disabled = true;
+        status.textContent = 'Custom preset is unavailable.';
+      }
+    });
+
+    group.append(legend, save, load, status);
     return group;
   }
 
