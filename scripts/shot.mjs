@@ -38,6 +38,8 @@ try {
   page.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
   await page.goto(url, { waitUntil: 'load' });
   await page.waitForSelector('[data-view-preset]');
+  // Fixed simulation time, including scenes with an active wind preset.
+  await page.evaluate(() => window.__kyzen.renderer.foliage.freezeWindAt(2.5));
   const presets = await page.$$eval('[data-view-preset]', (buttons) => buttons.map((button) => button.dataset.viewPreset));
   await page.addStyleTag({ content: '.kyzen-toolbar, .kyzen-settings { visibility: hidden !important; }' });
   for (const id of presets) {

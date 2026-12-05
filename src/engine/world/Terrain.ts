@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import type { Settings } from '../settings/Settings';
+import { MOUNTAIN_FIELD_GLSL } from './MountainField';
 
 /**
  * Procedural terrain as a WORLD-ANCHORED LOD chunk grid (D1 + D2).
@@ -45,23 +46,6 @@ const NOISE_GLSL = /* glsl */ `
     for (int i = 0; i < 5; i++){ v += a*noise(p); p *= 2.0; a *= 0.5; }
     return v;
   }
-  // World-anchored peaks for the mountain scene. Each profile carries its
-  // elevation and XZ gradient so grass and rock follow the same landform.
-  vec3 peak(vec2 xz, vec2 center, vec2 radius){
-    vec2 p = (xz - center) / radius;
-    float r = sqrt(dot(p, p) + 0.0025);
-    float flank = max(0.0, 1.0 - r);
-    return vec3(flank * flank, -2.0 * flank * p / (r * radius));
-  }
-  vec3 mountainProfile(vec2 xz){
-    return peak(xz, vec2(100, -520), vec2(295, 260))
-         + 0.55 * peak(xz, vec2(-55, -555), vec2(240, 220))
-         + 0.70 * peak(xz, vec2(-415, -950), vec2(390, 310))
-         + 0.44 * peak(xz, vec2(395, -1020), vec2(380, 350))
-         + 0.32 * peak(xz, vec2(-155, -700), vec2(560, 380))
-         + 0.34 * peak(xz, vec2(-295, 240), vec2(310, 260))
-         + 0.17 * peak(xz, vec2(-190, 105), vec2(260, 220));
-  }
   float height(vec2 xz){
     float f = uFeatureScale;
     float h = noise(xz*(0.02/f)) * 2.0 - 1.0; // broad hills
@@ -73,7 +57,6 @@ const NOISE_GLSL = /* glsl */ `
 
 const VERTEX_GLSL = /* glsl */ `
   uniform float uAmplitude;
-  uniform float uMountainHeight;
   uniform float uFeatureScale;
   uniform float uDetailAmount;
   attribute vec2 aStitch;
@@ -82,12 +65,13 @@ const VERTEX_GLSL = /* glsl */ `
   #include <logdepthbuf_pars_vertex>
 
   ${NOISE_GLSL}
+  ${MOUNTAIN_FIELD_GLSL}
 
   float elevation(vec2 xz){
-    float y = height(xz) * uAmplitude;
+    float y = height(xz + uSeedOffset) * uAmplitude;
     if (uMountainHeight > 0.0) {
-      float crag = 1.0 + 0.22 * (noise(xz * 0.043) - 0.5);
-      y += uMountainHeight * mountainProfile(xz).x * crag;
+      vec3 mountain = mountainProfile(xz);
+      if (mountain.x > 0.0) y += uMountainHeight * mountain.x * mountainCrags(xz).x;
     }
     return y;
   }
@@ -108,7 +92,9 @@ const VERTEX_GLSL = /* glsl */ `
 
 const FRAGMENT_GLSL = /* glsl */ `
   uniform float uAmplitude;
-  uniform float uMountainHeight;
+  uniform vec4 uSnow; // snowline, variation, max-slope cosine, coverage
+  uniform vec2 uStoneSlope;
+  uniform float uDirtExposure;
   uniform float uFeatureScale;
   uniform float uDetailAmount;
   uniform float uGrassAmount;
@@ -124,9 +110,12 @@ const FRAGMENT_GLSL = /* glsl */ `
   uniform vec3 uFogColor;
   uniform vec3 uLightDir;
   varying vec3 vWorld;
+  layout(location = 0) out vec4 outColor;
+  layout(location = 1) out vec4 outMasks;
   #include <logdepthbuf_pars_fragment>
 
   ${NOISE_GLSL}
+  ${MOUNTAIN_FIELD_GLSL}
 
   float resolved(float cells){ return 1.0 - smoothstep(0.2, 0.75, cells); }
 
@@ -135,19 +124,12 @@ const FRAGMENT_GLSL = /* glsl */ `
     return w > 0.0 ? mix(0.5, noise(p * frequency), w) : 0.5;
   }
 
-  // Derivative of the same value noise used in the mesh height field.
-  vec2 noiseGradient(vec2 p){
-    vec2 i = floor(p), f = fract(p);
-    vec2 w = f*f*(3.0-2.0*f);
-    float a = hash(i), b = hash(i + vec2(1,0));
-    float c = hash(i + vec2(0,1)), d = hash(i + vec2(1,1));
-    return 6.0 * f * (1.0 - f) * vec2(mix(b-a, d-c, w.y), mix(c-a, d-b, w.x));
-  }
+  vec2 noiseGradient(vec2 p){ return noiseField(p).yz; }
 
   vec3 terrainNormal(vec2 gradient){ return normalize(vec3(-gradient.x, 1.0, -gradient.y)); }
 
   void main(){
-    vec2 xz = vWorld.xz;
+    vec2 xz = vWorld.xz + uSeedOffset;
     vec2 sx = dFdx(xz), sy = dFdy(xz);
     float footprint = max(length(sx), length(sy));
 
@@ -155,15 +137,22 @@ const FRAGMENT_GLSL = /* glsl */ `
     // Drop unresolved octaves from its normal, but keep biome slope based on
     // the same broad world features at every mesh LOD and camera distance.
     float broadFreq = 0.02 / uFeatureScale;
-    vec2 biomeGradient = broadFreq * noiseGradient(xz * broadFreq);
+    vec3 hills = band(xz, broadFreq, vec2(0.0));
+    vec2 biomeGradient = hills.yz;
+    // Use the same broad height samples as the slope and the mean of the
+    // remaining octaves. No second full height-field evaluation per pixel.
+    float biomeHeight = hills.x - 0.5 + 0.082 + 0.121*uDetailAmount;
     vec2 gradient = biomeGradient;
     float frequency = 0.08 / uFeatureScale, gain = 0.375;
     for (int i = 0; i < 5; i++) {
       float w = resolved(frequency * footprint);
       if (i < 2 || w > 0.0) {
-        vec2 g = gain * frequency * noiseGradient(xz * frequency);
-        if (i < 2) biomeGradient += g;
-        gradient += g * w;
+        vec3 foothill = gain * band(xz, frequency, vec2(0.0));
+        if (i < 2) {
+          biomeGradient += foothill.yz;
+          biomeHeight += foothill.x;
+        }
+        gradient += foothill.yz * w;
       }
       frequency *= 2.0;
       gain *= 0.5;
@@ -180,22 +169,24 @@ const FRAGMENT_GLSL = /* glsl */ `
     biomeGradient *= uAmplitude;
     gradient *= uAmplitude;
     float alpine = 0.0;
-    float snow = 0.0;
+    float elevationForBiome = biomeHeight * uAmplitude;
     if (uMountainHeight > 0.0) {
-      vec3 mountain = mountainProfile(xz);
-      float cragFrequency = 0.043;
-      float crag = 1.0 + 0.22 * (noise(xz * cragFrequency) - 0.5);
-      biomeGradient += mountain.yz * uMountainHeight;
-      gradient += uMountainHeight * (mountain.yz * crag + 0.22 * mountain.x * cragFrequency
-        * noiseGradient(xz * cragFrequency) * resolved(cragFrequency * footprint));
-      alpine = smoothstep(160.0, 310.0, mountain.x * uMountainHeight);
-      // Snow collects on the upper ridges, but not on near-vertical rock.
-      float snowline = 365.0 + 28.0 * textureBand(xz, 0.075, footprint);
-      snow = smoothstep(snowline - 24.0, snowline + 18.0, vWorld.y)
-           * smoothstep(0.23, 0.67, terrainNormal(biomeGradient).y);
+      vec3 mountain = uMountainHeight * mountainProfile(vWorld.xz);
+      if (mountain.x > 0.0) {
+        vec3 crag = mountainCrags(vWorld.xz);
+        biomeGradient += mountain.yz;
+        gradient += mountain.yz * crag.x + mountain.x * crag.yz * resolved(0.033 * footprint);
+        // The biome follows the continuous landform, not a coarse triangle's
+        // interpolated height. Use the same underlying field at every LOD.
+        elevationForBiome += mountain.x * crag.x;
+        alpine = smoothstep(175.0, 350.0, mountain.x);
+      }
     }
-    float slope = 1.0 - terrainNormal(biomeGradient).y;
-    float steep = max(alpine, smoothstep(0.14, 0.38, slope));
+    float slope = terrainNormal(biomeGradient).y;
+    float steep = max(alpine, 1.0 - smoothstep(uStoneSlope.x, uStoneSlope.y, slope));
+    float snowline = uSnow.x + uSnow.y * (2.0 * noise(xz * 0.018) - 1.0);
+    float snowSlope = smoothstep(uSnow.z - 0.08, uSnow.z + 0.10, slope);
+    float snow = uSnow.w * smoothstep(snowline - 14.0, snowline + 20.0, elevationForBiome) * snowSlope;
 
     // World-space soil aggregate and weathered rock. Smaller texture bands
     // disappear by pixel footprint, not by distance or terrain triangle size.
@@ -203,7 +194,8 @@ const FRAGMENT_GLSL = /* glsl */ `
     vec3 soil = uDirtColor * mix(vec3(0.67, 0.70, 0.74), vec3(1.20, 1.15, 1.08), earth);
     float stone = 0.72 * textureBand(xz + vec2(63.0, 12.0), 0.19, footprint)
                 + 0.28 * textureBand(xz, 1.9, footprint);
-    vec3 rock = mix(uRockColor * mix(0.69, 1.27, stone), vec3(0.71, 0.76, 0.80), snow);
+    vec3 rock = uRockColor * mix(0.69, 1.27, stone);
+    vec3 snowColor = vec3(0.78, 0.82, 0.86) * mix(0.87, 1.03, textureBand(xz, 0.85, footprint));
 
     // The grass mask and grain keep the same world scale at all distances.
     vec2 p = xz + vec2(28.0, -37.0);
@@ -218,8 +210,12 @@ const FRAGMENT_GLSL = /* glsl */ `
 
     float patchNoise = mix(noise(xz * 0.8), noise(xz * 2.1), 0.35);
     float threshold = mix(1.0, -0.12, uGrassAmount);
-    float grassMask = (1.0 - steep) * smoothstep(threshold, threshold + 0.12, patchNoise);
-    vec3 base = mix(mix(soil, rock, steep), grass, grassMask);
+    float soilPatch = uDirtExposure * smoothstep(0.47, 0.78, noise(xz * 0.30 + vec2(42.0, 19.0)));
+    float grassMask = (1.0 - snow) * (1.0 - steep) * (1.0 - soilPatch)
+                    * smoothstep(threshold, threshold + 0.12, patchNoise);
+    float stoneMask = (1.0 - snow) * steep;
+    float dirtMask = max(0.0, 1.0 - grassMask - snow - stoneMask);
+    vec3 base = grass * grassMask + snowColor * snow + rock * stoneMask + soil * dirtMask;
     vec3 n = terrainNormal(gradient);
     float bump = uBump * grassMask;
     if (bump > 0.0) {
@@ -239,9 +235,9 @@ const FRAGMENT_GLSL = /* glsl */ `
     color = mix(color, uFogColor, clamp(fog, 0.0, 1.0));
 
     #include <logdepthbuf_fragment>
-    // Capture alpha is an inverse foliage mask, not opacity. Sky and opaque
-    // meshes default to alpha=1 (no foliage); the SSDM blit presents opaque RGB.
-    gl_FragColor = linearToOutputTexel(vec4(color, 1.0 - grassMask));
+    outColor = linearToOutputTexel(vec4(color, 1.0));
+    // Second capture attachment: linear grass/snow/stone/dirt weights.
+    outMasks = vec4(grassMask, snow, stoneMask, dirtMask);
   }
 `;
 
@@ -324,7 +320,19 @@ export class Terrain {
     const u = this.material.uniforms;
     u.uCam.value.copy(this.cam);
     u.uAmplitude.value = s.get('terrainAmplitude', 7);
-    u.uMountainHeight.value = s.get('mountainHeight');
+    u.uMountainHeight.value = s.get('mountainHeight', 420);
+    u.uMountainScale.value = s.get('mountainScale', 760);
+    u.uMountainDensity.value = s.get('mountainDensity', 0.58);
+    u.uRidgeSharpness.value = s.get('ridgeSharpness', 1.85);
+    u.uTerrainWarp.value = s.get('terrainWarp', 0.70);
+    u.uValleyDepth.value = s.get('valleyDepth', 0.45);
+    u.uCragStrength.value = s.get('cragStrength', 0.18);
+    const seed = s.get('terrainSeed');
+    u.uSeedOffset.value.set(73.173 * seed, -37.819 * seed);
+    u.uSnow.value.set(s.get('snowLine', 235), s.get('snowSpread', 45), Math.cos(THREE.MathUtils.degToRad(s.get('snowSlope', 58))), s.get('snowCoverage', 1));
+    const stoneSlope = s.get('rockSlope', 33);
+    u.uStoneSlope.value.set(Math.cos(THREE.MathUtils.degToRad(stoneSlope + 12)), Math.cos(THREE.MathUtils.degToRad(stoneSlope - 8)));
+    u.uDirtExposure.value = s.get('dirtExposure', 0.07);
     u.uFeatureScale.value = s.get('featureScale', 1.6);
     u.uDetailAmount.value = s.get('detailAmount', 0.9);
     u.uGrassAmount.value = s.get('grassAmount', 0.85);
@@ -350,10 +358,21 @@ export class Terrain {
     return new THREE.ShaderMaterial({
       vertexShader: VERTEX_GLSL,
       fragmentShader: FRAGMENT_GLSL,
+      glslVersion: THREE.GLSL3,
       side: THREE.DoubleSide,
       uniforms: {
         uAmplitude: { value: 7 },
-        uMountainHeight: { value: 0 },
+        uMountainHeight: { value: 420 },
+        uMountainScale: { value: 760 },
+        uMountainDensity: { value: 0.58 },
+        uRidgeSharpness: { value: 1.85 },
+        uTerrainWarp: { value: 0.70 },
+        uValleyDepth: { value: 0.45 },
+        uCragStrength: { value: 0.18 },
+        uSeedOffset: { value: new THREE.Vector2() },
+        uSnow: { value: new THREE.Vector4(235, 45, 0.53, 1) },
+        uStoneSlope: { value: new THREE.Vector2(0.70, 0.90) },
+        uDirtExposure: { value: 0.07 },
         uFeatureScale: { value: 1.6 },
         uDetailAmount: { value: 0.9 },
         uCam: { value: new THREE.Vector3() },

@@ -31,27 +31,32 @@ npm run build     # type-check + bundle to dist/
 npm run preview   # serve the production build
 ```
 
-You should see procedurally generated rolling terrain with grass, stretching to a fogged
-horizon (nothing is distance-culled, and the LOD chunk grid is world-anchored so it stays
-stable as you move). Use the **Settings** panel (top-right) to live-tweak terrain height,
-feature scale, render range, foliage, and fog.
+Fly from a meadow into seeded mountain ranges with snowy ridges and carved valleys.
+The low-poly terrain uses a world-anchored, stitched LOD grid. In the **Settings** panel
+(top-right), use **Terrain** to change the seed, mountain range scale and coverage, ridge
+sharpness, valley incision, and render range. **Grass**, **Snow**, **Stone**, and **Dirt**
+let you adjust each surface's screen-space displacement separately. **Wind** controls
+prevailing speed, gusts, shelter, stiffness, and flutter; only grass moves. The default
+view is calm; raise **Wind speed** or load **Tall grass** to see it in motion.
 
 Controls: **drag to look**, **WASD/arrows** to move, **Space/Ctrl** up/down, **Shift** sprint,
 and the **Reset camera** button (top-left).
 
 See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the full architectural decisions log.
-Run `npm run playtest` for the headless Chromium render, depth, and sky regression checks.
+Run `npm run playtest` for Chromium checks of terrain tiling, seeded ranges, material
+depth, selective wind, and settings tabs.
 
 ## Screenshots
 
 Choose **Scene presets** in the settings panel to load the camera and settings from any of these shots:
 
-- [Mountain overlook](screenshots/mountain-overlook.webp) — a snowy summit above the meadow and distant horizon
+- [Mountain overlook](screenshots/mountain-overlook.webp) — a valley framed by snow-covered ranges
 - [Meadow overview](screenshots/meadow-overview.webp) — a wide view with lighter fog
 - [Ground-level grass](screenshots/grass-ground-level.webp) — a close look at the blades
-- [Tall grass](screenshots/tall-grass.webp) — taller grass with low, angled sunlight
+- [Tall grass](screenshots/tall-grass.webp) — wind-bent grass in low, angled sunlight
 
 Run `npm run screenshots` to regenerate the gallery from the same in-app presets.
+The capture script freezes the wind at a fixed phase so the images are reproducible.
 
 ## Project layout
 

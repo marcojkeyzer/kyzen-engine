@@ -1,7 +1,8 @@
 import * as THREE from 'three';
 import type { Settings } from '../../settings/Settings';
+import { WIND_GLSL } from './WindField';
 
-/** SSDM (D3): capture terrain RGB + foliage mask + depth, blit RGB/depth,
+/** SSDM (D3): capture terrain RGB + material weights + depth, blit RGB/depth,
  * then depth-test a displaced, world-anchored screen grid over the result. */
 const BLIT_VERTEX_GLSL = /* glsl */ `
   void main(){ gl_Position = vec4(position.xy, 0.0, 1.0); }
@@ -36,17 +37,18 @@ const NOISE_GLSL = /* glsl */ `
 `;
 
 const VERTEX_GLSL = /* glsl */ `
-  uniform sampler2D uColor;
+  uniform sampler2D uMasks;
   uniform mat4 uProjection;
   uniform mat4 uInvProjection;
   uniform mat4 uCameraWorld;
   uniform int uGuardPixels;
-  uniform float uGrassHeight;
-  uniform float uGrassDensity;
+  uniform vec4 uLayerHeight;
+  uniform vec4 uLayerDensity;
   varying vec2 vUv;
   varying vec3 vBaseN;
   varying vec3 vDisplacedRel;
   varying float vHeight;
+  varying float vGrassTip;
   varying float vEyeDepth;
   varying float vHasSurface;
   #include <common>
@@ -54,6 +56,7 @@ const VERTEX_GLSL = /* glsl */ `
 
   ${DEPTH_GLSL}
   ${NOISE_GLSL}
+  ${WIND_GLSL}
 
   vec3 ray(vec2 uv){
     vec3 p = (uInvProjection * vec4(uv * 2.0 - 1.0, 1.0, 1.0)).xyz;
@@ -107,6 +110,7 @@ const VERTEX_GLSL = /* glsl */ `
         vBaseN = vec3(0.0, 1.0, 0.0);
         vDisplacedRel = vec3(0.0);
         vHeight = 0.0;
+        vGrassTip = 0.0;
         vEyeDepth = 0.0;
         gl_Position = vec4(uv * 2.0 - 1.0, 1.0, 1.0);
         #include <logdepthbuf_vertex>
@@ -127,8 +131,10 @@ const VERTEX_GLSL = /* glsl */ `
     vec3 displacedRel = cameraRotation * base;
     vec3 N = up;
     float h = 0.0;
-    float cover = 1.0 - texelFetch(uColor, px, 0).a;
-    if (cover > 0.02) {
+    vGrassTip = 0.0;
+    vec4 masks = texelFetch(uMasks, px, 0);
+    vec4 heights = masks * uLayerHeight;
+    if (dot(heights, vec4(1.0)) > 0.002) {
       ivec2 l = max(px - ivec2(1, 0), ivec2(0)), r = min(px + ivec2(1, 0), last);
       ivec2 d = max(px - ivec2(0, 1), ivec2(0)), u = min(px + ivec2(0, 1), last);
       float zl = depthAt(l), zr = depthAt(r), zd = depthAt(d), zu = depthAt(u);
@@ -155,19 +161,45 @@ const VERTEX_GLSL = /* glsl */ `
         }
       }
       displacedRel = cameraRotation * base;
-      // Sample the same grass field at every distance. The screen grid
-      // limits how many blades can be seen, but never changes their scale.
       vec2 xz = displacedRel.xz + uCameraWorld[3].xz;
-      float roots = mix(noise(xz * 3.5), noise(xz * 9.0), 0.28);
-      float tuft = mix(0.22, 1.0, smoothstep(0.28, 0.76, roots));
-      vec2 grain = mat2(0.8, -0.6, 0.6, 0.8) * xz;
-      float blade = noise(grain * vec2(1.0, 0.32) * uGrassDensity);
-      vec2 lean = vec2(0.23, roots - 0.5);
-      // A coarse face or seam can steer the relief but must not veto grass.
-      float root = smoothstep(0.06, 0.72, cover);
-      h = uGrassHeight * root * tuft * mix(0.64, 1.0, blade * blade);
-      vec3 lift = normalize(mix(N, up, 0.75));
-      displacedRel += lift * h + vec3(lean.x, 0.0, lean.y) * h;
+      // Same world frequencies and heights at every camera distance.
+      if (heights.x > 0.002) {
+        float roots = mix(noise(xz * 3.5), noise(xz * 9.0), 0.28);
+        float tuft = mix(0.22, 1.0, smoothstep(0.28, 0.76, roots));
+        vec2 grain = mat2(0.8, -0.6, 0.6, 0.8) * xz;
+        float blade = noise(grain * vec2(1.0, 0.32) * uLayerDensity.x);
+        vec2 lean = vec2(0.23, roots - 0.5);
+        vGrassTip = tuft * mix(0.64, 1.0, blade * blade);
+        float bladeHeight = heights.x * vGrassTip;
+        vec3 lift = normalize(mix(N, up, 0.75));
+        displacedRel += lift * bladeHeight + vec3(lean.x, 0.0, lean.y) * bladeHeight;
+        if (uWind.x > 0.0) {
+          // Animate only the grass contribution, never the other masks.
+          float exposed = smoothstep(0.30, 0.72, masks.x) * (1.0 - smoothstep(0.08, 0.38, masks.y));
+          displacedRel += exposed * grassWind(xz, N, lift, bladeHeight, vGrassTip, blade);
+        }
+        h += bladeHeight;
+      }
+      if (heights.y > 0.002) {
+        vec2 q = xz * uLayerDensity.y;
+        float drift = mix(noise(q * vec2(0.35, 1.0)), noise(q * 2.6), 0.22);
+        float powder = heights.y * mix(0.28, 1.0, drift);
+        displacedRel += powder * normalize(mix(N, up, 0.68));
+        h += powder;
+      }
+      if (heights.z > 0.002) {
+        vec2 q = xz * uLayerDensity.z;
+        float fracture = abs(2.0 * noise(q * vec2(0.42, 1.3) + 0.30 * noise(q * 0.55)) - 1.0);
+        float shelf = heights.z * (0.18 + 0.69 * smoothstep(0.08, 0.50, fracture) + 0.13 * noise(q * 2.7));
+        displacedRel += shelf * N;
+        h += shelf;
+      }
+      if (heights.w > 0.002) {
+        vec2 q = xz * uLayerDensity.w;
+        float aggregate = heights.w * (0.15 + 0.72 * pow(noise(q), 3.0) + 0.13 * noise(q * 3.3));
+        displacedRel += aggregate * normalize(mix(N, up, 0.48));
+        h += aggregate;
+      }
     }
 
     vHasSurface = 1.0;
@@ -183,8 +215,10 @@ const VERTEX_GLSL = /* glsl */ `
 
 const FRAGMENT_GLSL = /* glsl */ `
   uniform sampler2D uColor;
-  uniform float uGrassHeight;
-  uniform float uGrassDensity;
+  uniform sampler2D uMasks;
+  uniform vec4 uLayerHeight;
+  uniform vec4 uLayerDensity;
+  uniform vec3 uStaticContrast;
   uniform float uFogDensity;
   uniform mat4 uCameraWorld;
   uniform vec3 uLightDir;
@@ -192,6 +226,7 @@ const FRAGMENT_GLSL = /* glsl */ `
   varying vec3 vBaseN;
   varying vec3 vDisplacedRel;
   varying float vHeight;
+  varying float vGrassTip;
   varying float vEyeDepth;
   varying float vHasSurface;
   out vec4 fragColor;
@@ -210,26 +245,35 @@ const FRAGMENT_GLSL = /* glsl */ `
     // The destination may be sky, but the displaced surface must be rooted
     // in terrain at the source. Reject bridges across unrelated layers.
     if (abs(sourceDepth - vEyeDepth) > 0.12 * sourceDepth + 0.06) discard;
-    vec4 ground = texture(uColor, vUv);
-    float root = smoothstep(0.04, 0.5, 1.0 - ground.a);
-    if (root <= 0.0) discard;
+    vec3 ground = texture(uColor, vUv).rgb;
+    vec4 mask = texture(uMasks, vUv) * step(vec4(0.002), uLayerHeight);
+    float mass = dot(mask, vec4(1.0));
+    if (mass <= 0.01) discard;
+    vec4 weights = mask / mass;
 
     vec3 macroN = normalize(vBaseN);
     vec3 geo = cross(dpdx, dpdy);
     vec3 n = geo * inversesqrt(max(dot(geo, geo), 1e-20));
     if (dot(n, macroN) < 0.0) n = -n;
     float fogDist = length(vDisplacedRel.xz) * uFogDensity;
-    float visibleRelief = root * smoothstep(0.002, 0.035, vHeight) * exp(-fogDist * fogDist);
-    // Add only a change in lighting to the already lit and fogged capture.
+    float visibleRelief = min(1.0, mass) * smoothstep(0.002, 0.035, vHeight) * exp(-fogDist * fogDist);
+    // Modulate the lighting of the captured color, never light or fog it twice.
     float lighting = max(dot(n, uLightDir), 0.0) - max(dot(macroN, uLightDir), 0.0);
-    float tip = clamp(vHeight / max(uGrassHeight, 1e-4), 0.0, 1.0);
-    vec3 bladeTint = mix(vec3(0.74, 0.80, 0.77), vec3(1.24, 1.14, 0.94), smoothstep(0.06, 0.70, tip));
-    bladeTint *= 1.0 + 0.28 * lighting;
-    // Leaf grain follows the raised surface at a fixed world scale.
-    mat3x2 leafGrain = mat3x2(0.87, -0.16, -0.14, 0.08, 0.50, 0.28);
-    vec2 grain = (leafGrain * (vDisplacedRel + uCameraWorld[3].xyz)) * uGrassDensity;
-    bladeTint *= 1.0 + (noise(grain) - 0.5) * 0.32;
-    vec3 color = ground.rgb * mix(vec3(1.0), bladeTint, visibleRelief);
+    vec3 world = vDisplacedRel + uCameraWorld[3].xyz;
+    vec3 tint = vec3(0.0);
+    if (weights.x > 0.0) {
+      vec3 bladeTint = mix(vec3(0.74, 0.80, 0.77), vec3(1.24, 1.14, 0.94), smoothstep(0.06, 0.70, vGrassTip));
+      mat3x2 leafGrain = mat3x2(0.87, -0.16, -0.14, 0.08, 0.50, 0.28);
+      float fiber = noise((leafGrain * world) * uLayerDensity.x) - 0.5;
+      tint += weights.x * bladeTint * (1.0 + 0.28*lighting + 0.32*fiber);
+    }
+    vec3 strata = weights.yzw;
+    if (dot(strata, vec3(1.0)) > 0.0) {
+      float grit = noise(world.xz * max(1.0, dot(strata, uLayerDensity.yzw)) * 2.4) - 0.5;
+      vec3 relief = vec3(0.31, 0.55, 0.36) * lighting + vec3(0.07, 0.18, 0.12) * grit;
+      tint += vec3(dot(strata, vec3(1.0) + uStaticContrast * relief));
+    }
+    vec3 color = ground * mix(vec3(1.0), tint, visibleRelief);
     fragColor = linearToOutputTexel(vec4(color, 1.0));
     #include <logdepthbuf_fragment>
   }
@@ -237,6 +281,7 @@ const FRAGMENT_GLSL = /* glsl */ `
 
 export class FoliagePass {
   private readonly fbo = new THREE.WebGLRenderTarget(1, 1, {
+    count: 2, // lit color and linear material coverage (grass, snow, stone, dirt)
     minFilter: THREE.NearestFilter,
     magFilter: THREE.NearestFilter,
     depthTexture: new THREE.DepthTexture(1, 1, THREE.UnsignedIntType),
@@ -250,6 +295,8 @@ export class FoliagePass {
   private lastAz = -1;
   private lastEl = -1;
   private gridCell = 0;
+  private windTime = 0;
+  private fixedWindTime: number | null = null;
 
   constructor(private readonly settings: Settings) {
     this.blitMaterial = new THREE.ShaderMaterial({
@@ -271,14 +318,20 @@ export class FoliagePass {
       side: THREE.DoubleSide, // displaced triangles can fold over; no back-face holes
       uniforms: {
         uColor: { value: this.fbo.texture },
+        uMasks: { value: this.fbo.textures[1] },
         uDepth: { value: this.fbo.depthTexture },
         uProjection: { value: new THREE.Matrix4() },
         uInvProjection: { value: new THREE.Matrix4() },
         uCameraWorld: { value: new THREE.Matrix4() },
         uLogDepthRange: { value: 1 },
         uGuardPixels: { value: 2 },
-        uGrassHeight: { value: 0.35 },
-        uGrassDensity: { value: 24 },
+        uLayerHeight: { value: new THREE.Vector4() },
+        uLayerDensity: { value: new THREE.Vector4() },
+        uStaticContrast: { value: new THREE.Vector3() },
+        uWindTime: { value: 0 },
+        uWindDirection: { value: new THREE.Vector2() },
+        uWind: { value: new THREE.Vector4() },
+        uWindResponse: { value: new THREE.Vector3() },
         uFogDensity: { value: 0.0012 },
         uLightDir: { value: this.lightDir },
       },
@@ -302,15 +355,27 @@ export class FoliagePass {
     this.gridCell = cell;
   }
 
-  private update(camera: THREE.PerspectiveCamera, height: number): void {
+  setTime(elapsed: number): void { this.windTime = elapsed; }
+
+  /** Freeze only wind, for stills and deterministic render fixtures. */
+  freezeWindAt(seconds: number | null): void { this.fixedWindTime = seconds; }
+
+  private update(camera: THREE.PerspectiveCamera, grass: number, snow: number, stone: number, dirt: number): void {
     camera.updateWorldMatrix(true, false);
     const u = this.material.uniforms;
     u.uProjection.value.copy(camera.projectionMatrix);
     u.uInvProjection.value.copy(camera.projectionMatrixInverse);
     u.uCameraWorld.value.copy(camera.matrixWorld);
     u.uLogDepthRange.value = Math.log2(camera.far + 1);
-    u.uGrassHeight.value = height;
-    u.uGrassDensity.value = this.settings.get('grassDensity', 24);
+    const s = this.settings;
+    u.uLayerHeight.value.set(grass, snow, stone, dirt);
+    u.uLayerDensity.value.set(s.get('grassDensity', 24), s.get('snowDensity', 2), s.get('stoneDensity', 2.5), s.get('dirtDensity', 12));
+    u.uStaticContrast.value.set(s.get('snowContrast', 0.85), s.get('stoneContrast', 1), s.get('dirtContrast', 0.80));
+    const windAngle = THREE.MathUtils.degToRad(s.get('windDirection', 65));
+    u.uWindTime.value = this.fixedWindTime ?? this.windTime;
+    u.uWindDirection.value.set(Math.sin(windAngle), Math.cos(windAngle));
+    u.uWind.value.set(s.get('windSpeed'), s.get('windGust', 0.75), s.get('windGustScale', 23), s.get('windTurbulence', 0.55));
+    u.uWindResponse.value.set(s.get('windShear', 0.65), s.get('windStiffness', 1), s.get('windFlutter', 0.45));
     u.uFogDensity.value = this.settings.get('fogDensity', 0.0012);
 
     const cell = Math.max(1, Math.round(this.settings.get('gridCell', 2)));
@@ -329,9 +394,11 @@ export class FoliagePass {
 
   /** Render the terrain capture, opaque color/depth blit, and depth-tested grid. */
   renderToScreen(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.PerspectiveCamera): void {
-    const height = this.settings.get('grassHeight', 0.35);
-    const drawGrid = this.grid.visible && height > 0 && this.settings.get('grassAmount', 0.85) > 0;
-    if (drawGrid) this.update(camera, height);
+    const grass = this.settings.get('grassAmount', 0.85) > 0 ? this.settings.get('grassHeight', 0.35) : 0;
+    const snow = this.settings.get('snowCoverage', 1) > 0 ? this.settings.get('snowHeight', 0.24) : 0;
+    const stone = this.settings.get('stoneHeight', 0.24), dirt = this.settings.get('dirtHeight', 0.06);
+    const drawGrid = this.grid.visible && grass + snow + stone + dirt > 0;
+    if (drawGrid) this.update(camera, grass, snow, stone, dirt);
 
     const prevAutoClear = renderer.autoClear;
     const prevAlpha = renderer.getClearAlpha();
@@ -339,7 +406,7 @@ export class FoliagePass {
     renderer.autoClear = false;
     try {
       renderer.setRenderTarget(this.fbo);
-      // Alpha 1 means no foliage where the scene does not draw terrain.
+      // Sky bypasses the material attachment via the cleared depth value.
       renderer.setClearColor(scene.background instanceof THREE.Color ? scene.background : 0xbcd2e6, 1);
       renderer.clear(true, true, false);
       renderer.render(scene, camera);

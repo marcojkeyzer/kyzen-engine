@@ -68,11 +68,13 @@ procedural in the shader from world-space noise.
 becomes a live tweakable parameter; aligns with the "reduce resolution / procedural LOD"
 goal (the same math drives every LOD ring, so they always match).
 
-**Scope:** terrain height, normals, and slope-based grass coverage are evaluated in world
-space. Coverage uses the broad height-field slope, not coarse triangle normals. Soil and
-rock are footprint-filtered; meadow moisture, dry thatch, and leaf grain retain their detail
-at range. Warm sunlight and cool sky light shade the terrain. SSDM adds relief and fine grain
-on the displaced grass surface.
+**Scope:** the seeded world field in `MountainField.ts` builds regional range belts from
+warped ridged noise, secondary crags, and analytic valley incision. This is a procedural
+landform model, not a hydraulic erosion simulation. There is a small starter basin but no
+hand-placed mountain. Geometry and analytic biome slopes sample the same field in world
+space. Fine stitch vertices still interpolate the same coarse endpoints (D1), regardless of
+seed or terrain settings. Altitude and slope set the snowline and rock exposure; procedural
+coverage determines meadow and bare soil. Warm sunlight and cool sky light shade the terrain.
 
 **Later refinement:** a seeded 3D noise / SDF so the world is *volumetrically*
 defined (terrain overhangs, caves) and destruction-ready. Right now height is a 2D
@@ -91,27 +93,31 @@ mesh LOD — you can have thick foliage *and* low triangle counts, which is exac
 "D3 + D1" combination the product needs.
 
 **How it works (implemented), our design:**
-1. **Capture:** render terrain to a linear RGB + depth target at drawing-buffer resolution.
-   Capture alpha stores `1 - grassMask` from the terrain material itself. Sky/opaque
-   non-terrain use alpha 1; the composite writes opaque display color.
+1. **Capture:** render terrain to a WebGL2 multiple-render-target buffer at drawing-buffer
+   resolution. Attachment 0 holds lit linear RGB; attachment 1 holds linear RGBA weights for
+   grass, snow, stone, and dirt, derived from the same material mix that paints the terrain.
+   The depth texture rejects sky. Other scene meshes belong in later forward passes.
 2. **Blit:** copy every pixel's color (converted to output color space) and depth
    (`gl_FragDepth`, `AlwaysDepth`). The depth test must be enabled even for an unconditional
    copy. Never reproject the base terrain through the grid: that caused stacked texture rows.
-3. **Displace:** reproject an indexed screen grid (default 2 px cells) lifted by a world-
-   anchored tuft heightfield with lean and fine blade relief. Capture, displacement and
-   later forward rendering use Three.js logarithmic depth. At silhouettes, reconstruct
-   one-sided normals and snap neighboring sky grid vertices to real ridge samples. Allow
-   grass to draw into sky only when its source is on the terrain; reject depth bridges.
-4. **Shade at a fixed world scale:** sample the same grass height, lean, coverage, and leaf
-   grain at every distance. Do not fade to a shell or blend into coarser clumps. The grid
-   still writes displaced depth to the view limit. Fog affects appearance rather than
-   geometry. Fixed-scale grass can alias when its detail becomes subpixel.
+3. **Displace:** reproject one indexed screen grid (default 2 px cells) with weighted relief
+   for grass, snow drifts, stone fractures, and soil aggregate. The materials have separate
+   height, frequency, and shading controls. Capture, displacement, and later forward passes
+   use the same logarithmic depth. At silhouettes, anchor sky-adjacent vertices to real ridge
+   samples and reject fragments that bridge unrelated depth layers.
+4. **Wind:** advect spatial gust fronts with a prevailing wind and curl-like eddies. Ground
+   shelter, canopy height, slope, stiffness, and tip flutter affect bend; the blade loses
+   vertical height as it leans. Only the grass displacement is animated. Snow, stone, and
+   dirt stay static, and grass at snow edges is sheltered. This is an analytic wind model,
+   not a fluid solver. Engine time drives the wind; screenshot capture fixes its phase.
+5. **Shade at a fixed world scale:** no distance blend or simplified grass shell. The grid
+   writes depth to the view limit, fog affects appearance, and subpixel detail may alias.
 
 **Deliberate divergences from the research (things we think we can do better):**
 - We anchor foliage by **3D world position** from the start, so LOD/deformation changes
   are safe by construction (the research stresses this is critical — we bake it in).
-- Flat and extruded grass share the same procedural material mask. Reconstructed triangle
-  normals steer the displacement but never veto the material's grass coverage.
+- Painted and displaced terrain share procedural material masks. Reconstructed triangle
+  normals steer displacement but never veto the continuous biome classification.
 - Multi-pass rendering runs with `renderer.autoClear = false` + explicit sky-colored
   clears (a raw `render(mesh)` auto-clear uses a stale black clear color and wipes passes).
 - Foliage is still a **screen-space micro-detail** layer. Its silhouette can rise above
@@ -143,7 +149,8 @@ everything from terrain amplitude to LOD density to fog distance to foliage colo
 
 **Implementation:** a minimal dependency-free DOM panel bound to a typed `Settings` object
 ([`src/engine/settings/Settings.ts`](src/engine/settings/Settings.ts)). Backends read the
-same object every frame (cheap), so UI changes take effect immediately.
+same object every frame (cheap), so UI changes take effect immediately. The panel groups
+controls into Terrain, Grass, Snow, Stone, Dirt, Wind, and View tabs.
 
 [Scene presets](src/app/scenePresets.ts) apply a complete settings snapshot and a camera
 position and target. Both are saved through the normal settings and camera persistence paths.

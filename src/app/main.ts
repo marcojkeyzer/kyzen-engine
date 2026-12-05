@@ -13,7 +13,8 @@ const app = document.getElementById('app');
 if (!app) throw new Error('#app not found');
 
 const settings = new Settings(DEFAULT_SETTINGS(), () => {});
-const renderer = new ThreeRenderer(app, new FoliagePass(settings));
+const surfaceRelief = new FoliagePass(settings);
+const renderer = new ThreeRenderer(app, surfaceRelief);
 const terrain = new Terrain(settings);
 renderer.scene.add(terrain.group);
 
@@ -77,7 +78,8 @@ let lastFpsUpdate = performance.now();
 const engine = new Engine(
   renderer,
   {},
-  (delta) => {
+  (delta, elapsed) => {
+    surfaceRelief.setTime(elapsed);
     cam.update(delta);
     terrain.update(renderer.camera);
 

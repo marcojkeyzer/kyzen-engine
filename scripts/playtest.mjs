@@ -228,6 +228,16 @@ async function run() {
   logs.push(`SSDM depth/ridge probe: ${await checkSsdm(page)}`);
   logs.push(`Terrain LOD tiling: ${await checkTerrainTiling(page)}`);
 
+  const activeTab = () => page.$eval('[role=tab][aria-selected=true]', (tab) => tab.textContent);
+  assert.equal(await activeTab(), 'Terrain');
+  await page.focus('[data-settings-tab=Terrain]');
+  await page.keyboard.press('ArrowRight');
+  assert.equal(await activeTab(), 'Grass');
+  await page.click('[data-settings-tab=Wind]');
+  assert.equal(await activeTab(), 'Wind');
+  assert.equal(await page.$eval('[role=tabpanel]:not([hidden]) input', (input) => input.name), 'windSpeed');
+  logs.push('Settings tabs: mouse, keyboard, and category controls passed');
+
   // Drive the same controls as the screenshot runner and verify the slider
   // readouts, camera controller, and reload persistence all agree.
   const presetSnapshot = () => page.evaluate(() => {
@@ -271,9 +281,9 @@ async function run() {
   await waitForTerrain();
   const mountain = await presetSnapshot();
   assert.deepEqual(mountain.position, [-215, 145, 255]);
-  assert.deepEqual([mountain.mountain, mountain.fog, mountain.speed], [445, 0.0004, 32]);
+  assert.deepEqual([mountain.mountain, mountain.fog, mountain.speed], [670, 0.0003, 32]);
   assert.deepEqual(mountain.sliderMismatches, []);
-  assert.equal(await page.evaluate(() => window.__kyzen.terrain.material.uniforms.uMountainHeight.value), 445);
+  assert.equal(await page.evaluate(() => window.__kyzen.terrain.material.uniforms.uMountainHeight.value), 670);
   await page.click('[data-view-preset="meadow-overview"]');
   const overview = await presetSnapshot();
   assert.deepEqual(overview.position, [0, 20, 40]);

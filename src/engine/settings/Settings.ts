@@ -8,8 +8,12 @@
 
 export type SettingValue = number;
 
+export const SETTING_TABS = ['Terrain', 'Grass', 'Snow', 'Stone', 'Dirt', 'Wind', 'View'] as const;
+export type SettingTab = typeof SETTING_TABS[number];
+
 export interface SettingDef {
   key: string;
+  tab: SettingTab;
   label: string;
   min: number;
   max: number;
@@ -90,23 +94,47 @@ export class Settings {
 
 /** Default world/settings UI parameters. */
 export const DEFAULT_SETTINGS = (): SettingDef[] => [
-  { key: 'terrainAmplitude', label: 'Terrain height', min: 0, max: 40, step: 0.5, value: 7 },
-  { key: 'mountainHeight', label: 'Mountain height', min: 0, max: 600, step: 5, value: 0 },
-  { key: 'featureScale', label: 'Feature scale', min: 0.5, max: 6, step: 0.1, value: 1.6 },
-  { key: 'detailAmount', label: 'Detail roughness', min: 0, max: 2, step: 0.05, value: 0.9 },
-  { key: 'terrainRange', label: 'Render range', min: 0.25, max: 4, step: 0.25, value: 1 },
-  { key: 'grassAmount', label: 'Grass coverage', min: 0, max: 1, step: 0.01, value: 0.85 },
-  { key: 'grassDensity', label: 'Foliage density', min: 2, max: 80, step: 1, value: 24 },
-  { key: 'grassHeight', label: 'Grass height', min: 0, max: 1.5, step: 0.05, value: 0.35 },
-  { key: 'bumpStrength', label: 'Foliage bump', min: 0, max: 3, step: 0.1, value: 1.1 },
-  // Fog = render distance. Lower default so grass stays visible much further
-  // (still fully fogged by ~2km; raise the slider for a shorter vista).
-  { key: 'fogDensity', label: 'Fog (render distance)', min: 0.0002, max: 0.02, step: 0.0001, value: 0.0012 },
-  // Screen-space displacement grid (SSDM per-pixel pass, M2/3).
-  // Finer grid = finer blades and less crawl, at a cost in vertices.
-  { key: 'gridCell', label: 'Screen grid (px)', min: 1, max: 8, step: 1, value: 2 },
-  // Sun direction (drives terrain + foliage lighting; persisted like all above).
-  // 0-720 = two full turns so the sun can sweep all the way around twice.
-  { key: 'sunAzimuth', label: 'Sun azimuth', min: 0, max: 720, step: 5, value: 35 },
-  { key: 'sunElevation', label: 'Sun elevation', min: 0, max: 90, step: 1, value: 55 },
+  { key: 'terrainSeed', tab: 'Terrain', label: 'World seed', min: 0, max: 999, step: 1, value: 0 },
+  { key: 'terrainAmplitude', tab: 'Terrain', label: 'Terrain height', min: 0, max: 60, step: 0.5, value: 7 },
+  { key: 'featureScale', tab: 'Terrain', label: 'Foothill scale', min: 0.5, max: 6, step: 0.1, value: 1.6 },
+  { key: 'detailAmount', tab: 'Terrain', label: 'Ground roughness', min: 0, max: 2, step: 0.05, value: 0.9 },
+  { key: 'mountainHeight', tab: 'Terrain', label: 'Mountain height (m)', min: 0, max: 1600, step: 5, value: 420 },
+  { key: 'mountainScale', tab: 'Terrain', label: 'Range scale (m)', min: 240, max: 2400, step: 20, value: 760 },
+  { key: 'mountainDensity', tab: 'Terrain', label: 'Range coverage', min: 0, max: 1, step: 0.01, value: 0.58 },
+  { key: 'ridgeSharpness', tab: 'Terrain', label: 'Ridge sharpness', min: 0.75, max: 4, step: 0.05, value: 1.85 },
+  { key: 'terrainWarp', tab: 'Terrain', label: 'Range meander', min: 0, max: 1.6, step: 0.05, value: 0.70 },
+  { key: 'valleyDepth', tab: 'Terrain', label: 'Valley incision', min: 0, max: 1, step: 0.05, value: 0.45 },
+  { key: 'cragStrength', tab: 'Terrain', label: 'Crag roughness', min: 0, max: 0.6, step: 0.01, value: 0.18 },
+  { key: 'terrainRange', tab: 'Terrain', label: 'Render range', min: 0.25, max: 4, step: 0.25, value: 1 },
+  { key: 'grassAmount', tab: 'Grass', label: 'Grass coverage', min: 0, max: 1, step: 0.01, value: 0.85 },
+  { key: 'grassDensity', tab: 'Grass', label: 'Foliage density', min: 2, max: 80, step: 1, value: 24 },
+  { key: 'grassHeight', tab: 'Grass', label: 'Grass height (m)', min: 0, max: 1.5, step: 0.05, value: 0.35 },
+  { key: 'bumpStrength', tab: 'Grass', label: 'Foliage bump', min: 0, max: 3, step: 0.1, value: 1.1 },
+  { key: 'snowLine', tab: 'Snow', label: 'Snowline (m)', min: 0, max: 1300, step: 5, value: 235 },
+  { key: 'snowSpread', tab: 'Snow', label: 'Snowline variation (m)', min: 0, max: 180, step: 5, value: 45 },
+  { key: 'snowSlope', tab: 'Snow', label: 'Maximum snow slope (°)', min: 20, max: 85, step: 1, value: 58 },
+  { key: 'snowCoverage', tab: 'Snow', label: 'Snow coverage', min: 0, max: 1, step: 0.01, value: 1 },
+  { key: 'snowHeight', tab: 'Snow', label: 'Snow relief (m)', min: 0, max: 2, step: 0.01, value: 0.24 },
+  { key: 'snowDensity', tab: 'Snow', label: 'Drift frequency', min: 0.25, max: 12, step: 0.25, value: 2 },
+  { key: 'snowContrast', tab: 'Snow', label: 'Snow relief contrast', min: 0, max: 2, step: 0.05, value: 0.85 },
+  { key: 'rockSlope', tab: 'Stone', label: 'Stone exposure slope (°)', min: 12, max: 68, step: 1, value: 33 },
+  { key: 'stoneHeight', tab: 'Stone', label: 'Stone relief (m)', min: 0, max: 2, step: 0.01, value: 0.24 },
+  { key: 'stoneDensity', tab: 'Stone', label: 'Fracture frequency', min: 0.25, max: 16, step: 0.25, value: 2.5 },
+  { key: 'stoneContrast', tab: 'Stone', label: 'Stone relief contrast', min: 0, max: 2, step: 0.05, value: 1 },
+  { key: 'dirtExposure', tab: 'Dirt', label: 'Bare soil patches', min: 0, max: 1, step: 0.01, value: 0.07 },
+  { key: 'dirtHeight', tab: 'Dirt', label: 'Dirt relief (m)', min: 0, max: 0.6, step: 0.005, value: 0.06 },
+  { key: 'dirtDensity', tab: 'Dirt', label: 'Aggregate frequency', min: 1, max: 65, step: 1, value: 12 },
+  { key: 'dirtContrast', tab: 'Dirt', label: 'Dirt relief contrast', min: 0, max: 2, step: 0.05, value: 0.80 },
+  { key: 'windSpeed', tab: 'Wind', label: 'Wind speed (m/s)', min: 0, max: 28, step: 0.5, value: 0 },
+  { key: 'windDirection', tab: 'Wind', label: 'Blows toward (°)', min: 0, max: 360, step: 1, value: 65 },
+  { key: 'windGust', tab: 'Wind', label: 'Gust strength', min: 0, max: 1.5, step: 0.05, value: 0.75 },
+  { key: 'windGustScale', tab: 'Wind', label: 'Gust length (m)', min: 2, max: 90, step: 1, value: 23 },
+  { key: 'windTurbulence', tab: 'Wind', label: 'Turbulence', min: 0, max: 1, step: 0.05, value: 0.55 },
+  { key: 'windShear', tab: 'Wind', label: 'Near-ground shelter', min: 0, max: 1, step: 0.05, value: 0.65 },
+  { key: 'windStiffness', tab: 'Wind', label: 'Grass stiffness', min: 0.25, max: 3, step: 0.05, value: 1 },
+  { key: 'windFlutter', tab: 'Wind', label: 'Blade flutter', min: 0, max: 1, step: 0.05, value: 0.45 },
+  { key: 'fogDensity', tab: 'View', label: 'Fog (render distance)', min: 0.0002, max: 0.02, step: 0.0001, value: 0.0012 },
+  { key: 'gridCell', tab: 'View', label: 'Screen grid (px)', min: 1, max: 8, step: 1, value: 2 },
+  { key: 'sunAzimuth', tab: 'View', label: 'Sun azimuth', min: 0, max: 720, step: 5, value: 35 },
+  { key: 'sunElevation', tab: 'View', label: 'Sun elevation', min: 0, max: 90, step: 1, value: 55 },
 ];

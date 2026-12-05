@@ -1,4 +1,4 @@
-import type { SettingDef, Settings } from '../settings/Settings';
+import { SETTING_TABS, type SettingDef, type Settings } from '../settings/Settings';
 
 interface PresetAction {
   id: string;
@@ -79,10 +79,7 @@ export class SettingsPanel {
     this.body.appendChild(hint);
 
     if (presets.length) this.body.appendChild(this.buildPresets(presets));
-    for (const def of settings.defs) {
-      this.body.appendChild(this.buildSlider(def));
-    }
-
+    this.buildTabs();
     this.el.appendChild(this.body);
   }
 
@@ -121,6 +118,53 @@ export class SettingsPanel {
       group.appendChild(button);
     }
     return group;
+  }
+
+  private buildTabs(): void {
+    const list = document.createElement('div');
+    list.className = 'kyzen-tabs';
+    list.setAttribute('role', 'tablist');
+    list.setAttribute('aria-label', 'Settings categories');
+    const groups = SETTING_TABS.map((name) => {
+      const id = name.toLowerCase();
+      const tab = document.createElement('button');
+      tab.type = 'button';
+      tab.id = `kyzen-tab-${id}`;
+      tab.dataset.settingsTab = name;
+      tab.textContent = name;
+      tab.setAttribute('role', 'tab');
+      const panel = document.createElement('section');
+      panel.id = `kyzen-panel-${id}`;
+      panel.className = 'kyzen-tab-panel';
+      panel.setAttribute('role', 'tabpanel');
+      panel.setAttribute('aria-labelledby', tab.id);
+      tab.setAttribute('aria-controls', panel.id);
+      for (const def of this.settings.defs) if (def.tab === name) panel.appendChild(this.buildSlider(def));
+      list.appendChild(tab);
+      return { tab, panel };
+    });
+    const select = (index: number) => groups.forEach(({ tab, panel }, i) => {
+      const active = i === index;
+      tab.setAttribute('aria-selected', String(active));
+      tab.tabIndex = active ? 0 : -1;
+      panel.hidden = !active;
+    });
+    groups.forEach(({ tab }, i) => {
+      tab.addEventListener('click', () => select(i));
+      tab.addEventListener('keydown', (event) => {
+        const count = groups.length;
+        const next = event.key === 'ArrowLeft' ? (i + count - 1) % count
+          : event.key === 'ArrowRight' ? (i + 1) % count
+          : event.key === 'Home' ? 0 : event.key === 'End' ? count - 1 : -1;
+        if (next < 0) return;
+        event.preventDefault();
+        event.stopPropagation(); // stays in the tabs, doesn't steer the camera
+        select(next);
+        groups[next].tab.focus();
+      });
+    });
+    select(0);
+    this.body.append(list, ...groups.map(({ panel }) => panel));
   }
 
   private buildSlider(def: SettingDef): HTMLElement {

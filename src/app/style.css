@@ -144,6 +144,40 @@ body {
   outline-offset: 1px;
 }
 
+.kyzen-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding-bottom: 7px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+.kyzen-tabs button {
+  padding: 3px 6px;
+  color: inherit;
+  font: inherit;
+  font-size: 11px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid transparent;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.kyzen-tabs button[aria-selected='true'] {
+  background: rgba(111, 174, 74, 0.22);
+  border-color: rgba(144, 182, 112, 0.46);
+}
+
+.kyzen-tabs button:focus-visible {
+  outline: 2px solid #91bf70;
+  outline-offset: 1px;
+}
+
+.kyzen-tab-panel:not([hidden]) {
+  display: grid;
+  gap: 8px;
+}
+
 .kyzen-settings-row {
   display: grid;
   grid-template-columns: 1fr auto;

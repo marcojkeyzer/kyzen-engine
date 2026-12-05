@@ -33,6 +33,9 @@ export async function checkTerrainTiling(page) {
       }
       return { chunks: chunks.length, gaps, overlaps };
     };
+    // Finish any layout prepared by the preceding survey before testing the
+    // shifted range request, otherwise we would measure the old plan again.
+    for (let i = 0; i < lodMeshes.length && queuedBands.size; i++) terrain.update(camera);
     const before = inspect();
     const oldGeometries = lodMeshes.map(({ mesh }) => mesh.geometry);
     settings.set('terrainRange', 0.25);
@@ -40,7 +43,8 @@ export async function checkTerrainTiling(page) {
     terrain.update(camera);
     const stagedOnly = queuedBands.size > 0 && lodMeshes.every(({ mesh }, i) => mesh.geometry === oldGeometries[i]);
     for (let i = 0; i < lodMeshes.length && queuedBands.size; i++) terrain.update(camera);
-    const committed = queuedBands.size === 0 && lodMeshes.some(({ mesh }, i) => mesh.geometry !== oldGeometries[i]);
+    const committed = queuedBands.size === 0 && terrain.range === 0.25 &&
+      terrain.snapX === -96 && terrain.snapZ === 160 && lodMeshes.some(({ mesh }, i) => mesh.geometry !== oldGeometries[i]);
     return { before, after: inspect(), stagedOnly, committed };
   });
   const report = JSON.stringify(result);
@@ -64,9 +68,8 @@ export async function checkSsdm(page) {
     const { renderer: engine, terrain } = window.__kyzen;
     const { camera, scene, renderer, foliage } = engine;
     const { settings } = foliage;
-    settings.set('terrainAmplitude', 7);
-    settings.set('grassAmount', 0.85);
-    settings.set('grassDensity', 24);
+    settings.apply({ terrainAmplitude: 7, mountainHeight: 0, grassAmount: 0.85, grassDensity: 24,
+      snowHeight: 0, stoneHeight: 0, dirtHeight: 0, windSpeed: 0 });
     camera.position.set(6, 1.4, 20);
     camera.lookAt(10, 0, 12);
     terrain.update(camera);
@@ -91,17 +94,30 @@ export async function checkSsdm(page) {
       vertexShader: source.vertexShader,
       fragmentShader: `
         uniform highp sampler2D uDepth;
+        uniform sampler2D uMasks;
         uniform float uOffset;
+        uniform float uSurveyAltitude;
+        uniform float uLogRange;
         out vec4 fragColor;
         void main(){
           float depth = texelFetch(uDepth, ivec2(gl_FragCoord.xy), 0).r;
+          if (uSurveyAltitude > 0.0) {
+            float elevation = uSurveyAltitude - (exp2(depth*uLogRange)-1.0);
+            gl_FragDepth = 0.0;
+            float snow = depth < 1.0 ? texelFetch(uMasks, ivec2(gl_FragCoord.xy), 0).g : 0.0;
+            fragColor = vec4(step(200.0, elevation), snow, 0.0, 1.0);
+            return;
+          }
           if (depth >= 1.0) discard;
           gl_FragDepth = depth + uOffset;
           fragColor = vec4(1.0, 0.0, 1.0, 1.0);
         }
       `,
       depthWrite: false,
-      uniforms: { uDepth: { value: foliage.fbo.depthTexture }, uOffset: { value: 0 } },
+      uniforms: {
+        uDepth: { value: foliage.fbo.depthTexture }, uMasks: { value: foliage.fbo.textures[1] }, uOffset: { value: 0 },
+        uSurveyAltitude: { value: 0 }, uLogRange: { value: Math.log2(camera.far + 1) },
+      },
     });
     // An isolated ridge 2.5 km away. A narrow FOV makes the default grass
     // height measurable in a small canvas even when the blade detail is gone.
@@ -123,12 +139,16 @@ export async function checkSsdm(page) {
       `,
       fragmentShader: `
         #include <logdepthbuf_pars_fragment>
-        out vec4 fragColor;
+        uniform vec4 uWeights;
+        layout(location = 0) out vec4 fragColor;
+        layout(location = 1) out vec4 mask;
         void main(){
           #include <logdepthbuf_fragment>
-          fragColor = vec4(0.14, 0.3, 0.05, 0.0);
+          fragColor = vec4(0.14, 0.3, 0.05, 1.0);
+          mask = uWeights;
         }
       `,
+      uniforms: { uWeights: { value: [1, 0, 0, 0] } },
     });
     ridgeScene.add(ridge);
     const ridgeCamera = camera.clone();
@@ -277,11 +297,89 @@ export async function checkSsdm(page) {
       const facetFlat = countMarker(-0.000002);
       render(0.35, ridgeScene, ridgeCamera);
       const facetGrass = countMarker(-0.000002);
+
+      // Pure material fixtures. With wind running and grass enabled globally,
+      // neither the depth nor pixels of a static surface should animate.
+      ridge.rotation.x = -Math.PI / 2;
+      ridge.position.z = -5;
+      ridge.scale.set(7, 4, 1);
+      ridgeCamera.position.set(0, 2.6, 0);
+      ridgeCamera.lookAt(0, 0, -5);
+      settings.set('windSpeed', 13);
+      const staticMaterials = {};
+      const changed = (a, b) => {
+        let count = 0;
+        for (let i = 0; i < a.length; i += 4) {
+          if (a[i] !== b[i] || a[i+1] !== b[i+1] || a[i+2] !== b[i+2]) count++;
+        }
+        return count;
+      };
+      for (const [i, key] of ['snowHeight', 'stoneHeight', 'dirtHeight'].entries()) {
+        ridge.material.uniforms.uWeights.value = [0, 0, 0, 0];
+        ridge.material.uniforms.uWeights.value[i + 1] = 1;
+        render(0.7, ridgeScene, ridgeCamera);
+        const noRelief = countMarker(-0.0005);
+        settings.set(key, 0.35);
+        foliage.freezeWindAt(0);
+        render(0.7, ridgeScene, ridgeCamera);
+        const first = pixels();
+        const relief = countMarker(-0.0005);
+        foliage.freezeWindAt(3.7);
+        render(0.7, ridgeScene, ridgeCamera);
+        const second = pixels();
+        staticMaterials[key] = { occluded: noRelief - relief, changed: changed(first, second),
+          depthChange: countMarker(-0.0005) - relief };
+        settings.set(key, 0);
+      }
+      ridge.material.uniforms.uWeights.value = [1, 0, 0, 0];
+      foliage.freezeWindAt(0);
+      render(0.7, ridgeScene, ridgeCamera);
+      const wind1 = pixels();
+      const depth1 = countMarker(-0.005);
+      foliage.freezeWindAt(3.7);
+      render(0.7, ridgeScene, ridgeCamera);
+      const windMotion = changed(wind1, pixels());
+      const windDepth = Math.abs(countMarker(-0.005) - depth1);
+
+      // Inspect real captured depth from above. Peaks must be present in
+      // several world regions and moving the seed must change the ranges.
+      const survey = camera.clone();
+      survey.fov = 85;
+      survey.position.set(0, 2200, 0);
+      survey.up.set(0, 0, -1);
+      survey.lookAt(0, 0, 0);
+      survey.updateProjectionMatrix();
+      const surveyAt = (seed) => {
+        settings.apply({ terrainSeed: seed, mountainHeight: 670, mountainScale: 700, mountainDensity: 0.69 });
+        terrain.update(survey);
+        render(0, scene, survey);
+        probe.material.uniforms.uSurveyAltitude.value = survey.position.y;
+        renderer.autoClear = false;
+        renderer.render(probe, survey);
+        renderer.autoClear = prevAutoClear;
+        return pixels();
+      };
+      const a = surveyAt(3);
+      const b = surveyAt(31);
+      const regions = [0, 0, 0, 0];
+      let alpineSnow = 0;
+      for (let y = 0; y < canvas.height; y++) {
+        for (let x = 0; x < canvas.width; x++) {
+          const i = (y*canvas.width + x)*4;
+          if (a[i] > 127) {
+            regions[(x >= canvas.width / 2 ? 1 : 0) + (y >= canvas.height / 2 ? 2 : 0)]++;
+            if (a[i+1] > 127) alpineSnow++;
+          }
+        }
+      }
+      const seededPeakChange = changed(a, b);
       return {
         behind, flat, short, tall, distantFlat, distantGrass, distantRidge, maxExpectedRise,
         bladeRidge, densitySilhouetteChanges, canopyPixels, canopyContrast, facetFlat, facetGrass,
+        staticMaterials, windMotion, windDepth, regions, alpineSnow, seededPeakChange,
       };
     } finally {
+      foliage.freezeWindAt(null);
       renderer.autoClear = prevAutoClear;
       probe.material.dispose();
       ridge.material.dispose();
@@ -305,5 +403,14 @@ export async function checkSsdm(page) {
   assert.ok(depth.canopyPixels > 10000 && depth.canopyContrast > 0.08 * depth.canopyPixels,
     `The distant grass canopy must retain visible contrast at normal FOV: ${result}`);
   assert.ok(depth.facetFlat - depth.facetGrass > 1000, `A coarse triangle must not suppress grass from the material mask: ${result}`);
+  for (const [key, material] of Object.entries(depth.staticMaterials)) {
+    assert.ok(material.occluded > 1000, `${key} must independently write displaced depth: ${result}`);
+    assert.equal(material.changed, 0, `${key} should not move in the wind: ${result}`);
+    assert.equal(material.depthChange, 0, `${key} depth must stay fixed in the wind: ${result}`);
+  }
+  assert.ok(depth.windMotion > 1000 && depth.windDepth > 100, `Wind must bend and change grass height: ${result}`);
+  assert.ok(depth.regions.filter((count) => count > 1000).length >= 3 && depth.seededPeakChange > 10000,
+    `Seeded mountains must occur in multiple world regions: ${result}`);
+  assert.ok(depth.alpineSnow > 1000, `Procedural mountains must feed a snow mask to the SSDM pass: ${result}`);
   return result;
 }
