@@ -1,4 +1,10 @@
-import type { Settings } from '../settings/Settings';
+import type { SettingDef, Settings } from '../settings/Settings';
+
+interface PresetAction {
+  id: string;
+  label: string;
+  apply(): void;
+}
 
 /** Small inline minus/plus icons for the collapse button. */
 const MINUS_ICON =
@@ -18,8 +24,9 @@ export class SettingsPanel {
   private readonly toggle: HTMLButtonElement;
   private readonly fpsValue: HTMLSpanElement;
   private readonly speedValue: HTMLSpanElement;
+  private readonly syncSliders: (() => void)[] = [];
 
-  constructor(private readonly settings: Settings) {
+  constructor(private readonly settings: Settings, presets: readonly PresetAction[] = []) {
     this.el = document.createElement('div');
     this.el.className = 'kyzen-settings';
 
@@ -71,8 +78,9 @@ export class SettingsPanel {
       '<b>Controls:</b> Drag to look · WASD fly · Space/Ctrl up/down · Shift sprint · Scroll = speed';
     this.body.appendChild(hint);
 
+    if (presets.length) this.body.appendChild(this.buildPresets(presets));
     for (const def of settings.defs) {
-      this.body.appendChild(this.buildSlider(def.key, def.label));
+      this.body.appendChild(this.buildSlider(def));
     }
 
     this.el.appendChild(this.body);
@@ -94,8 +102,29 @@ export class SettingsPanel {
     this.toggle.setAttribute('aria-label', collapsed ? 'Expand panel' : 'Collapse panel');
   }
 
-  private buildSlider(key: string, label: string): HTMLElement {
-    const def = this.settings.defs.find((d) => d.key === key)!;
+  private buildPresets(presets: readonly PresetAction[]): HTMLElement {
+    const group = document.createElement('fieldset');
+    group.className = 'kyzen-presets';
+    const legend = document.createElement('legend');
+    legend.textContent = 'Scene presets';
+    group.appendChild(legend);
+    for (const preset of presets) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'kyzen-preset';
+      button.dataset.viewPreset = preset.id;
+      button.textContent = preset.label;
+      button.addEventListener('click', () => {
+        preset.apply();
+        for (const sync of this.syncSliders) sync();
+      });
+      group.appendChild(button);
+    }
+    return group;
+  }
+
+  private buildSlider(def: SettingDef): HTMLElement {
+    const { key, label } = def;
 
     const row = document.createElement('label');
     row.className = 'kyzen-settings-row';
@@ -106,18 +135,26 @@ export class SettingsPanel {
 
     const valueLabel = document.createElement('span');
     valueLabel.className = 'kyzen-settings-value';
-    valueLabel.textContent = def.value.toFixed(def.step < 1 ? 2 : 0);
+    const decimals = String(def.step).includes('.')
+      ? String(def.step).split('.')[1].length
+      : 0;
     row.appendChild(valueLabel);
 
     const input = document.createElement('input');
     input.type = 'range';
+    input.name = key;
     input.min = String(def.min);
     input.max = String(def.max);
     input.step = String(def.step);
-    input.value = String(def.value);
+    const sync = () => {
+      input.valueAsNumber = def.value;
+      valueLabel.textContent = def.value.toFixed(decimals);
+    };
+    this.syncSliders.push(sync);
+    sync();
     input.addEventListener('input', () => {
-      this.settings.set(key, Number(input.value));
-      valueLabel.textContent = Number(input.value).toFixed(def.step < 1 ? 2 : 0);
+      this.settings.set(key, input.valueAsNumber);
+      sync();
     });
     row.appendChild(input);
 

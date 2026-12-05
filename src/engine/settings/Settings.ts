@@ -75,6 +75,13 @@ export class Settings {
     this.save();
   }
 
+  /** Apply a group of values with one notification and persistence write. */
+  apply(values: Readonly<Record<string, SettingValue>>): void {
+    for (const [key, value] of Object.entries(values)) this.setSilent(key, value);
+    this.onChange();
+    this.save();
+  }
+
   /** Refresh a control's displayed value (call when programmatically set). */
   refresh(): void {
     this.onChange();
@@ -84,13 +91,22 @@ export class Settings {
 /** Default world/settings UI parameters. */
 export const DEFAULT_SETTINGS = (): SettingDef[] => [
   { key: 'terrainAmplitude', label: 'Terrain height', min: 0, max: 40, step: 0.5, value: 7 },
+  { key: 'mountainHeight', label: 'Mountain height', min: 0, max: 600, step: 5, value: 0 },
   { key: 'featureScale', label: 'Feature scale', min: 0.5, max: 6, step: 0.1, value: 1.6 },
   { key: 'detailAmount', label: 'Detail roughness', min: 0, max: 2, step: 0.05, value: 0.9 },
   { key: 'terrainRange', label: 'Render range', min: 0.25, max: 4, step: 0.25, value: 1 },
-  { key: 'grassAmount', label: 'Grass coverage', min: 0, max: 1, step: 0.02, value: 0.85 },
+  { key: 'grassAmount', label: 'Grass coverage', min: 0, max: 1, step: 0.01, value: 0.85 },
   { key: 'grassDensity', label: 'Foliage density', min: 2, max: 80, step: 1, value: 24 },
   { key: 'grassHeight', label: 'Grass height', min: 0, max: 1.5, step: 0.05, value: 0.35 },
   { key: 'bumpStrength', label: 'Foliage bump', min: 0, max: 3, step: 0.1, value: 1.1 },
-  { key: 'seamSkirt', label: 'Seam skirt', min: 0, max: 8, step: 0.5, value: 0 },
-  { key: 'fogDensity', label: 'Fog (render distance)', min: 0.0002, max: 0.02, step: 0.0001, value: 0.0025 },
+  // Fog = render distance. Lower default so grass stays visible much further
+  // (still fully fogged by ~2km; raise the slider for a shorter vista).
+  { key: 'fogDensity', label: 'Fog (render distance)', min: 0.0002, max: 0.02, step: 0.0001, value: 0.0012 },
+  // Screen-space displacement grid (SSDM per-pixel pass, M2/3).
+  // Finer grid = finer blades and less crawl, at a cost in vertices.
+  { key: 'gridCell', label: 'Screen grid (px)', min: 1, max: 8, step: 1, value: 2 },
+  // Sun direction (drives terrain + foliage lighting; persisted like all above).
+  // 0-720 = two full turns so the sun can sweep all the way around twice.
+  { key: 'sunAzimuth', label: 'Sun azimuth', min: 0, max: 720, step: 5, value: 35 },
+  { key: 'sunElevation', label: 'Sun elevation', min: 0, max: 90, step: 1, value: 55 },
 ];

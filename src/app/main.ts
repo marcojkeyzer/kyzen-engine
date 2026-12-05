@@ -6,6 +6,7 @@ import { Settings, DEFAULT_SETTINGS } from '../engine/settings/Settings';
 import { SettingsPanel } from '../engine/ui/SettingsPanel';
 import { initShortcutGuard } from '../engine/ui/ShortcutGuard';
 import { Terrain } from '../engine/world/Terrain';
+import { PRESET_DEFAULTS, SCENE_PRESETS } from './scenePresets';
 import './style.css';
 
 const app = document.getElementById('app');
@@ -20,7 +21,14 @@ renderer.scene.add(terrain.group);
 const cam = new FreeCamera(renderer.camera, renderer.domElement);
 
 // Tweakable settings UI (D5) — reads the same store terrain/shader use.
-const panel = new SettingsPanel(settings);
+const panel = new SettingsPanel(settings, SCENE_PRESETS.map(({ id, label, view, settings: overrides }) => ({
+  id,
+  label,
+  apply: () => {
+    settings.apply({ ...PRESET_DEFAULTS, ...overrides });
+    cam.setView(view);
+  },
+})));
 app.appendChild(panel.el);
 
 // Top-left toolbar: reset camera + fullscreen toggle.

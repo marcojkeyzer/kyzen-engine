@@ -1,0 +1,21 @@
+import { spawn } from 'node:child_process';
+import puppeteer from 'puppeteer';
+const s = spawn('npx', ['vite', 'preview', '--port', '4173', '--strictPort'], { stdio: 'ignore' });
+await new Promise((r) => setTimeout(r, 2500));
+const b = await puppeteer.launch({ headless: true, args: ['--no-sandbox','--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader','--ignore-gpu-blocklist','--window-size=1280,800'] });
+const p = await b.newPage();
+await p.setViewport({ width: 1280, height: 800 });
+await p.goto('http://localhost:4173/', { waitUntil: 'networkidle0', timeout: 30000 });
+await p.waitForSelector('canvas', { timeout: 15000 });
+await p.click('.kyzen-btn');
+await new Promise((r) => setTimeout(r, 2000));
+await p.evaluate(() => {
+  const cam = window.__kyzen.cam.camera;
+  cam.position.set(6, 1.4, 20);
+  cam.lookAt(10, 0, 12);
+  cam.updateMatrixWorld();
+});
+await new Promise((r) => setTimeout(r, 3000));
+await p.screenshot({ path: 'scripts/shots/review_close_default.png' });
+await b.close(); s.kill();
+console.log('done');

@@ -5,11 +5,9 @@ import type { Settings } from '../settings/Settings';
 /**
  * Procedural terrain as a WORLD-ANCHORED LOD chunk grid (D1 + D2).
  *
- * The world is divided into square chunks locked to a fixed world grid. Each
- * chunk's LOD (vertex density) is chosen by its distance from the camera.
- * Because chunks are world-anchored, a given world point ALWAYS renders at the
- * same resolution and height regardless of camera position — no camera-centered
- * sliding, no "pull up/down" as you move (unlike a naive moving clipmap).
+ * LOD bands are nested, world-aligned chunk rings. Nearby rings use finer
+ * geometry; their outer edges align to the next coarser chunk grid. The
+ * height field stays world-anchored when a region switches resolution.
  *
  * All chunks of a LOD band are merged into ONE BufferGeometry (one draw call per
  * band), keeping draw-call count tiny despite thousands of chunks. Chunk world
@@ -20,9 +18,8 @@ import type { Settings } from '../settings/Settings';
  * Texturing is fully procedural (D2). Milestone 2 adds SSDM-style foliage.
  */
 
-// LOD bands. radius = outer edge of band (metres); band i covers
-// [radius of band i-1, radius of band i]. spacing * cells = edge, all powers of
-// two so vertices align across the whole world grid (no cracks between chunks).
+// LOD bands. Radius is the target half-extent before outward grid alignment.
+// spacing * cells = edge; power-of-two sizes nest across all bands.
 const LODS = [
   { spacing: 1, edge: 16, cells: 16, radius: 96 },     // highest-poly near
   { spacing: 2, edge: 32, cells: 16, radius: 256 },
@@ -48,6 +45,23 @@ const NOISE_GLSL = /* glsl */ `
     for (int i = 0; i < 5; i++){ v += a*noise(p); p *= 2.0; a *= 0.5; }
     return v;
   }
+  // World-anchored peaks for the mountain scene. Each profile carries its
+  // elevation and XZ gradient so grass and rock follow the same landform.
+  vec3 peak(vec2 xz, vec2 center, vec2 radius){
+    vec2 p = (xz - center) / radius;
+    float r = sqrt(dot(p, p) + 0.0025);
+    float flank = max(0.0, 1.0 - r);
+    return vec3(flank * flank, -2.0 * flank * p / (r * radius));
+  }
+  vec3 mountainProfile(vec2 xz){
+    return peak(xz, vec2(100, -520), vec2(295, 260))
+         + 0.55 * peak(xz, vec2(-55, -555), vec2(240, 220))
+         + 0.70 * peak(xz, vec2(-415, -950), vec2(390, 310))
+         + 0.44 * peak(xz, vec2(395, -1020), vec2(380, 350))
+         + 0.32 * peak(xz, vec2(-155, -700), vec2(560, 380))
+         + 0.34 * peak(xz, vec2(-295, 240), vec2(310, 260))
+         + 0.17 * peak(xz, vec2(-190, 105), vec2(260, 220));
+  }
   float height(vec2 xz){
     float f = uFeatureScale;
     float h = noise(xz*(0.02/f)) * 2.0 - 1.0; // broad hills
@@ -59,27 +73,42 @@ const NOISE_GLSL = /* glsl */ `
 
 const VERTEX_GLSL = /* glsl */ `
   uniform float uAmplitude;
+  uniform float uMountainHeight;
   uniform float uFeatureScale;
   uniform float uDetailAmount;
-  uniform float uSkirt;
-  attribute float aSkirt;
+  attribute vec2 aStitch;
   varying vec3 vWorld;
+  #include <common>
+  #include <logdepthbuf_pars_vertex>
 
   ${NOISE_GLSL}
 
+  float elevation(vec2 xz){
+    float y = height(xz) * uAmplitude;
+    if (uMountainHeight > 0.0) {
+      float crag = 1.0 + 0.22 * (noise(xz * 0.043) - 0.5);
+      y += uMountainHeight * mountainProfile(xz).x * crag;
+    }
+    return y;
+  }
+
   void main(){
-    // position.xz are world-space coords (baked at merge time, y=0). Boundary
-    // rows are snapped onto the coarser neighbor's grid at build time (no
-    // T-junctions), and coarse edges facing a finer band are skirted DOWN so they
-    // can't poke up through the fine surface at the band overlap (D1 seam fix).
-    vec3 wpos = vec3(position.x, height(position.xz) * uAmplitude - aSkirt * uSkirt, position.z);
+    vec2 xz = position.xz;
+    // A fine boundary midpoint lies on the coarse edge segment in 3D.
+    // Keep its XZ position rather than snapping two vertices to one point.
+    float y = any(notEqual(aStitch, vec2(0.0)))
+      ? 0.5 * (elevation(xz - aStitch) + elevation(xz + aStitch))
+      : elevation(xz);
+    vec3 wpos = vec3(xz.x, y, xz.y);
     vWorld = wpos;
     gl_Position = projectionMatrix * modelViewMatrix * vec4(wpos, 1.0);
+    #include <logdepthbuf_vertex>
   }
 `;
 
 const FRAGMENT_GLSL = /* glsl */ `
   uniform float uAmplitude;
+  uniform float uMountainHeight;
   uniform float uFeatureScale;
   uniform float uDetailAmount;
   uniform float uGrassAmount;
@@ -89,68 +118,145 @@ const FRAGMENT_GLSL = /* glsl */ `
   uniform vec3 uCam;
   uniform vec3 uGrassColor;
   uniform vec3 uGrassColor2;
+  uniform vec3 uDryGrassColor;
   uniform vec3 uDirtColor;
   uniform vec3 uRockColor;
   uniform vec3 uFogColor;
   uniform vec3 uLightDir;
   varying vec3 vWorld;
+  #include <logdepthbuf_pars_fragment>
 
   ${NOISE_GLSL}
 
-  // Foliage micro-bump field (world-space anchored, D3 principle).
-  float micro(vec2 xz){ return fbm(xz * uGrassDensity) * 2.0; }
+  float resolved(float cells){ return 1.0 - smoothstep(0.2, 0.75, cells); }
 
-  float macroH(vec2 xz){ return height(xz) * uAmplitude; }
-
-  vec3 analyticNormal(vec2 xz){
-    float e = 0.12;
-    vec3 n = normalize(vec3(
-      (macroH(xz - vec2(e,0.0)) - macroH(xz + vec2(e,0.0))),
-      2.0*e,
-      (macroH(xz - vec2(0.0,e)) - macroH(xz + vec2(0.0,e)))));
-    if (n.y < 0.0) n = -n;
-    return n;
+  float textureBand(vec2 p, float frequency, float footprint){
+    float w = resolved(frequency * footprint);
+    return w > 0.0 ? mix(0.5, noise(p * frequency), w) : 0.5;
   }
+
+  // Derivative of the same value noise used in the mesh height field.
+  vec2 noiseGradient(vec2 p){
+    vec2 i = floor(p), f = fract(p);
+    vec2 w = f*f*(3.0-2.0*f);
+    float a = hash(i), b = hash(i + vec2(1,0));
+    float c = hash(i + vec2(0,1)), d = hash(i + vec2(1,1));
+    return 6.0 * f * (1.0 - f) * vec2(mix(b-a, d-c, w.y), mix(c-a, d-b, w.x));
+  }
+
+  vec3 terrainNormal(vec2 gradient){ return normalize(vec3(-gradient.x, 1.0, -gradient.y)); }
 
   void main(){
     vec2 xz = vWorld.xz;
-    vec3 macroN = analyticNormal(xz);
+    vec2 sx = dFdx(xz), sy = dFdy(xz);
+    float footprint = max(length(sx), length(sy));
 
-    // Slope drives biome: grass on gentle slopes, rock/dirt on steep ones.
-    float slope = 1.0 - macroN.y;
-    float steep = smoothstep(0.42, 0.8, slope);
-    vec3 base = mix(uDirtColor, uRockColor, steep);
+    // Lighting samples the continuous height field, not the rasterized face.
+    // Drop unresolved octaves from its normal, but keep biome slope based on
+    // the same broad world features at every mesh LOD and camera distance.
+    float broadFreq = 0.02 / uFeatureScale;
+    vec2 biomeGradient = broadFreq * noiseGradient(xz * broadFreq);
+    vec2 gradient = biomeGradient;
+    float frequency = 0.08 / uFeatureScale, gain = 0.375;
+    for (int i = 0; i < 5; i++) {
+      float w = resolved(frequency * footprint);
+      if (i < 2 || w > 0.0) {
+        vec2 g = gain * frequency * noiseGradient(xz * frequency);
+        if (i < 2) biomeGradient += g;
+        gradient += g * w;
+      }
+      frequency *= 2.0;
+      gain *= 0.5;
+    }
+    frequency = 0.5;
+    gain = 0.125 * uDetailAmount;
+    for (int i = 0; i < 5; i++) {
+      float w = resolved(frequency * footprint);
+      if (w <= 0.0) break;
+      gradient += noiseGradient(xz * frequency) * (frequency * gain * w);
+      frequency *= 2.0;
+      gain *= 0.5;
+    }
+    biomeGradient *= uAmplitude;
+    gradient *= uAmplitude;
+    float alpine = 0.0;
+    float snow = 0.0;
+    if (uMountainHeight > 0.0) {
+      vec3 mountain = mountainProfile(xz);
+      float cragFrequency = 0.043;
+      float crag = 1.0 + 0.22 * (noise(xz * cragFrequency) - 0.5);
+      biomeGradient += mountain.yz * uMountainHeight;
+      gradient += uMountainHeight * (mountain.yz * crag + 0.22 * mountain.x * cragFrequency
+        * noiseGradient(xz * cragFrequency) * resolved(cragFrequency * footprint));
+      alpine = smoothstep(160.0, 310.0, mountain.x * uMountainHeight);
+      // Snow collects on the upper ridges, but not on near-vertical rock.
+      float snowline = 365.0 + 28.0 * textureBand(xz, 0.075, footprint);
+      snow = smoothstep(snowline - 24.0, snowline + 18.0, vWorld.y)
+           * smoothstep(0.23, 0.67, terrainNormal(biomeGradient).y);
+    }
+    float slope = 1.0 - terrainNormal(biomeGradient).y;
+    float steep = max(alpine, smoothstep(0.14, 0.38, slope));
 
-    // Foliage coverage on gentle terrain, modulated by foliage density noise.
-    float gentle = 1.0 - steep;
-    float blades = fbm(xz * uGrassDensity);
-    float grassMask = gentle * smoothstep(0.1, 0.85, blades) * uGrassAmount;
-    vec3 grass = mix(uGrassColor, uGrassColor2, fract(blades * 3.0 + noise(xz*5.0)));
-    base = mix(base, grass, grassMask);
+    // World-space soil aggregate and weathered rock. Smaller texture bands
+    // disappear by pixel footprint, not by distance or terrain triangle size.
+    float earth = 0.65 * textureBand(xz, 0.27, footprint) + 0.35 * textureBand(xz, 3.8, footprint);
+    vec3 soil = uDirtColor * mix(vec3(0.67, 0.70, 0.74), vec3(1.20, 1.15, 1.08), earth);
+    float stone = 0.72 * textureBand(xz + vec2(63.0, 12.0), 0.19, footprint)
+                + 0.28 * textureBand(xz, 1.9, footprint);
+    vec3 rock = mix(uRockColor * mix(0.69, 1.27, stone), vec3(0.71, 0.76, 0.80), snow);
 
-    // Bumpy foliage normal: blend macro normal toward micro-displaced one.
-    float e = 0.02;
-    float mb = micro(xz);
-    float mbl = micro(xz - vec2(e,0.0));
-    float mbr = micro(xz + vec2(e,0.0));
-    float mbd = micro(xz - vec2(0.0,e));
-    float mbu = micro(xz + vec2(0.0,e));
-    vec3 microN = normalize(vec3((mbl - mbr), 2.0*e, (mbd - mbu)));
-    vec3 n = normalize(macroN + microN * uBump * 0.35);
+    // The grass mask and grain keep the same world scale at all distances.
+    vec2 p = xz + vec2(28.0, -37.0);
+    float meadow = 0.65 * noise(p * 0.085) + 0.35 * noise(p * 0.33);
+    float thatch = smoothstep(0.46, 0.79, meadow);
+    vec3 grass = mix(uGrassColor2, uGrassColor, smoothstep(0.17, 0.74, meadow));
+    grass = mix(grass, uDryGrassColor, 0.46 * thatch);
+    mat2 leafGrain = mat2(0.87, -0.50, 0.50, 0.87);
+    vec2 grainScale = vec2(1.0, 0.27) * uGrassDensity;
+    vec2 grain = (leafGrain * xz) * grainScale;
+    grass *= 1.0 + (noise(grain) - 0.5) * 0.46;
 
-    // Simple directional + hemisphere lighting.
-    float diff = max(dot(n, normalize(uLightDir)), 0.0);
-    float amb = 0.55 + 0.25 * (0.5 + 0.5*n.y);
-    vec3 color = base * (amb + 0.9 * diff);
+    float patchNoise = mix(noise(xz * 0.8), noise(xz * 2.1), 0.35);
+    float threshold = mix(1.0, -0.12, uGrassAmount);
+    float grassMask = (1.0 - steep) * smoothstep(threshold, threshold + 0.12, patchNoise);
+    vec3 base = mix(mix(soil, rock, steep), grass, grassMask);
+    vec3 n = terrainNormal(gradient);
+    float bump = uBump * grassMask;
+    if (bump > 0.0) {
+      vec2 bladeGradient = transpose(leafGrain) * (noiseGradient(grain) * vec2(1.0, 0.27));
+      n = normalize(n + vec3(-bladeGradient.x, 0.0, -bladeGradient.y) * (0.23 * bump));
+    }
+
+    // A cool open sky, softer earth bounce and warm direct sun. Keep the
+    // grass in a restrained range before converting linear RGB for display.
+    float diff = max(dot(n, uLightDir), 0.0);
+    vec3 ambient = mix(vec3(0.36, 0.32, 0.27), vec3(0.62, 0.68, 0.74), 0.5 + 0.5*n.y);
+    vec3 color = base * (ambient + vec3(0.67, 0.61, 0.51) * diff);
 
     // Fog = render distance fog (nothing is culled; horizon fades out).
     float dist = length(xz - uCam.xz);
     float fog = 1.0 - exp(-uFogDensity * uFogDensity * dist * dist);
     color = mix(color, uFogColor, clamp(fog, 0.0, 1.0));
 
-    gl_FragColor = vec4(color, 1.0);
+    #include <logdepthbuf_fragment>
+    // Capture alpha is an inverse foliage mask, not opacity. Sky and opaque
+    // meshes default to alpha=1 (no foliage); the SSDM blit presents opaque RGB.
+    gl_FragColor = linearToOutputTexel(vec4(color, 1.0 - grassMask));
   }
 `;
+
+interface BandBounds {
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
+}
+
+interface BandLayout {
+  outer: BandBounds;
+  inner?: BandBounds;
+  signature: string;
+}
 
 interface LodMesh {
   mesh: THREE.Mesh;
@@ -166,11 +272,14 @@ export class Terrain {
   private readonly material: THREE.ShaderMaterial;
   private readonly cam = new THREE.Vector3();
   private readonly lightDir = new THREE.Vector3(0.6, 0.9, 0.35).normalize();
+  private lastAz = -1;
+  private lastEl = -1;
   private range = 1;
-  private snapX = 0;
-  private snapZ = 0;
+  private snapX = NaN;
+  private snapZ = NaN;
   private readonly sigs: (string | null)[] = LODS.map(() => null);
-  private readonly queuedBands = new Set<number>();
+  private readonly queuedBands = new Map<number, BandLayout>();
+  private readonly stagedBands = new Map<number, { geometry: THREE.BufferGeometry; signature: string }>();
   private static readonly frameBudget = 1; // LOD merges per frame (spread the cost)
 
   constructor(private readonly settings: Settings) {
@@ -179,9 +288,11 @@ export class Terrain {
       const template = new THREE.PlaneGeometry(lod.edge, lod.edge, lod.cells, lod.cells);
       template.rotateX(-Math.PI / 2);
       template.translate(lod.edge / 2, 0, lod.edge / 2);
+      template.deleteAttribute('normal');
+      template.deleteAttribute('uv');
       template.setAttribute(
-        'aSkirt',
-        new THREE.BufferAttribute(new Float32Array(template.attributes.position.count), 1),
+        'aStitch',
+        new THREE.BufferAttribute(new Float32Array(template.attributes.position.count * 2), 2),
       );
       const mesh = new THREE.Mesh(new THREE.BufferGeometry(), this.material);
       mesh.frustumCulled = false;
@@ -200,7 +311,7 @@ export class Terrain {
     const sx = Math.round(this.cam.x / snap) * snap;
     const sz = Math.round(this.cam.z / snap) * snap;
     const range = this.settings.get('terrainRange', 1);
-    if (sx !== this.snapX || sz !== this.snapZ || range !== this.range) {
+    if (!this.queuedBands.size && (sx !== this.snapX || sz !== this.snapZ || range !== this.range)) {
       this.snapX = sx;
       this.snapZ = sz;
       this.range = range;
@@ -213,13 +324,26 @@ export class Terrain {
     const u = this.material.uniforms;
     u.uCam.value.copy(this.cam);
     u.uAmplitude.value = s.get('terrainAmplitude', 7);
+    u.uMountainHeight.value = s.get('mountainHeight');
     u.uFeatureScale.value = s.get('featureScale', 1.6);
     u.uDetailAmount.value = s.get('detailAmount', 0.9);
     u.uGrassAmount.value = s.get('grassAmount', 0.85);
     u.uGrassDensity.value = s.get('grassDensity', 24);
     u.uBump.value = s.get('bumpStrength', 1.1);
-    u.uSkirt.value = s.get('seamSkirt', 2);
-    u.uFogDensity.value = s.get('fogDensity', 0.0025);
+    u.uFogDensity.value = s.get('fogDensity', 0.0012);
+
+    // Sun direction is a live setting (azimuth/elevation in degrees).
+    const az = s.get('sunAzimuth', 35);
+    const el = s.get('sunElevation', 55);
+    if (az !== this.lastAz || el !== this.lastEl) {
+      this.lastAz = az;
+      this.lastEl = el;
+      const a = THREE.MathUtils.degToRad(az);
+      const e = THREE.MathUtils.degToRad(el);
+      const h = Math.cos(e);
+      this.lightDir.set(h * Math.sin(a), Math.sin(e), h * Math.cos(a)).normalize();
+    }
+    u.uLightDir.value.copy(this.lightDir);
   }
 
   private buildMaterial(): THREE.ShaderMaterial {
@@ -229,182 +353,97 @@ export class Terrain {
       side: THREE.DoubleSide,
       uniforms: {
         uAmplitude: { value: 7 },
+        uMountainHeight: { value: 0 },
         uFeatureScale: { value: 1.6 },
         uDetailAmount: { value: 0.9 },
         uCam: { value: new THREE.Vector3() },
         uGrassAmount: { value: 0.85 },
         uGrassDensity: { value: 24 },
         uBump: { value: 1.1 },
-        uFogDensity: { value: 0.0025 },
-        uSkirt: { value: 2 },
-        uGrassColor: { value: new THREE.Color(0x6fae4a) },
-        uGrassColor2: { value: new THREE.Color(0x3d7a34) },
-        uDirtColor: { value: new THREE.Color(0x6b5638) },
-        uRockColor: { value: new THREE.Color(0x7d8088) },
+        uFogDensity: { value: 0.0012 },
+        uGrassColor: { value: new THREE.Color(0x758657) },
+        uGrassColor2: { value: new THREE.Color(0x44583c) },
+        uDryGrassColor: { value: new THREE.Color(0xad9a65) },
+        uDirtColor: { value: new THREE.Color(0x75604c) },
+        uRockColor: { value: new THREE.Color(0x828079) },
         uFogColor: { value: this.fogColor },
         uLightDir: { value: this.lightDir },
       },
     });
   }
 
-  private bandRange(li: number, range: number) {
-    const lod = LODS[li];
-    const r1 = lod.radius * range;
-    const r0 = li === 0 ? 0 : LODS[li - 1].radius * range;
-    return { lod, r1, r0 };
-  }
-
-  /** Compute which LOD bands need rebuilding (chunk-coverage changed). */
   private scheduleRebuild(camX: number, camZ: number, range: number): void {
-    LODS.forEach((_lod, li) => {
-      const { lod, r1 } = this.bandRange(li, range);
-      const e = lod.edge;
-      const iMin = Math.floor((camX - r1) / e);
-      const iMax = Math.floor((camX + r1) / e);
-      const jMin = Math.floor((camZ - r1) / e);
-      const jMax = Math.floor((camZ + r1) / e);
-      const sig = `${r1}|${iMin}|${iMax}|${jMin}|${jMax}`;
-      if (this.sigs[li] !== sig) this.queuedBands.add(li);
+    let inner: BandBounds | undefined;
+    LODS.forEach((lod, li) => {
+      // The next band uses this exact rectangle as its hole. Align to its
+      // chunk size so both bands tile the boundary without gaps or overlap.
+      const align = LODS[li + 1]?.edge ?? lod.edge;
+      const r = lod.radius * range;
+      const outer = {
+        minX: Math.floor((camX - r) / align) * align,
+        maxX: Math.ceil((camX + r) / align) * align,
+        minZ: Math.floor((camZ - r) / align) * align,
+        maxZ: Math.ceil((camZ + r) / align) * align,
+      };
+      const signature = JSON.stringify([outer, inner]);
+      if (signature !== this.sigs[li]) this.queuedBands.set(li, { outer, inner, signature });
+      inner = outer;
     });
   }
 
-  /** Rebuild up to frameBudget LOD band meshes per call (avoids a frame hitch). */
   private processQueue(): void {
     let built = 0;
-    for (const li of this.queuedBands) {
+    for (const [li, layout] of this.queuedBands) {
       if (built >= Terrain.frameBudget) break;
+      this.stagedBands.set(li, { geometry: this.buildBand(li, layout), signature: layout.signature });
       this.queuedBands.delete(li);
-      this.rebuildBand(li, this.snapX, this.snapZ);
       built++;
     }
+    // Stage one band per frame but publish the new layout together. Showing a
+    // new inner boundary against the old outer band would open transient gaps.
+    if (this.queuedBands.size) return;
+    for (const [li, band] of this.stagedBands) {
+      const mesh = this.lodMeshes[li].mesh;
+      mesh.geometry.dispose();
+      mesh.geometry = band.geometry;
+      this.sigs[li] = band.signature;
+      this.group.userData[String(li)] = band.geometry.attributes.position?.count ?? 0;
+    }
+    this.stagedBands.clear();
   }
 
-  private rebuildBand(li: number, camX: number, camZ: number): void {
-    const range = this.range;
-    const { lod, r1, r0 } = this.bandRange(li, range);
-    const lm = this.lodMeshes[li];
+  private buildBand(li: number, { outer, inner }: BandLayout): THREE.BufferGeometry {
+    const { lod, template } = this.lodMeshes[li];
     const e = lod.edge;
-
-    const iMin = Math.floor((camX - r1) / e);
-    const iMax = Math.floor((camX + r1) / e);
-    const jMin = Math.floor((camZ - r1) / e);
-    const jMax = Math.floor((camZ + r1) / e);
-
     const pieces: THREE.BufferGeometry[] = [];
-    for (let i = iMin; i <= iMax; i++) {
-      for (let j = jMin; j <= jMax; j++) {
-        const cx = (i + 0.5) * e;
-        const cz = (j + 0.5) * e;
-        const d = Math.max(Math.abs(cx - camX), Math.abs(cz - camZ));
-        if (d >= r0 && d < r1) {
-          const g = lm.template.clone();
-          this.adaptBoundary(g, lod.spacing, lod.edge, i, j, camX, camZ, r1);
-          this.markFinerSkirt(g, lod.edge, i, j, camX, camZ, r0);
-          g.translate(i * lod.edge, 0, j * lod.edge);
-          pieces.push(g);
-        }
+    for (let x = outer.minX; x < outer.maxX; x += e) {
+      for (let z = outer.minZ; z < outer.maxZ; z += e) {
+        if (inner && x >= inner.minX && x < inner.maxX && z >= inner.minZ && z < inner.maxZ) continue;
+        const g = template.clone();
+        if (li + 1 < LODS.length) this.stitchBoundary(g, lod, x, z, outer);
+        g.translate(x, 0, z);
+        pieces.push(g);
       }
     }
-    this.sigs[li] = `${r1}|${iMin}|${iMax}|${jMin}|${jMax}`;
-
-    const merged = pieces.length ? mergeGeometries(pieces, false) : null;
-    lm.mesh.geometry.dispose();
-    lm.mesh.geometry = merged ?? new THREE.BufferGeometry();
-
-    // Debug: expose vertex counts for the playtest harness.
-    const ud = (this.group as unknown as { userData: Record<string, number> }).userData;
-    ud[String(li)] = lm.mesh.geometry.attributes.position?.count ?? 0;
+    return (pieces.length ? mergeGeometries(pieces, false) : null) ?? new THREE.BufferGeometry();
   }
 
-  /**
-   * Boundary snapping (D1 seam fix). `geo` is a chunk at cell (i,j) with spacing
-   * `s` and local xz in [0, edge]. For each edge whose neighbor lives in a COARSER
-   * band (spacing 2*s), snap this chunk's boundary-row vertices onto that neighbor's
-   * grid. Both sides then share coincident vertices along the whole seam -> no
-   * T-junctions, no cracks. (The finer side does the adapting. Edges facing a
-   * finer/same band are left untouched — the finer chunk adapts to us instead.)
-   */
-  private adaptBoundary(
-    geo: THREE.BufferGeometry,
-    s: number,
-    edge: number,
-    i: number,
-    j: number,
-    camX: number,
-    camZ: number,
-    r1: number,
-  ): void {
-    // Neighbor is coarser iff its center lies beyond this band's outer radius.
-    const coarser = (ni: number, nj: number) => {
-      const cx = (ni + 0.5) * edge;
-      const cz = (nj + 0.5) * edge;
-      const d = Math.max(Math.abs(cx - camX), Math.abs(cz - camZ));
-      return d >= r1;
-    };
-    const snapW = coarser(i - 1, j);
-    const snapE = coarser(i + 1, j);
-    const snapS = coarser(i, j - 1);
-    const snapN = coarser(i, j + 1);
-    if (!snapW && !snapE && !snapS && !snapN) return;
+  private stitchBoundary(geo: THREE.BufferGeometry, lod: (typeof LODS)[number], x: number, z: number, outer: BandBounds): void {
+    const { edge, spacing, cells } = lod;
+    const west = x === outer.minX, east = x + edge === outer.maxX;
+    const south = z === outer.minZ, north = z + edge === outer.maxZ;
+    if (!west && !east && !south && !north) return;
 
-    const pos = geo.attributes.position as THREE.BufferAttribute;
-    const step = 2 * s;
-    const eps = 1e-3;
-    for (let k = 0; k < pos.count; k++) {
-      const x = pos.getX(k);
-      const z = pos.getZ(k);
-      const onW = x < eps;
-      const onE = x > edge - eps;
-      const onS = z < eps;
-      const onN = z > edge - eps;
-      if ((onW && snapW) || (onE && snapE)) pos.setZ(k, Math.round(z / step) * step);
-      if ((onS && snapS) || (onN && snapN)) pos.setX(k, Math.round(x / step) * step);
+    // PlaneGeometry emits rows of (cells+1) vertices, going from z=0 to
+    // z=edge after rotation. Only odd positions are coarse-edge midpoints.
+    const stride = cells + 1;
+    const stitch = geo.attributes.aStitch;
+    for (let k = 1; k < cells; k += 2) {
+      if (west) stitch.setY(k * stride, spacing);
+      if (east) stitch.setY(k * stride + cells, spacing);
+      if (south) stitch.setX(k, spacing);
+      if (north) stitch.setX(cells * stride + k, spacing);
     }
-    pos.needsUpdate = true;
-  }
-
-  /**
-   * Coarse-band seam skirt: mark the perimeter edges that face a FINER band with
-   * aSkirt so those edges dip below the fine surface in the shader. Prevents the
-   * coarse chunk from poking up through the fine surface at the band overlap
-   * (the visible "ring"). Complements boundary snapping.
-   */
-  private markFinerSkirt(
-    geo: THREE.BufferGeometry,
-    edge: number,
-    i: number,
-    j: number,
-    camX: number,
-    camZ: number,
-    r0: number,
-  ): void {
-    const finer = (ni: number, nj: number) => {
-      const cx = (ni + 0.5) * edge;
-      const cz = (nj + 0.5) * edge;
-      const d = Math.max(Math.abs(cx - camX), Math.abs(cz - camZ));
-      return d < r0;
-    };
-    const sk = {
-      w: finer(i - 1, j),
-      e: finer(i + 1, j),
-      s: finer(i, j - 1),
-      n: finer(i, j + 1),
-    };
-    if (!sk.w && !sk.e && !sk.s && !sk.n) return;
-
-    const pos = geo.attributes.position as THREE.BufferAttribute;
-    const a = geo.attributes.aSkirt as THREE.BufferAttribute;
-    const eps = 1e-3;
-    for (let k = 0; k < pos.count; k++) {
-      const x = pos.getX(k);
-      const z = pos.getZ(k);
-      const onW = x < eps;
-      const onE = x > edge - eps;
-      const onS = z < eps;
-      const onN = z > edge - eps;
-      if ((onW && sk.w) || (onE && sk.e) || (onS && sk.s) || (onN && sk.n)) a.setX(k, 1);
-    }
-    a.needsUpdate = true;
   }
 
   dispose(): void {
@@ -413,6 +452,7 @@ export class Terrain {
       lm.mesh.geometry.dispose();
       lm.template.dispose();
     }
+    for (const band of this.stagedBands.values()) band.geometry.dispose();
     this.material.dispose();
   }
 }

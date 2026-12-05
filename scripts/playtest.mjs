@@ -3,34 +3,37 @@
  *
  * Builds the app, serves it, runs it in headless Chromium with software WebGL
  * (SwiftShader), captures console / shader errors, drives the camera and
- * sliders, and records quantitative pixel stats + screenshots we can inspect.
- * Lets the engine developer self-review without a real browser/monitor.
+ * sliders, and records pixel stats plus SSDM depth/sky assertions.
  *
  * Usage:
  *   npm run build
  *   node scripts/playtest.mjs
  */
+import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdirSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import puppeteer from 'puppeteer';
+import { checkSsdm, checkTerrainTiling } from './check-ssdm.mjs';
 
 const PORT = 4173;
-const SHOTS = new URL('../scripts/shots/', import.meta.url).pathname;
-mkdirSync(SHOTS, { recursive: true });
 
 const errors = [];
 const stats = [];
 const logs = [];
 
 const server = spawn(
-  'npx',
-  ['vite', 'preview', '--port', String(PORT), '--strictPort'],
+  process.execPath,
+  [fileURLToPath(new URL('../node_modules/vite/bin/vite.js', import.meta.url)), 'preview', '--port', String(PORT), '--strictPort'],
   { stdio: 'ignore' },
 );
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const cp = (m) => process.stdout.write(`[ck] ${m}\n`);
-const withTimeout = (p, ms, tag) =>
-  Promise.race([p, sleep(ms).then(() => { throw new Error(`TIMEOUT ${tag}`); }) ]);
+const withTimeout = (p, ms, tag) => {
+  let timer;
+  const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`TIMEOUT ${tag}`)), ms); });
+  return Promise.race([p, timeout]).finally(() => clearTimeout(timer));
+};
+let browser;
 
 // Read back the rendered canvas and compute coarse statistics (works because
 // preserveDrawingBuffer is enabled). Runs inside the page.
@@ -70,7 +73,7 @@ const ANALYZE = () => {
 async function run() {
   await sleep(2500);
 
-  const browser = await puppeteer.launch({
+  browser = await puppeteer.launch({
     headless: true,
     args: [
       '--no-sandbox',
@@ -83,22 +86,36 @@ async function run() {
       '--window-size=1280,720',
     ],
   });
-  const page = await browser.newPage();
-  await page.setViewport({ width: 1280, height: 720 });
-
-  page.on('console', (m) => {
-    const t = m.text();
-    logs.push(t);
-    if (m.type() === 'error' || /shader|glsl|webgl|error/i.test(t)) errors.push(`[${m.type()}] ${t}`);
-  });
-  page.on('pageerror', (e) => errors.push(`[pageerror] ${e.message}`));
+  const url = `http://localhost:${PORT}/`;
+  const openPage = async () => {
+    const tab = await browser.newPage();
+    await tab.setViewport({ width: 1280, height: 720 });
+    tab.on('console', (m) => {
+      const t = m.text();
+      logs.push(t);
+      if (m.type() === 'error' || /shader|glsl|webgl|error/i.test(t)) errors.push(`[${m.type()}] ${t}`);
+    });
+    tab.on('pageerror', (e) => errors.push(`[pageerror] ${e.message}`));
+    await tab.goto(url, { waitUntil: 'networkidle0', timeout: 20000 });
+    return tab;
+  };
 
   cp('goto');
-  await withTimeout(page.goto(`http://localhost:${PORT}/`, { waitUntil: 'networkidle0', timeout: 20000 }), 25000, 'goto');
+  let page = await withTimeout(openPage(), 25000, 'goto');
   cp('wait canvas');
   await withTimeout(page.waitForSelector('canvas', { timeout: 15000 }), 20000, 'canvas');
   await sleep(1200);
   cp('booted');
+
+  // Terrain LOD is rebuilt over several frames. Wait for it before comparing
+  // the same camera pose; a fixed delay is unreliable on software WebGL.
+  const waitForTerrain = async () => {
+    // Let the reset pose reach terrain.update before checking the queue.
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await page.waitForFunction(() => window.__kyzen.terrain.queuedBands.size === 0);
+  };
+  await withTimeout(page.click('.kyzen-btn'), 8000, 'reset-click');
+  await waitForTerrain();
 
   const glInfo = await page.evaluate(() => {
     const c = document.querySelector('canvas');
@@ -109,8 +126,7 @@ async function run() {
   const dbg = await page.evaluate(() => JSON.stringify(window.__kyzen.terrain.group.userData));
   logs.push(`Chunk counts per LOD: ${dbg}`);
 
-  // Snapshot with pixel stats (read via getImageData — CDP screenshots crash
-  // SwiftShader under the heavy instanced scene).
+  // Analyze canvas pixels without HUD overlays.
   const snap = async (label) => {
     const s = await page.evaluate(ANALYZE);
     stats.push(`  ${label.padEnd(18)} ${JSON.stringify(s)}`);
@@ -140,15 +156,23 @@ async function run() {
   });
   logs.push(`Frame stability (lower=better, 0 = perfectly static): ${JSON.stringify(stability)}`);
 
+  // FPS readout from the settings panel (updated ~4x/sec by the app).
+  await sleep(300);
+  const fpsRead = await page.evaluate(() => {
+    const stats = Array.from(document.querySelectorAll('.kyzen-stat'));
+    return stats[0] ? stats[0].textContent : '?';
+  });
+  logs.push(`FPS readout (SwiftShader): ${fpsRead}`);
+
   await snap('1_initial');
   stats.push('');
 
   // Free camera: move forward with W, then strafe left with A.
   async function hold(key, ms) {
     await page.keyboard.down(key);
-    await sleep(ms);
+    await sleep(ms + 500); // hold longer so SwiftShader's ~1 FPS still registers movement.
     await page.keyboard.up(key);
-    await sleep(250);
+    await sleep(500);
   }
   cp('move w');
   await withTimeout(hold('w', 700), 7000, 'move-w');
@@ -158,7 +182,7 @@ async function run() {
   // Reset button should restore the initial pose -> stats should match shot 1.
   cp('reset click');
   await withTimeout(page.click('.kyzen-btn'), 8000, 'reset-click');
-  await sleep(400);
+  await waitForTerrain();
   const resetPos = await page.evaluate(() => {
     const p = window.__kyzen.cam.camera.position;
     return p.x.toFixed(1) + ',' + p.y.toFixed(1) + ',' + p.z.toFixed(1);
@@ -166,7 +190,7 @@ async function run() {
   logs.push(`Camera pos after reset: ${resetPos}`);
   await snap('3_after_reset');
   const init = stats.find((s) => s.includes('1_initial'))?.match(/\{.*\}/)?.[0];
-  const reset = stats.find((s) => s.includes('5_after_reset'))?.match(/\{.*\}/)?.[0];
+  const reset = stats.find((s) => s.includes('3_after_reset'))?.match(/\{.*\}/)?.[0];
   logs.push(`Reset matches initial? ${init === reset ? 'YES' : 'NO'}`);
 
   const sliderNames = await page.evaluate(() =>
@@ -189,7 +213,7 @@ async function run() {
       label,
       value,
     );
-    await sleep(400);
+    await sleep(1200); // wait for slow SwiftShader frames
   };
 
   await setSlider('Terrain height', 34);
@@ -201,7 +225,61 @@ async function run() {
   await setSlider('Foliage density', 60);
   await snap('6_dense_foliage');
 
-  await browser.close();
+  logs.push(`SSDM depth/ridge probe: ${await checkSsdm(page)}`);
+  logs.push(`Terrain LOD tiling: ${await checkTerrainTiling(page)}`);
+
+  // Drive the same controls as the screenshot runner and verify the slider
+  // readouts, camera controller, and reload persistence all agree.
+  const presetSnapshot = () => page.evaluate(() => {
+    const { cam, terrain } = window.__kyzen;
+    return {
+      position: cam.camera.position.toArray(),
+      direction: cam.camera.getWorldDirection(cam.camera.position.clone()).toArray(),
+      speed: cam.getSpeed(),
+      height: terrain.settings.get('grassHeight'),
+      mountain: terrain.settings.get('mountainHeight'),
+      density: terrain.settings.get('grassDensity'),
+      range: terrain.settings.get('terrainRange'),
+      fog: terrain.settings.get('fogDensity'),
+      sliderMismatches: Array.from(document.querySelectorAll('.kyzen-settings input')).filter((input) =>
+        input.valueAsNumber !== terrain.settings.get(input.name) ||
+        Number(input.parentElement.querySelector('.kyzen-settings-value').textContent) !== input.valueAsNumber,
+      ).map((input) => input.name),
+    };
+  });
+  const tallPreset = '[data-view-preset="tall-grass"]';
+  await page.focus(tallPreset);
+  await page.keyboard.press('Space');
+  const tall = await presetSnapshot();
+  assert.deepEqual(tall.position, [6.8, 1.9, 19]);
+  assert.ok(tall.direction[0] > 0.3 && tall.direction[2] < -0.8, 'Tall grass camera must aim at its preset target');
+  assert.deepEqual([tall.height, tall.density, tall.range, tall.speed], [1.05, 36, 1, 6]);
+  assert.deepEqual(tall.sliderMismatches, []);
+  // A new tab in the same browser context loads the same saved settings
+  // and pose without reloading a live SwiftShader context in place.
+  cp('reopen for preset persistence');
+  await page.close();
+  page = await withTimeout(openPage(), 25000, 'reopen');
+  await page.waitForFunction(() => !!window.__kyzen);
+  const restored = await presetSnapshot();
+  assert.deepEqual(restored, tall, 'Both camera and settings should survive reload');
+  await page.click('[data-view-preset="grass-ground-level"]');
+  const ground = await presetSnapshot();
+  assert.deepEqual(ground.position, [6, 1.4, 20]);
+  assert.deepEqual([ground.height, ground.density, ground.speed], [0.35, 32, 5]);
+  await page.click('[data-view-preset="mountain-overlook"]');
+  await waitForTerrain();
+  const mountain = await presetSnapshot();
+  assert.deepEqual(mountain.position, [-215, 145, 255]);
+  assert.deepEqual([mountain.mountain, mountain.fog, mountain.speed], [445, 0.0004, 32]);
+  assert.deepEqual(mountain.sliderMismatches, []);
+  assert.equal(await page.evaluate(() => window.__kyzen.terrain.material.uniforms.uMountainHeight.value), 445);
+  await page.click('[data-view-preset="meadow-overview"]');
+  const overview = await presetSnapshot();
+  assert.deepEqual(overview.position, [0, 20, 40]);
+  assert.deepEqual([overview.density, overview.fog, overview.speed, overview.mountain], [24, 0.0008, 16, 0]);
+  assert.deepEqual([...ground.sliderMismatches, ...overview.sliderMismatches], []);
+  logs.push('Scene presets: settings, sliders, camera orientation and reload passed');
 }
 
 try {
@@ -209,12 +287,17 @@ try {
 } catch (e) {
   errors.push(`[harness] ${e.message}`);
 } finally {
-  server.kill();
+  try {
+    await browser?.close();
+  } finally {
+    server.kill();
+  }
 }
 
 console.log('\n===== LOGS =====');
 logs.forEach((l) => console.log('  ' + l));
-console.log('\n===== PIXEL STATS (per screenshot) =====');
+console.log('\n===== PIXEL STATS (per view) =====');
 stats.forEach((s) => console.log(s));
 console.log('\n===== PROBLEMS (shader/console errors) =====');
-console.log(errors.length ? errors.join('\n') : 'none');
+console.log(errors.length ? [...new Set(errors)].join('\n') : 'none');
+if (errors.length) process.exitCode = 1;

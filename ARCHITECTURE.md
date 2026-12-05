@@ -15,12 +15,12 @@
 
 - **Milestone 1 (DONE):** Procedural clipmap terrain with distance-based LOD (resolution
   reduction, no culling), procedural texturing, and a tweakable settings UI.
-- **Milestone 2 (DONE, first cut):** Screen-space foliage (SSDM-style) pass on the terrain —
-  see `src/engine/renderer/ssdm/FoliagePass.ts`. Renders terrain to a color+depth FBO, then a
-  fullscreen pass raymarches a world-anchored grass field in a grass shell. See D3 for details.
-- **M2.1 (NEXT):** foliage pass writes perturbed depth so blades occlude dynamic objects
-  (`gl_FragDepth`, GLSL3), then tile classification + distance-adaptive steps (M3).
-- **Milestone 3 (LATER):** Runtime SDF editing / destruction, worker-thread generation.
+- **M2 / M2.1 (DONE):** SSDM terrain foliage with world-anchored screen-grid displacement
+  and logarithmic depth; supersedes the original fullscreen raymarch. See D3.
+- **M3 (NEXT):** Classify tiles to skip empty sky and non-foliage terrain without reducing
+  grass detail at range.
+- **Milestone 4 (LATER):** Seeded 3D SDF world + runtime editing / destruction.
+- **Milestone 5 (LATER):** Worker-thread / compute chunk generation.
 
 ---
 
@@ -36,45 +36,25 @@ Distance culling is the enemy of that. We pay the cost of drawing far geometry b
 *proportionally fewer triangles*, keeping total triangle/vertex count bounded and
 predictable while never creating visible "empty" distance.
 
-**Implementation (current, DONE): a world-anchored LOD chunk grid.** The world is divided into
-square chunks **locked to a fixed world grid**; each chunk's LOD (vertex density) is chosen by
-its distance from the camera. Key property: a given world point ALWAYS renders at the same
-resolution and height, regardless of camera position. All chunks of a LOD band are merged into
-one geometry (one draw call per band), so five bands ≈ five draw calls.
+**Implementation:** world-anchored, nested rectangular bands of square chunks. Each fine
+band's outer rectangle aligns to the next coarser chunk grid and is exactly that band's inner
+hole. Each point in the footprint belongs to one band. Sampling stays on a fixed world grid
+as the camera moves, though a point can change resolution when a band crosses it. Merged chunks
+keep it to one draw call per band.
 
-**Why we abandoned the camera-centered clipmap (worked, then rejected):** an earlier version used
-concentric rings centered on the camera. Because ring boundaries sweep across the world as you
-pan, the SAME world point gets sampled at DIFFERENT resolutions over time — the terrain appeared
-constantly "pulled up/down" (fine ring over a peak vs coarse ring) and distant terrain "jumped".
-Snapping/grid-geomorphing reduced but could not remove that, since it's inherent to a
-camera-centered window. **World-anchored chunks remove it by construction.** (A naive clipmap also
-bundles all LOD resolution changes into a few big transitions; chunks distribute them per-chunk.)
+**Seam handling:** fine boundary midpoints interpolate the height of their two coarse edge
+endpoints, so the two meshes meet without collapsing vertices. Meshes are prepared one band per
+frame and published together; a new inner seam never meets a stale outer seam. This replaces
+independent center-distance chunk tests, boundary snapping, and coarse-edge skirts, which could
+hide grass at gaps or overlapping edges.
 
-**Seam handling (DONE, two complementary fixes):**
-1. **Boundary snapping:** a finer chunk's boundary row that faces a coarser neighbor is snapped onto
-the coarser grid at build time, so both sides share coincident vertices along the whole seam → no
-T-junction cracks.
-2. **Coarse-edge skirt:** at a band boundary, the fine and coarse chunks of *different sizes* overlap
-by design (variable-size chunk LOD can't tile a curved boundary without overlap). The coarse chunk's
-inner edges are displaced DOWN in the shader (per-vertex `aSkirt`) so they can't poke up through the
-fine surface — removing the visible "ring" at the overlap. Depth is a live UI setting (`Seam skirt`).
+**Remaining refinement:** the change in resolution can still cause a discrete height pop;
+geomorphing could blend between densities. On slower devices the first staged layout can take
+several frames to appear.
 
-Known limit: because variable-size chunks inherently overlap at LOD boundaries, this is a mitigation,
-not perfection. A fully airtight alternative is unified-size chunks or quadtree-block LOD (no overlap
-by construction); that's a larger rewrite left as an option if seams remain.
-
-**Remaining refinement (logged, not yet done):** when a chunk crosses an LOD-band boundary it
-regenerates at a new density — a small discrete "pop" (now crack-free thanks to skirts). Future:
-per-vertex geomorphing so band transitions blend instead of popping (Transvoxel-style), and an
-optional skirt for the outermost render edge.
-
-**Verification (DONE):** see `scripts/playtest.mjs` — headless-Chromium/SwiftShader harness that
-captures shader errors, measures frame-to-frame stability (drift = 0 when still), drives the
-camera + sliders, and records pixel statistics + screenshots.
-
-**Later refinement (logged, not yet done):** vertex-shader geomorphing and transvoxel-style
-seam stitching for even cleaner boundary transitions, and non-linear (power) vertex
-distribution so density falls off faster with distance.
+**Verification:** `scripts/playtest.mjs` checks actual merged chunk footprints for holes and
+overlap, verifies the atomic swap, and exercises camera movement and stationary rendering in
+Chromium/SwiftShader.
 
 ---
 
@@ -88,8 +68,11 @@ procedural in the shader from world-space noise.
 becomes a live tweakable parameter; aligns with the "reduce resolution / procedural LOD"
 goal (the same math drives every LOD ring, so they always match).
 
-**Scope:** terrain height + albedo + slope-based grass/foliage are all procedural now.
-Dedicated foliage *geometry* (grass blades, leaves) will come as the SSDM-style pass.
+**Scope:** terrain height, normals, and slope-based grass coverage are evaluated in world
+space. Coverage uses the broad height-field slope, not coarse triangle normals. Soil and
+rock are footprint-filtered; meadow moisture, dry thatch, and leaf grain retain their detail
+at range. Warm sunlight and cool sky light shade the terrain. SSDM adds relief and fine grain
+on the displaced grass surface.
 
 **Later refinement:** a seeded 3D noise / SDF so the world is *volumetrically*
 defined (terrain overhangs, caves) and destruction-ready. Right now height is a 2D
@@ -107,21 +90,32 @@ G-Buffer, rather than spawning millions of real foliage triangles.
 mesh LOD — you can have thick foliage *and* low triangle counts, which is exactly the
 "D3 + D1" combination the product needs.
 
-**How it will work (Milestone 2), our design:**
-1. **Pass 1 — Coarse G-Buffer:** render the low-poly terrain to a G-Buffer
-   (camera-relative world position, world normal, material/foliage ID, displacement params).
-2. **Pass 2 — Screen-space displacement:** displace an indexed screen-space grid in world
-   space using a **world-space anchored** procedural density field, writing perturbed depth.
-3. **Anchoring is world-space, never mesh UVs** — so when LOD changes or terrain deforms,
-   grass stays put (no swimming).
+**How it works (implemented), our design:**
+1. **Capture:** render terrain to a linear RGB + depth target at drawing-buffer resolution.
+   Capture alpha stores `1 - grassMask` from the terrain material itself. Sky/opaque
+   non-terrain use alpha 1; the composite writes opaque display color.
+2. **Blit:** copy every pixel's color (converted to output color space) and depth
+   (`gl_FragDepth`, `AlwaysDepth`). The depth test must be enabled even for an unconditional
+   copy. Never reproject the base terrain through the grid: that caused stacked texture rows.
+3. **Displace:** reproject an indexed screen grid (default 2 px cells) lifted by a world-
+   anchored tuft heightfield with lean and fine blade relief. Capture, displacement and
+   later forward rendering use Three.js logarithmic depth. At silhouettes, reconstruct
+   one-sided normals and snap neighboring sky grid vertices to real ridge samples. Allow
+   grass to draw into sky only when its source is on the terrain; reject depth bridges.
+4. **Shade at a fixed world scale:** sample the same grass height, lean, coverage, and leaf
+   grain at every distance. Do not fade to a shell or blend into coarser clumps. The grid
+   still writes displaced depth to the view limit. Fog affects appearance rather than
+   geometry. Fixed-scale grass can alias when its detail becomes subpixel.
 
 **Deliberate divergences from the research (things we think we can do better):**
 - We anchor foliage by **3D world position** from the start, so LOD/deformation changes
   are safe by construction (the research stresses this is critical — we bake it in).
-- We'll gate foliage with **distance-adaptive raymarch steps** (dense near, cheap far),
-  and only write depth in the near field so Early-Z stays enabled mid/far field.
-- We keep foliage as a **screen-space micro-*detail*** layer rather than full silhouette
-  replacement; this avoids the research's silhouette-extension artifacts entirely.
+- Flat and extruded grass share the same procedural material mask. Reconstructed triangle
+  normals steer the displacement but never veto the material's grass coverage.
+- Multi-pass rendering runs with `renderer.autoClear = false` + explicit sky-colored
+  clears (a raw `render(mesh)` auto-clear uses a stale black clear color and wipes passes).
+- Foliage is still a **screen-space micro-detail** layer. Its silhouette can rise above
+  the ground, but the grid must attach to captured terrain rather than extruding sky.
 
 ---
 
@@ -151,6 +145,11 @@ everything from terrain amplitude to LOD density to fog distance to foliage colo
 ([`src/engine/settings/Settings.ts`](src/engine/settings/Settings.ts)). Backends read the
 same object every frame (cheap), so UI changes take effect immediately.
 
+[Scene presets](src/app/scenePresets.ts) apply a complete settings snapshot and a camera
+position and target. Both are saved through the normal settings and camera persistence paths.
+`npm run screenshots` activates the same preset buttons in Chromium and uses their IDs as
+gallery filenames; there is no separate list of screenshot poses.
+
 ---
 
 ## D6 — Commit policy
@@ -161,13 +160,35 @@ same object every frame (cheap), so UI changes take effect immediately.
 
 ---
 
+## D7 — Session continuity: keep a `CONTEXT.md`
+
+**Decision:** Keep a short, hand-edited `CONTEXT.md` at the repository root that records the
+*current task*, *recent decisions*, *known blockers*, and *next concrete step*. Read it at the
+start of every session, update it whenever the task changes, and treat it as the canonical
+session-to-session memory bridge.
+
+**Why:** This agent has no persistent memory across restarts. `ARCHITECTURE.md` records stable
+decisions, but it is too heavy for the rapidly changing "what am I doing right now" state. A
+dedicated context file lets work resume in the middle of a milestone without re-discovering the
+roadmap.
+
+**Rules for `CONTEXT.md`:**
+1. Keep it under ~60 lines. No prose essays.
+2. Sections: `Current task`, `Status`, `Recently done`, `Next step`, `Blockers`, `Notes`.
+3. Update it immediately when a milestone shifts or sub-task completes.
+4. Do not duplicate `ARCHITECTURE.md`; reference decisions (e.g., "per D3") instead of restating.
+
+**File:** [`../CONTEXT.md`](../CONTEXT.md)
+
+---
+
 ## Roadmap (in dependency order)
 
 - [x] **M1:** Procedural clipmap terrain (distance-based LOD, no culling) + procedural texturing + settings UI.
-- [ ] **M1.5 (optional, deferred):** overlap-free LOD via uniform-size or quadtree-block chunks — removes LOD-band seams by construction. Contained to `Terrain.ts`; not required to proceed.
-- [x] **M2:** Screen-space foliage (SSDM-style) pass: FBO capture → world-anchored screen-space grass raymarch (`FoliagePass`).
-- [ ] **M2.1:** grass pass writes perturbed depth (`gl_FragDepth`) so blades occlude objects.
-- [ ] **M3:** Tiled foliage classification (skip sky/rock tiles) + distance-adaptive raymarch steps.
+- [x] **M1.5:** overlap-free LOD with aligned nested chunk bounds and stitched boundary heights.
+- [x] **M2:** Screen-space foliage: terrain capture → world-anchored displaced grid (`FoliagePass`).
+- [x] **M2.1:** Blit and grass pass write compatible depth for later forward objects.
+- [ ] **M3:** Tiled foliage classification without distance-based grass blending.
 - [ ] **M4:** Seeded 3D SDF world (overhangs, caves) + destruction deltas + re-extraction.
 - [ ] **M5:** WebGPU renderer backend behind the same `Renderer` interface.
 - [ ] **M6:** Worker-thread / compute chunk generation, zero-alloc buffer pool.

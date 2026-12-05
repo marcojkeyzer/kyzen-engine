@@ -40,6 +40,18 @@ Controls: **drag to look**, **WASD/arrows** to move, **Space/Ctrl** up/down, **S
 and the **Reset camera** button (top-left).
 
 See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the full architectural decisions log.
+Run `npm run playtest` for the headless Chromium render, depth, and sky regression checks.
+
+## Screenshots
+
+Choose **Scene presets** in the settings panel to load the camera and settings from any of these shots:
+
+- [Mountain overlook](screenshots/mountain-overlook.webp) — a snowy summit above the meadow and distant horizon
+- [Meadow overview](screenshots/meadow-overview.webp) — a wide view with lighter fog
+- [Ground-level grass](screenshots/grass-ground-level.webp) — a close look at the blades
+- [Tall grass](screenshots/tall-grass.webp) — taller grass with low, angled sunlight
+
+Run `npm run screenshots` to regenerate the gallery from the same in-app presets.
 
 ## Project layout
 
@@ -58,11 +70,12 @@ src/
 
 ## Roadmap
 
-- [x] Procedural clipmap terrain (distance-based LOD, no culling) + procedural texturing + settings UI
-- [ ] Screen-space foliage (SSDM-style) pass: coarse G-Buffer → world-anchored displacement
-- [ ] Tiled foliage classification + distance-adaptive raymarch steps
-- [ ] Seeded 3D SDF world (overhangs, caves) + destruction deltas
-- [ ] WebGPU renderer backend behind the same `Renderer` interface
-- [ ] Worker-thread / compute chunk generation
+- [x] **M1:** Procedural clipmap terrain (distance-based LOD, no culling) + procedural texturing + settings UI
+- [x] **M2:** Screen-space foliage (SSDM): terrain capture → world-anchored displaced grid (`FoliagePass.ts`)
+- [x] **M2.1:** Terrain and grass write consistent depth for later forward objects
+- [ ] **M3:** Tiled foliage classification without distance-based grass blending — *next*
+- [ ] **M4:** Seeded 3D SDF world (overhangs, caves) + destruction deltas
+- [ ] **M5:** WebGPU renderer backend behind the same `Renderer` interface
+- [ ] **M6:** Worker-thread / compute chunk generation
 
 MIT License.

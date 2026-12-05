@@ -1,5 +1,11 @@
 import * as THREE from 'three';
 
+export interface CameraView {
+  position: readonly [number, number, number];
+  target: readonly [number, number, number];
+  speed?: number;
+}
+
 /**
  * Free-fly camera: drag to look, WASD/arrows to move, Space/Control for vertical,
  * Shift to sprint. `reset()` returns it to its starting pose (wired to a UI button).
@@ -12,6 +18,7 @@ export class FreeCamera {
   private readonly startPitch: number;
   private readonly startYaw: number;
   private readonly startSpeed: number;
+  private static readonly STORAGE_KEY = 'kyzen.engine.camera.v1';
 
   private yaw = 0;
   private pitch = -0.46;
@@ -31,8 +38,42 @@ export class FreeCamera {
     this.startPitch = this.pitch;
     this.startYaw = this.yaw;
     this.startSpeed = this.speed;
+    this.load();
     this.applyOrientation();
     this.bind();
+  }
+
+  /** Persist position/orientation/speed so a reload resumes the session. */
+  private save(): void {
+    try {
+      localStorage.setItem(
+        FreeCamera.STORAGE_KEY,
+        JSON.stringify({
+          pos: this.camera.position.toArray(),
+          yaw: this.yaw,
+          pitch: this.pitch,
+          speed: this.speed,
+        }),
+      );
+    } catch {
+      /* storage may be unavailable */
+    }
+  }
+
+  private load(): void {
+    try {
+      const raw = localStorage.getItem(FreeCamera.STORAGE_KEY);
+      if (!raw) return;
+      const c = JSON.parse(raw) as { pos: [number, number, number]; yaw: number; pitch: number; speed: number };
+      if (Array.isArray(c.pos) && c.pos.length === 3) {
+        this.camera.position.fromArray(c.pos);
+        this.yaw = c.yaw ?? this.startYaw;
+        this.pitch = c.pitch ?? this.startPitch;
+        this.speed = c.speed ?? this.startSpeed;
+      }
+    } catch {
+      /* ignore corrupt/unavailable storage */
+    }
   }
 
   /** Read the current fly speed (so the UI can display it). */
@@ -40,13 +81,30 @@ export class FreeCamera {
     return this.speed;
   }
 
-  /** Reset camera to its starting pose. */
+  /** Jump to a preset and synchronize drag-to-look and reload persistence. */
+  setView({ position, target, speed = this.speed }: CameraView): void {
+    this.keys.clear();
+    this.camera.position.set(...position);
+    this.camera.lookAt(...target);
+    this.yaw = this.camera.rotation.y;
+    this.pitch = this.camera.rotation.x;
+    this.speed = Math.min(FreeCamera.maxSpeed, Math.max(FreeCamera.minSpeed, speed));
+    this.applyOrientation();
+    this.save();
+  }
+
+  /** Reset camera to its starting pose and clear the saved pose. */
   reset(): void {
     this.pitch = this.startPitch;
     this.yaw = this.startYaw;
     this.speed = this.startSpeed;
     this.camera.position.copy(this.startPos);
     this.applyOrientation();
+    try {
+      localStorage.removeItem(FreeCamera.STORAGE_KEY);
+    } catch {
+      /* ignore */
+    }
   }
 
   /** Advance movement by frame delta (seconds). */
@@ -73,6 +131,7 @@ export class FreeCamera {
       const sprint = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
       const speed = this.speed * (sprint ? 3 : 1);
       this.camera.position.addScaledVector(move, speed * delta);
+      this.save();
     }
   }
 
@@ -85,6 +144,7 @@ export class FreeCamera {
 
     const onDown = (e: MouseEvent) => {
       if (e.button !== 0 && e.button !== 2) return;
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
       this.dragging = true;
       this.lastX = e.clientX;
       this.lastY = e.clientY;
@@ -101,6 +161,7 @@ export class FreeCamera {
       this.pitch -= dy * 0.003;
       this.pitch = Math.max(-1.35, Math.min(1.35, this.pitch));
       this.applyOrientation();
+      this.save();
     };
     const onUp = (e: MouseEvent) => {
       this.dragging = false;
@@ -108,17 +169,26 @@ export class FreeCamera {
       if (e.button === 2) e.preventDefault();
     };
     const onKeyDown = (e: KeyboardEvent) => {
+      // Don't hijack keyboard activation of presets or slider adjustment.
+      if (e.target instanceof HTMLElement && (
+        (e.code === 'Space' && e.target.closest('button')) ||
+        (e.code.startsWith('Arrow') && e.target.matches('input, select'))
+      )) return;
       // Don't treat Ctrl/Meta+letter combos (browser shortcuts) as movement.
       if ((e.ctrlKey || e.metaKey) && e.code.startsWith('Key')) return;
       this.keys.add(e.code);
       if (['Space', 'ArrowUp', 'ArrowDown'].includes(e.code)) e.preventDefault();
     };
-    const onKeyUp = (e: KeyboardEvent) => this.keys.delete(e.code);
+    const onKeyUp = (e: KeyboardEvent) => {
+      this.keys.delete(e.code);
+      this.save();
+    };
     const onBlur = () => this.keys.clear();
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
       const factor = e.deltaY < 0 ? 1.25 : 0.8;
       this.speed = Math.min(FreeCamera.maxSpeed, Math.max(FreeCamera.minSpeed, this.speed * factor));
+      this.save();
     };
 
     this.dom.addEventListener('mousedown', onDown);

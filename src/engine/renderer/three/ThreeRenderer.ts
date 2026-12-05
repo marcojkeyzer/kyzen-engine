@@ -18,6 +18,7 @@ export class ThreeRenderer implements Renderer {
   readonly camera: THREE.PerspectiveCamera;
 
   private readonly renderer: THREE.WebGLRenderer;
+  private readonly drawSize = new THREE.Vector2();
 
   constructor(container: HTMLElement, private readonly foliage?: FoliagePass) {
     this.renderer = new THREE.WebGLRenderer({
@@ -44,9 +45,10 @@ export class ThreeRenderer implements Renderer {
   }
 
   resize(width: number, height: number): void {
-    this.renderer.setSize(width, height, false);
-    this.foliage?.resize(width, height);
-    this.camera.aspect = width / Math.max(1, height);
+    this.renderer.setSize(Math.max(1, width), Math.max(1, height), false);
+    this.renderer.getDrawingBufferSize(this.drawSize);
+    this.foliage?.resize(this.drawSize.x, this.drawSize.y);
+    this.camera.aspect = this.drawSize.x / this.drawSize.y;
     this.camera.updateProjectionMatrix();
   }
 
