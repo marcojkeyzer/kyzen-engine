@@ -18,7 +18,10 @@ export interface Renderer {
    * Render one frame of a world. The world is a plain snapshot of scene data
    * (or the scene graph itself). The renderer decides how to draw it.
    */
-  render(world: unknown): void;
+  render(world: unknown, trackGpuCompletion?: boolean): void;
+
+  /** Optional backpressure for unpaced rendering; never wait synchronously. */
+  canSubmitFrame?(): boolean;
 
   /** Release GPU resources. */
   dispose(): void;

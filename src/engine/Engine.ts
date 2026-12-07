@@ -14,12 +14,13 @@ export class Engine {
     readonly renderer: Renderer,
     private readonly world: unknown = {},
     private readonly onFrame?: (delta: number, elapsed: number) => void,
+    isUncapped?: () => boolean,
   ) {
     this.loop = new GameLoop((delta, elapsed) => {
       // Future: run ECS/physics systems here, then update world, then render.
       this.onFrame?.(delta, elapsed);
-      this.renderer.render(this.world);
-    });
+      this.renderer.render(this.world, isUncapped?.());
+    }, isUncapped, () => this.renderer.canSubmitFrame?.() ?? true);
   }
 
   /** Boot the loop. */

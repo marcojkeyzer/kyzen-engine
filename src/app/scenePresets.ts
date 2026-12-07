@@ -1,4 +1,5 @@
 import type { CameraPose, CameraView, FreeCamera } from '../engine/camera/FreeCamera';
+import { parseBiomeRoster } from '../engine/settings/Biomes';
 import { DEFAULT_SETTINGS, type Settings } from '../engine/settings/Settings';
 
 interface ScenePreset {
@@ -10,9 +11,10 @@ interface ScenePreset {
 
 // Start each scene from defaults so its appearance doesn't depend on the
 // previous preset or any manual slider changes. IDs match gallery filenames.
-export const PRESET_DEFAULTS = Object.fromEntries(DEFAULT_SETTINGS().map(({ key, value }) => [key, value]));
+const PRESET_DEFAULTS = Object.fromEntries(DEFAULT_SETTINGS().map(({ key, value }) => [key, value]));
 
 const CUSTOM_PRESET_KEY = 'kyzen.engine.custom-preset.v1';
+const NAMED_SCENES_KEY = 'kyzen.engine.named-scenes.v1';
 
 function isCameraPose(value: unknown): value is CameraPose {
   if (!value || typeof value !== 'object') return false;
@@ -21,24 +23,33 @@ function isCameraPose(value: unknown): value is CameraPose {
     Number.isFinite(pose.yaw) && Number.isFinite(pose.pitch) && Number.isFinite(pose.speed);
 }
 
+function captureScene(settings: Settings, camera: FreeCamera) {
+  return { settings: settings.snapshot(), camera: camera.getPose(), biomeRoster: settings.biomes };
+}
+
+function decodeScene(settings: Settings, saved: unknown) {
+  if (!saved || typeof saved !== 'object') return null;
+  const scene = saved as { settings?: unknown; camera?: unknown; biomeRoster?: unknown };
+  const values = settings.parseSnapshot(scene.settings);
+  return values && isCameraPose(scene.camera) ? { values, pose: scene.camera, roster: parseBiomeRoster(scene.biomeRoster) } : null;
+}
+
+function applyScene(settings: Settings, camera: FreeCamera, scene: NonNullable<ReturnType<typeof decodeScene>>): void {
+  settings.apply({ ...PRESET_DEFAULTS, ...settings.savedBiomePresets(), ...scene.values }, scene.roster);
+  camera.setPose(scene.pose);
+}
+
 export function createCustomPreset(settings: Settings, camera: FreeCamera) {
   const read = () => {
-    try {
-      const raw = localStorage.getItem(CUSTOM_PRESET_KEY);
-      if (!raw) return null;
-      const saved = JSON.parse(raw) as { settings?: unknown; camera?: unknown } | null;
-      const values = settings.parseSnapshot(saved?.settings);
-      return values && isCameraPose(saved?.camera) ? { values, pose: saved.camera } : null;
-    } catch {
-      return null;
-    }
+    try { return decodeScene(settings, JSON.parse(localStorage.getItem(CUSTOM_PRESET_KEY) ?? 'null')); }
+    catch { return null; }
   };
   return {
     hasSaved: () => read() !== null,
     save(): boolean {
       try {
         // One write ties the view to the settings, separate from live saves.
-        localStorage.setItem(CUSTOM_PRESET_KEY, JSON.stringify({ settings: settings.snapshot(), camera: camera.getPose() }));
+        localStorage.setItem(CUSTOM_PRESET_KEY, JSON.stringify(captureScene(settings, camera)));
         return true;
       } catch {
         return false;
@@ -47,19 +58,62 @@ export function createCustomPreset(settings: Settings, camera: FreeCamera) {
     load(): boolean {
       const saved = read();
       if (!saved) return false;
-      settings.apply(saved.values);
-      camera.setPose(saved.pose);
+      // Old slots may predate some controls. Restore their defaults rather
+      // than inheriting unrelated values from the currently active scene.
+      applyScene(settings, camera, saved);
       return true;
     },
   };
 }
 
-export const SCENE_PRESETS: readonly ScenePreset[] = [
+export function createSceneLibrary(settings: Settings, camera: FreeCamera) {
+  type Entry = { name: string; snapshot: unknown };
+  const read = (): Entry[] => {
+    try {
+      const raw: unknown = JSON.parse(localStorage.getItem(NAMED_SCENES_KEY) ?? '[]');
+      return Array.isArray(raw) ? raw.filter((entry) => entry && typeof entry.name === 'string') : [];
+    } catch { return []; }
+  };
+  const write = (entries: Entry[]): boolean => {
+    try { localStorage.setItem(NAMED_SCENES_KEY, JSON.stringify(entries)); return true; }
+    catch { return false; }
+  };
+  return {
+    list: () => read().map(({ name }) => name),
+    add(name: string): string | null {
+      const entries = read();
+      const cleaned = name.trim().replace(/\s+/g, ' ').slice(0, 40);
+      if (!cleaned || entries.some((entry) => entry.name.toLowerCase() === cleaned.toLowerCase())) return null;
+      entries.push({ name: cleaned, snapshot: captureScene(settings, camera) });
+      return write(entries) ? cleaned : null;
+    },
+    save(name: string): boolean {
+      const entries = read();
+      const index = entries.findIndex((entry) => entry.name === name);
+      if (index < 0) return false;
+      entries[index] = { name, snapshot: captureScene(settings, camera) };
+      return write(entries);
+    },
+    load(name: string): boolean {
+      const scene = decodeScene(settings, read().find((entry) => entry.name === name)?.snapshot);
+      if (!scene) return false;
+      applyScene(settings, camera, scene);
+      return true;
+    },
+    remove(name: string): boolean {
+      const entries = read();
+      const remaining = entries.filter((entry) => entry.name !== name);
+      return remaining.length < entries.length && write(remaining);
+    },
+  };
+}
+
+const SCENE_OVERRIDES: readonly ScenePreset[] = [
   {
     id: 'meadow-overview',
     label: 'Meadow overview',
     view: { position: [0, 20, 40], target: [0, 0, 0], speed: 16 },
-    settings: { mountainHeight: 0, fogDensity: 0.0008 },
+    settings: { mountainHeight: 0, fogDensity: 0.0005 },
   },
   {
     id: 'grass-ground-level',
@@ -72,7 +126,9 @@ export const SCENE_PRESETS: readonly ScenePreset[] = [
     label: 'Tall grass',
     view: { position: [6.8, 1.9, 19], target: [12, 0.8, 7], speed: 6 },
     settings: {
-      mountainHeight: 0, grassAmount: 0.91, grassHeight: 1.05, grassDensity: 36,
+      mountainHeight: 0, grassAmount: 0.91, grassHeight: 0.3, grassDensity: 36,
+      tallGrassAmount: 0.85, tallGrassHeight: 1.65, tallGrassVariation: 0.42,
+      'wetland.tallGrassHeight': 1.96, 'wetland.tallGrassAmount': 0.93,
       sunAzimuth: 110, sunElevation: 32, windSpeed: 7,
     },
   },
@@ -87,3 +143,8 @@ export const SCENE_PRESETS: readonly ScenePreset[] = [
     },
   },
 ];
+
+export const SCENE_PRESETS: readonly ScenePreset[] = SCENE_OVERRIDES.map((scene) => ({
+  ...scene,
+  settings: { ...PRESET_DEFAULTS, flySpeed: scene.view.speed ?? 16, ...scene.settings },
+}));

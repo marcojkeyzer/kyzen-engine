@@ -6,31 +6,45 @@ import { Settings, DEFAULT_SETTINGS } from '../engine/settings/Settings';
 import { SettingsPanel } from '../engine/ui/SettingsPanel';
 import { initShortcutGuard } from '../engine/ui/ShortcutGuard';
 import { Terrain } from '../engine/world/Terrain';
-import { createCustomPreset, PRESET_DEFAULTS, SCENE_PRESETS } from './scenePresets';
+import { createCustomPreset, createSceneLibrary, SCENE_PRESETS } from './scenePresets';
 import './style.css';
 
 const app = document.getElementById('app');
 if (!app) throw new Error('#app not found');
 
-const settings = new Settings(DEFAULT_SETTINGS(), () => {});
-const surfaceRelief = new FoliagePass(settings);
-const renderer = new ThreeRenderer(app, surfaceRelief);
+let cameraController: FreeCamera | undefined;
+let settingsPanel: SettingsPanel | undefined;
+const syncPlayer = () => {
+  cameraController?.setFlySpeed(settings.get('flySpeed'));
+  cameraController?.configurePlayer({
+    walkSpeed: settings.get('walkSpeed'), jumpHeight: settings.get('jumpHeight'), radius: settings.get('collisionRadius'),
+    height: settings.get('collisionHeight'), fov: settings.get('cameraFov'), thirdPerson: settings.get('thirdPerson') > 0,
+  });
+};
+const settings: Settings = new Settings(DEFAULT_SETTINGS(), syncPlayer);
 const terrain = new Terrain(settings);
+const surfaceRelief = new FoliagePass(settings);
+const renderer = new ThreeRenderer(app, settings, surfaceRelief);
 renderer.scene.add(terrain.group);
 
 // Free-fly camera drives the renderer's camera.
-const cam = new FreeCamera(renderer.camera, renderer.domElement);
+const cam = cameraController = new FreeCamera(renderer.camera, renderer.domElement,
+  (x, z, radius) => renderer.sampleGround(terrain, x, z, radius),
+  (speed) => { settings.set('flySpeed', speed); settingsPanel?.refreshSetting('flySpeed'); },
+  (enabled) => { settings.set('thirdPerson', Number(enabled)); settingsPanel?.refreshSetting('thirdPerson'); });
+if (settings.get('flySpeed') !== cam.getPose().speed) settings.set('flySpeed', cam.getPose().speed);
+syncPlayer();
 
 // Tweakable settings UI (D5) — reads the same store terrain/shader use.
-const sceneActions = SCENE_PRESETS.map(({ id, label, view, settings: overrides }) => ({
+const sceneActions = SCENE_PRESETS.map(({ id, label, view, settings: values }) => ({
   id,
   label,
   apply: () => {
-    settings.apply({ ...PRESET_DEFAULTS, ...overrides });
+    settings.apply({ ...values, ...settings.savedBiomePresets() });
     cam.setView(view);
   },
 }));
-const panel = new SettingsPanel(settings, sceneActions, createCustomPreset(settings, cam));
+const panel = settingsPanel = new SettingsPanel(settings, sceneActions, createCustomPreset(settings, cam), createSceneLibrary(settings, cam));
 app.appendChild(panel.el);
 
 // Top-left toolbar: reset camera + fullscreen toggle.
@@ -60,6 +74,17 @@ fsBtn.addEventListener('click', async () => {
 document.addEventListener('fullscreenchange', syncFSText);
 toolbar.appendChild(fsBtn);
 
+const modeBtn = document.createElement('button');
+modeBtn.className = 'kyzen-btn';
+modeBtn.title = 'Toggle fly / walk mode (F)';
+const updateMode = () => {
+  const label = cam.isWalking() ? 'Walk [F]' : 'Fly [F]';
+  if (modeBtn.textContent !== label) modeBtn.textContent = label;
+};
+modeBtn.addEventListener('click', () => { cam.toggleFlyMode(); updateMode(); });
+updateMode();
+toolbar.appendChild(modeBtn);
+
 app.appendChild(toolbar);
 
 // Block browser hotkeys (Ctrl+S/D/W…) while the game runs.
@@ -81,7 +106,11 @@ const engine = new Engine(
   {},
   (delta, elapsed) => {
     surfaceRelief.setTime(elapsed);
+    renderer.updateAtmosphere(delta, elapsed);
     cam.update(delta);
+    surfaceRelief.setWalker(cam.isGrounded() ? cam.playerPosition : null, elapsed);
+    renderer.updatePlayer(cam.playerPosition, cam.eyeHeight, cam.capsuleRadius, cam.capsuleHeight, cam.isThirdPerson(), settings.get('playerDebug') > 0);
+    updateMode();
     terrain.update(renderer.camera);
 
     // Update FPS + speed readouts ~4x/sec.
@@ -96,16 +125,18 @@ const engine = new Engine(
       lastFpsUpdate = now;
     }
   },
+  () => settings.get('fpsUncapped') === 1 && !(settings.get('smoothNavigation') && cam.isNavigating()),
 );
 engine.start();
 
 // Debug/playtest hook.
-(window as unknown as { __kyzen: unknown }).__kyzen = { renderer, terrain, cam };
+(window as unknown as { __kyzen: unknown }).__kyzen = { engine, renderer, terrain, cam };
 
 // Basic cleanup for HMR-friendly dev.
 if (import.meta.hot) {
   import.meta.hot.dispose(() => {
     engine.stop();
+    terrain.dispose();
     renderer.dispose();
     window.removeEventListener('resize', resize);
   });

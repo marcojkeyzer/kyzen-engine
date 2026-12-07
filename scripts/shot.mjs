@@ -47,11 +47,8 @@ try {
     // Activate the real UI action; camera locations and settings are never
     // duplicated in the capture script. The panel is hidden for clean shots.
     await page.$eval(`[data-view-preset="${id}"]`, (button) => button.click());
-    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-    await page.waitForFunction(() => {
-      const { queuedBands, lodMeshes } = window.__kyzen.terrain;
-      return queuedBands.size === 0 && !!lodMeshes[0].mesh.geometry.attributes.position;
-    });
+    const elapsed = await page.evaluate(() => window.__kyzen.engine.loop.clock.elapsed);
+    await page.waitForFunction((last) => window.__kyzen.terrain.ready && window.__kyzen.engine.loop.clock.elapsed > last, {}, elapsed);
     if (errors.length) throw new Error(errors.join('\n'));
     await page.screenshot({ path: join(output, `${id}.webp`), type: 'webp', quality: 92 });
     console.log(`Saved screenshots/${id}.webp`);

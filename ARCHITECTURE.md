@@ -39,22 +39,21 @@ predictable while never creating visible "empty" distance.
 **Implementation:** world-anchored, nested rectangular bands of square chunks. Each fine
 band's outer rectangle aligns to the next coarser chunk grid and is exactly that band's inner
 hole. Each point in the footprint belongs to one band. Sampling stays on a fixed world grid
-as the camera moves, though a point can change resolution when a band crosses it. Merged chunks
-keep it to one draw call per band.
+as the camera moves, though a point can change resolution when a band crosses it. Each band
+instances one immutable tile. The vertex shader maps the instance ID to a world tile outside
+the inner hole from a few uniforms. Translation and range changes update all ring bounds
+and counts in one pass, with no mesh rebuild or buffer upload.
 
-**Seam handling:** fine boundary midpoints interpolate the height of their two coarse edge
-endpoints, so the two meshes meet without collapsing vertices. Meshes are prepared one band per
-frame and published together; a new inner seam never meets a stale outer seam. This replaces
-independent center-distance chunk tests, boundary snapping, and coarse-edge skirts, which could
-hide grass at gaps or overlapping edges.
+**Seam handling:** the shader identifies odd fine-edge vertices and interpolates the height
+of their two coarse endpoints, so the meshes meet without collapsing vertices. All adjacent
+bands use the same aligned boundary.
 
-**Remaining refinement:** the change in resolution can still cause a discrete height pop;
-geomorphing could blend between densities. On slower devices the first staged layout can take
-several frames to appear.
+**Remaining refinement:** changing LOD can still cause a discrete height pop; geomorphing
+could blend between densities. Very high render ranges still increase GPU work.
 
-**Verification:** `scripts/playtest.mjs` checks actual merged chunk footprints for holes and
-overlap, verifies the atomic swap, and exercises camera movement and stationary rendering in
-Chromium/SwiftShader.
+**Verification:** `scripts/playtest.mjs` checks decoded instance footprints for holes and
+overlap at several ranges, verifies that moving at maximum range reuses the same buffers,
+and exercises camera movement and stationary rendering in Chromium/SwiftShader.
 
 ---
 
@@ -74,7 +73,20 @@ landform model, not a hydraulic erosion simulation. There is a small starter bas
 hand-placed mountain. Geometry and analytic biome slopes sample the same field in world
 space. Fine stitch vertices still interpolate the same coarse endpoints (D1), regardless of
 seed or terrain settings. Altitude and slope set the snowline and rock exposure; procedural
-coverage determines meadow and bare soil. Warm sunlight and cool sky light shade the terrain.
+coverage determines meadow and bare soil. Each fragment selects exactly one material with
+world-space thresholds, so irregular boundaries stay sharp. Warm sunlight and cool sky
+light shade the terrain. Height-based haze softens distant terrain more strongly near the
+ground than at altitude, and blends into the same sky gradient drawn behind the terrain.
+The View slider reserves more of its track for clear conditions. Zero disables both haze
+and the distant terrain-edge fade, so the edge of the loaded grid can become visible.
+Regional biome IDs come from seeded, warped climate cells in `BiomeField.ts`. Moisture
+and an upland field choose the candidate; incompatible neighbors get Meadow buffers.
+Along warped borders, a world-anchored patch field interleaves the neighboring profiles,
+and grass tint fades between them. Material masks remain one-hot. The rules are stateless,
+so terrain and particles agree regardless of generation order.
+Each climate selects deterministically among its active biome profiles; if none remain it
+uses the active fallback. The capture stores the stable biome slot as a byte, even when
+a profile is added or removed.
 
 **Later refinement:** a seeded 3D noise / SDF so the world is *volumetrically*
 defined (terrain overhangs, caves) and destruction-ready. Right now height is a 2D
@@ -94,24 +106,39 @@ mesh LOD — you can have thick foliage *and* low triangle counts, which is exac
 
 **How it works (implemented), our design:**
 1. **Capture:** render terrain to a WebGL2 multiple-render-target buffer at drawing-buffer
-   resolution. Attachment 0 holds lit linear RGB; attachment 1 holds linear RGBA weights for
-   grass, snow, stone, and dirt, derived from the same material mix that paints the terrain.
-   The depth texture rejects sky. Other scene meshes belong in later forward passes.
+   resolution. Attachment 0 holds lit linear RGB; attachment 1 holds one-hot RGBA material
+   IDs for grass, snow, stone, and dirt. Attachment 2 carries the biome ID, which selects
+   local foliage and surface relief. Sky has no material or depth. Biome-colored
+   airborne particles draw after relief, depth testing against the final surface.
 2. **Blit:** copy every pixel's color (converted to output color space) and depth
    (`gl_FragDepth`, `AlwaysDepth`). The depth test must be enabled even for an unconditional
    copy. Never reproject the base terrain through the grid: that caused stacked texture rows.
-3. **Displace:** reproject one indexed screen grid (default 2 px cells) with weighted relief
-   for grass, snow drifts, stone fractures, and soil aggregate. The materials have separate
-   height, frequency, and shading controls. Capture, displacement, and later forward passes
+3. **Displace:** reproject one indexed screen grid (default 1 px at moderate resolutions) with material-specific
+   relief for grass, snow drifts, stone fractures, and soil aggregate. The materials have
+   separate height, frequency, and shading controls. Capture, displacement, and later passes
    use the same logarithmic depth. At silhouettes, anchor sky-adjacent vertices to real ridge
-   samples and reject fragments that bridge unrelated depth layers.
+   samples. Reject fragments that bridge unrelated depth layers, materials, or foliage biomes.
 4. **Wind:** advect spatial gust fronts with a prevailing wind and curl-like eddies. Ground
-   shelter, canopy height, slope, stiffness, and tip flutter affect bend; the blade loses
-   vertical height as it leans. Only the grass displacement is animated. Snow, stone, and
-   dirt stay static, and grass at snow edges is sheltered. This is an analytic wind model,
-   not a fluid solver. Engine time drives the wind; screenshot capture fixes its phase.
-5. **Shade at a fixed world scale:** no distance blend or simplified grass shell. The grid
-   writes depth to the view limit, fog affects appearance, and subpixel detail may alias.
+   shelter, canopy height, slope, plant stiffness, and tip flutter affect bend; the blade
+   loses vertical height as it leans. Grass relief and meadow plants move; snow, stone,
+   and dirt stay static. A two-texel GPU pass selects the camera's dominant biome for
+   all wind in view and integrates continuous particle travel without CPU readback.
+   Distant wind favors broad gusts over small flutter and carries a moving canopy sheen.
+   Engine time drives the wind; screenshot capture fixes its phase.
+5. **Shade at a fixed world scale:** one global SSDM height boost applies to every material
+   and foliage type, with fine control at the low end and a maximum of 200. The boost starts
+   beyond the close-up zone and approaches its maximum smoothly rather
+   than stopping at a fixed distance. It stretches only projected height and depth;
+   lighting and haze still sample the unscaled relief.
+6. **Meadow varieties:** fescue, tall seed grass, and wildflowers use the same SSDM grid
+   and grass capture mask as the regular canopy. World-seeded clumps select distinct
+   height profiles; the highest profile at an anchor determines the displacement. The
+   flower profile folds the grid into a narrow stem and a petal-shaped cap. Wind, depth,
+   and haze still go through the shared pass. There are no separate plant meshes.
+7. **Contact:** grounded footsteps enter a sparse archive of world-space stamps. SSDM only
+   uploads nearby stamps. Each plant, snow, and dirt compress and rebound independently;
+   zero rebound has no time decay. The player's capsule draws after SSDM, so it cannot be
+   mistaken for terrain in the capture.
 
 **Deliberate divergences from the research (things we think we can do better):**
 - We anchor foliage by **3D world position** from the start, so LOD/deformation changes
@@ -149,11 +176,20 @@ everything from terrain amplitude to LOD density to fog distance to foliage colo
 
 **Implementation:** a minimal dependency-free DOM panel bound to a typed `Settings` object
 ([`src/engine/settings/Settings.ts`](src/engine/settings/Settings.ts)). Backends read the
-same object every frame (cheap), so UI changes take effect immediately. The panel groups
-controls into Terrain, Grass, Snow, Stone, Dirt, Wind, and View tabs.
+same object every frame (cheap), so UI changes take effect immediately. Terrain and
+biome tabs group foliage, surface materials, wind, and particles. Terrain and View hold
+global controls; the Player tab holds movement, collision, and camera controls. Walking
+updates XZ every frame and eases toward async ground samples of the same finest terrain
+triangles, including a rounded capsule footprint. The uncapped loop queues one render task at a time, without waiting for display refresh.
+A non-blocking WebGL fence prevents a backlog when the GPU is busy. Smooth navigation uses
+display pacing during movement and throttles motion persistence; hidden tabs pause either loop.
 
 [Scene presets](src/app/scenePresets.ts) apply a complete settings snapshot and a camera
-position and target. Both are saved through the normal settings and camera persistence paths.
+position and target. Saved biome defaults overlay built-in scene profiles. The custom slot
+stores the complete scene, including the biome roster, all profiles, and the player/camera pose,
+independently of the biome-default library. Named scenes use the same complete snapshot format. Biome colors are stored as numeric sRGB hex
+values. The top-layer color wheel updates render settings during a drag, but only Apply
+persists the change; cancelling restores the original value.
 `npm run screenshots` activates the same preset buttons in Chromium and uses their IDs as
 gallery filenames; there is no separate list of screenshot poses.
 

@@ -6,9 +6,11 @@
  * binds controls to entries; anything else can also read/set them programmatically.
  */
 
+import { BIOMES, BIOME_CLIMATE_COUNT, BIOME_TABS, biomeSettingKey, cleanBiomeLabel, defaultBiomeRoster, parseBiomeRoster, type BiomeSlot } from './Biomes';
+
 export type SettingValue = number;
 
-export const SETTING_TABS = ['Terrain', 'Grass', 'Snow', 'Stone', 'Dirt', 'Wind', 'View'] as const;
+export const SETTING_TABS = ['Terrain', ...BIOME_TABS, 'Player', 'View'] as const;
 export type SettingTab = typeof SETTING_TABS[number];
 
 export interface SettingDef {
@@ -18,27 +20,102 @@ export interface SettingDef {
   min: number;
   max: number;
   step: number;
+  /** Optional intermediate values that split the slider track into equal-width segments. */
+  sliderStops?: readonly number[];
+  /** Render this 0/1 setting as a checkbox. */
+  toggle?: boolean;
+  color?: boolean;
+  biome?: number;
   value: SettingValue;
 }
 
 export class Settings {
   readonly defs: SettingDef[];
   private readonly map = new Map<string, SettingDef>();
+  private roster = defaultBiomeRoster();
   readonly onChange: () => void;
+  revision = 0;
 
   private static readonly STORAGE_KEY = 'kyzen.engine.settings.v1';
+  private static readonly BIOME_LIBRARY_KEY = 'kyzen.engine.biome-presets.v1';
 
   constructor(defs: SettingDef[], onChange: () => void) {
     this.defs = defs;
     this.onChange = onChange;
     for (const d of defs) this.map.set(d.key, d);
+    for (const [key, value] of Object.entries(this.savedBiomePresets())) this.setSilent(key, value);
     try {
       const raw = localStorage.getItem(Settings.STORAGE_KEY);
-      const saved = raw ? this.parseSnapshot(JSON.parse(raw)) : null;
+      const parsed = raw ? JSON.parse(raw) : null;
+      this.roster = parseBiomeRoster(parsed?.biomeRoster) ?? this.roster;
+      const saved = this.parseSnapshot(parsed);
       if (saved) for (const [key, value] of Object.entries(saved)) this.setSilent(key, value);
     } catch {
       /* ignore corrupt/unavailable storage */
     }
+  }
+
+  get biomes(): readonly BiomeSlot[] { return this.roster; }
+
+  get fallbackBiome(): number {
+    const meadow = this.roster.findIndex(({ active, climate }) => active && climate === 0);
+    return meadow >= 0 ? meadow : this.roster.findIndex(({ active }) => active);
+  }
+
+  get canAddBiome(): boolean { return this.roster.some(({ active }) => !active); }
+  get canRemoveBiome(): boolean { return this.roster.filter(({ active }) => active).length > 1; }
+
+  addBiome(name: string, template: number): number | null {
+    const source = this.roster[template];
+    if (!source?.active || !this.canAddBiome) return null;
+    let slot = this.roster.findIndex(({ active }, i) => i >= BIOME_CLIMATE_COUNT && !active);
+    if (slot < 0) slot = this.roster.findIndex(({ active }) => !active);
+    const labels = new Set(['terrain', 'player', 'view', ...this.roster.filter(({ active }) => active).map(({ label }) => label.toLowerCase())]);
+    let label = cleanBiomeLabel(name);
+    if (!label) {
+      let n = 1;
+      do { label = `Custom biome ${n++}`; } while (labels.has(label.toLowerCase()));
+    }
+    if (labels.has(label.toLowerCase())) return null;
+    for (const def of this.defs) {
+      if (def.biome !== slot) continue;
+      const key = def.key.slice(def.key.indexOf('.') + 1);
+      this.setSilent(def.key, this.get(biomeSettingKey(template, key), def.value));
+    }
+    this.roster[slot] = { active: true, label, climate: source.climate };
+    // A reused slot must not inherit the last occupant's saved preset.
+    this.saveBiomePreset(slot);
+    this.apply({});
+    return slot;
+  }
+
+  removeBiome(slot: number): boolean {
+    if (!this.canRemoveBiome || !this.roster[slot]?.active) return false;
+    this.roster[slot] = { ...this.roster[slot], active: false };
+    this.apply({});
+    return true;
+  }
+
+  /** Copy selected live controls in one update, without replacing saved biome defaults. */
+  copyBiomeSettings(source: number, targets: readonly number[], keys: readonly string[]): number {
+    if (!this.roster[source]?.active) return 0;
+    const controls = keys.map((key) => this.map.get(key)).filter((def) => def?.biome === source);
+    const values: Record<string, SettingValue> = {};
+    let copied = 0;
+    for (const slot of new Set(targets)) {
+      if (slot === source || !this.roster[slot]?.active) continue;
+      let matched = false;
+      for (const def of controls) {
+        if (!def) continue;
+        const key = biomeSettingKey(slot, def.key.slice(def.key.indexOf('.') + 1));
+        if (this.map.get(key)?.biome !== slot) continue;
+        values[key] = def.value;
+        matched = true;
+      }
+      if (matched) copied++;
+    }
+    if (copied) this.apply(values);
+    return copied;
   }
 
   snapshot(): Record<string, SettingValue> {
@@ -46,7 +123,7 @@ export class Settings {
   }
 
   /** Accept known numeric settings only, so snapshots may outlive UI changes. */
-  parseSnapshot(parsed: unknown): Record<string, SettingValue> | null {
+  parseSnapshot(parsed: unknown, migrate = true): Record<string, SettingValue> | null {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
     const stored = parsed as Record<string, unknown>;
     const values: Record<string, SettingValue> = {};
@@ -54,18 +131,54 @@ export class Settings {
       const value = stored[key];
       if (typeof value === 'number' && Number.isFinite(value)) values[key] = value;
     }
+    // Older presets had both local and global boosts. Preserve the previous
+    // combined grass boost when migrating to the single global control.
+    const previousBoost = stored.grassDistantRelief ?? stored.distantRelief;
+    if (migrate && typeof previousBoost === 'number' && Number.isFinite(previousBoost) && this.map.has('globalDistantRelief')) {
+      values.globalDistantRelief = (values.globalDistantRelief ?? 0) + previousBoost;
+    }
+    if (migrate) {
+      // Older scenes shared these controls across biomes. Keep their old
+      // appearance only where the scene hasn't saved an explicit local value.
+      for (const { key, tab, biome } of this.defs) {
+        if (!biome || values[key] !== undefined || !['Snow', 'Stone', 'Dirt', 'Wind'].some((name) => name === tab)) continue;
+        const shared = values[key.slice(key.indexOf('.') + 1)];
+        if (shared !== undefined) values[key] = shared;
+      }
+    }
     return Object.keys(values).length ? values : null;
   }
 
   private setSilent(key: string, value: number): void {
     const def = this.map.get(key);
     if (!def) return;
-    def.value = Math.min(def.max, Math.max(def.min, value));
+    def.value = def.toggle ? Number(value >= 0.5) : Math.min(def.max, Math.max(def.min, def.color ? Math.round(value) : value));
+  }
+
+  savedBiomePresets(): Record<string, SettingValue> {
+    try {
+      const raw = localStorage.getItem(Settings.BIOME_LIBRARY_KEY);
+      const saved = raw ? this.parseSnapshot(JSON.parse(raw), false) : null;
+      return Object.fromEntries(Object.entries(saved ?? {}).filter(([key]) => this.map.get(key)?.biome !== undefined));
+    } catch {
+      return {};
+    }
+  }
+
+  saveBiomePreset(biome: number): boolean {
+    try {
+      const selected = this.defs.filter((def) => def.biome === biome).map(({ key, value }) => [key, value]);
+      if (!selected.length) return false;
+      localStorage.setItem(Settings.BIOME_LIBRARY_KEY, JSON.stringify({ ...this.savedBiomePresets(), ...Object.fromEntries(selected) }));
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   private save(): void {
     try {
-      localStorage.setItem(Settings.STORAGE_KEY, JSON.stringify(this.snapshot()));
+      localStorage.setItem(Settings.STORAGE_KEY, JSON.stringify({ ...this.snapshot(), biomeRoster: this.roster }));
     } catch {
       /* storage may be unavailable */
     }
@@ -76,18 +189,20 @@ export class Settings {
     return this.map.get(key)?.value ?? fallback;
   }
 
-  /** Set a value (clamped to its range), notify subscribers, and persist. */
-  set(key: string, value: number): void {
-    const def = this.map.get(key);
-    if (!def) return;
-    def.value = Math.min(def.max, Math.max(def.min, value));
+  /** Notify renderers immediately; transient previews can opt out of saving. */
+  set(key: string, value: number, persist = true): void {
+    if (!this.map.has(key)) return;
+    this.setSilent(key, value);
+    this.revision++;
     this.onChange();
-    this.save();
+    if (persist) this.save();
   }
 
   /** Apply a group of values with one notification and persistence write. */
-  apply(values: Readonly<Record<string, SettingValue>>): void {
+  apply(values: Readonly<Record<string, SettingValue>>, roster?: unknown): void {
+    this.roster = parseBiomeRoster(roster) ?? this.roster;
     for (const [key, value] of Object.entries(values)) this.setSilent(key, value);
+    this.revision++;
     this.onChange();
     this.save();
   }
@@ -98,9 +213,24 @@ export class Settings {
   }
 }
 
-/** Default world/settings UI parameters. */
-export const DEFAULT_SETTINGS = (): SettingDef[] => [
+export const MAX_FLY_SPEED = 100_000;
+export const DEFAULT_FOG_DENSITY = 0.0006;
+export const DEFAULT_AIRBORNE_PARTICLES = 0.55;
+export const MAX_AIRBORNE_PARTICLES = 10;
+export const MAX_BIOME_PARTICLE_DENSITY = 60;
+
+function contactSettings(tab: SettingTab, prefix: string, amount: number, rebound: number): SettingDef[] {
+  return [
+    { key: `${prefix}Contact`, tab, label: 'Contact displacement', min: 0, max: 1, step: 0.005, value: amount },
+    { key: `${prefix}Rebound`, tab, label: 'Contact rebound (1/s)', min: 0, max: 12, step: 0.001,
+      sliderStops: [0.2, 2], value: rebound },
+  ];
+}
+
+const baseSettings = (): SettingDef[] => [
   { key: 'terrainSeed', tab: 'Terrain', label: 'World seed', min: 0, max: 999, step: 1, value: 0 },
+  { key: 'biomesEnabled', tab: 'Terrain', label: 'Procedural biomes', min: 0, max: 1, step: 1, toggle: true, value: 1 },
+  { key: 'biomeScale', tab: 'Terrain', label: 'Biome region size (m)', min: 120, max: 32000, step: 10, sliderStops: [800, 4800], value: 340 },
   { key: 'terrainAmplitude', tab: 'Terrain', label: 'Terrain height', min: 0, max: 60, step: 0.5, value: 7 },
   { key: 'featureScale', tab: 'Terrain', label: 'Foothill scale', min: 0.5, max: 6, step: 0.1, value: 1.6 },
   { key: 'detailAmount', tab: 'Terrain', label: 'Ground roughness', min: 0, max: 2, step: 0.05, value: 0.9 },
@@ -112,10 +242,34 @@ export const DEFAULT_SETTINGS = (): SettingDef[] => [
   { key: 'valleyDepth', tab: 'Terrain', label: 'Valley incision', min: 0, max: 1, step: 0.05, value: 0.45 },
   { key: 'cragStrength', tab: 'Terrain', label: 'Crag roughness', min: 0, max: 0.6, step: 0.01, value: 0.18 },
   { key: 'terrainRange', tab: 'Terrain', label: 'Render range', min: 0.25, max: 4, step: 0.25, value: 1 },
+  { key: 'grassTint', tab: 'Grass', label: 'Grass tint', min: 0, max: 0xffffff, step: 1, color: true, value: 0x758657 },
   { key: 'grassAmount', tab: 'Grass', label: 'Grass coverage', min: 0, max: 1, step: 0.01, value: 0.85 },
   { key: 'grassDensity', tab: 'Grass', label: 'Foliage density', min: 2, max: 80, step: 1, value: 24 },
   { key: 'grassHeight', tab: 'Grass', label: 'Grass height (m)', min: 0, max: 1.5, step: 0.05, value: 0.35 },
+  { key: 'grassVariation', tab: 'Grass', label: 'Height variation', min: 0, max: 0.75, step: 0.01, value: 0.29 },
+  { key: 'grassStiffness', tab: 'Grass', label: 'Stiffness', min: 0.2, max: 5, step: 0.05, value: 1 },
+  ...contactSettings('Grass', 'grass', 0.85, 2.8),
   { key: 'bumpStrength', tab: 'Grass', label: 'Foliage bump', min: 0, max: 3, step: 0.1, value: 1.1 },
+  { key: 'fescueAmount', tab: 'Fescue', label: 'Fescue density', min: 0, max: 1, step: 0.01, value: 0.5 },
+  { key: 'fescueHeight', tab: 'Fescue', label: 'Fescue height (m)', min: 0, max: 1.5, step: 0.01, value: 0.58 },
+  { key: 'fescueVariation', tab: 'Fescue', label: 'Height variation', min: 0, max: 0.75, step: 0.01, value: 0.35 },
+  { key: 'fescueStiffness', tab: 'Fescue', label: 'Stiffness', min: 0.2, max: 5, step: 0.05, value: 1.35 },
+  ...contactSettings('Fescue', 'fescue', 0.7, 3.5),
+  { key: 'tallGrassAmount', tab: 'Tall Grass', label: 'Tall grass density', min: 0, max: 1, step: 0.01, value: 0.38 },
+  { key: 'tallGrassHeight', tab: 'Tall Grass', label: 'Tall grass height (m)', min: 0, max: 3, step: 0.01, value: 1.45 },
+  { key: 'tallGrassVariation', tab: 'Tall Grass', label: 'Height variation', min: 0, max: 0.75, step: 0.01, value: 0.32 },
+  { key: 'tallGrassStiffness', tab: 'Tall Grass', label: 'Stiffness', min: 0.2, max: 5, step: 0.05, value: 0.7 },
+  ...contactSettings('Tall Grass', 'tallGrass', 0.95, 1.5),
+  { key: 'wildflowerAmount', tab: 'Wildflowers', label: 'Wildflower density', min: 0, max: 1, step: 0.01, value: 0.34 },
+  { key: 'wildflowerHeight', tab: 'Wildflowers', label: 'Wildflower height (m)', min: 0, max: 1.8, step: 0.01, value: 0.72 },
+  { key: 'wildflowerVariation', tab: 'Wildflowers', label: 'Height variation', min: 0, max: 0.75, step: 0.01, value: 0.32 },
+  { key: 'wildflowerStiffness', tab: 'Wildflowers', label: 'Stiffness', min: 0.2, max: 5, step: 0.05, value: 2.4 },
+  ...contactSettings('Wildflowers', 'wildflower', 0.7, 2.1),
+  { key: 'particleDensity', tab: 'Particles', label: 'Density', min: 0, max: MAX_BIOME_PARTICLE_DENSITY, step: 0.05, value: 1 },
+  { key: 'particleSize', tab: 'Particles', label: 'Size', min: 0.25, max: 4, step: 0.05, value: 1 },
+  { key: 'particleOpacity', tab: 'Particles', label: 'Opacity', min: 0, max: 1, step: 0.05, value: 0.65 },
+  { key: 'particleDrift', tab: 'Particles', label: 'Drift speed', min: 0, max: 4, step: 0.05, value: 1 },
+  { key: 'particleColor', tab: 'Particles', label: 'Color', min: 0, max: 0xffffff, step: 1, color: true, value: 0xf8e5bb },
   { key: 'snowLine', tab: 'Snow', label: 'Snowline (m)', min: 0, max: 1300, step: 5, value: 235 },
   { key: 'snowSpread', tab: 'Snow', label: 'Snowline variation (m)', min: 0, max: 180, step: 5, value: 45 },
   { key: 'snowSlope', tab: 'Snow', label: 'Maximum snow slope (°)', min: 20, max: 85, step: 1, value: 58 },
@@ -123,6 +277,7 @@ export const DEFAULT_SETTINGS = (): SettingDef[] => [
   { key: 'snowHeight', tab: 'Snow', label: 'Snow relief (m)', min: 0, max: 2, step: 0.01, value: 0.24 },
   { key: 'snowDensity', tab: 'Snow', label: 'Drift frequency', min: 0.25, max: 12, step: 0.25, value: 2 },
   { key: 'snowContrast', tab: 'Snow', label: 'Snow relief contrast', min: 0, max: 2, step: 0.05, value: 0.85 },
+  ...contactSettings('Snow', 'snow', 0.9, 0.35),
   { key: 'rockSlope', tab: 'Stone', label: 'Stone exposure slope (°)', min: 12, max: 68, step: 1, value: 33 },
   { key: 'stoneHeight', tab: 'Stone', label: 'Stone relief (m)', min: 0, max: 2, step: 0.01, value: 0.24 },
   { key: 'stoneDensity', tab: 'Stone', label: 'Fracture frequency', min: 0.25, max: 16, step: 0.25, value: 2.5 },
@@ -131,16 +286,43 @@ export const DEFAULT_SETTINGS = (): SettingDef[] => [
   { key: 'dirtHeight', tab: 'Dirt', label: 'Dirt relief (m)', min: 0, max: 0.6, step: 0.005, value: 0.06 },
   { key: 'dirtDensity', tab: 'Dirt', label: 'Aggregate frequency', min: 1, max: 65, step: 1, value: 12 },
   { key: 'dirtContrast', tab: 'Dirt', label: 'Dirt relief contrast', min: 0, max: 2, step: 0.05, value: 0.80 },
+  ...contactSettings('Dirt', 'dirt', 0.75, 0.15),
   { key: 'windSpeed', tab: 'Wind', label: 'Wind speed (m/s)', min: 0, max: 28, step: 0.5, value: 0 },
   { key: 'windDirection', tab: 'Wind', label: 'Blows toward (°)', min: 0, max: 360, step: 1, value: 65 },
   { key: 'windGust', tab: 'Wind', label: 'Gust strength', min: 0, max: 1.5, step: 0.05, value: 0.75 },
   { key: 'windGustScale', tab: 'Wind', label: 'Gust length (m)', min: 2, max: 90, step: 1, value: 23 },
   { key: 'windTurbulence', tab: 'Wind', label: 'Turbulence', min: 0, max: 1, step: 0.05, value: 0.55 },
   { key: 'windShear', tab: 'Wind', label: 'Near-ground shelter', min: 0, max: 1, step: 0.05, value: 0.65 },
-  { key: 'windStiffness', tab: 'Wind', label: 'Grass stiffness', min: 0.25, max: 3, step: 0.05, value: 1 },
+  { key: 'windStiffness', tab: 'Wind', label: 'Biome stiffness multiplier', min: 0.25, max: 3, step: 0.05, value: 1 },
+  { key: 'distantWind', tab: 'Wind', label: 'Distant wind emphasis', min: 0, max: 5, step: 0.05, value: 2 },
   { key: 'windFlutter', tab: 'Wind', label: 'Blade flutter', min: 0, max: 1, step: 0.05, value: 0.45 },
-  { key: 'fogDensity', tab: 'View', label: 'Fog (render distance)', min: 0.0002, max: 0.02, step: 0.0001, value: 0.0012 },
-  { key: 'gridCell', tab: 'View', label: 'Screen grid (px)', min: 1, max: 8, step: 1, value: 2 },
+  { key: 'fogDensity', tab: 'View', label: 'Atmospheric haze', min: 0, max: 0.02, step: 0.000001,
+    sliderStops: [0.0002, 0.002], value: DEFAULT_FOG_DENSITY },
+  { key: 'airborneParticles', tab: 'View', label: 'Airborne particles', min: 0, max: MAX_AIRBORNE_PARTICLES, step: 0.05, value: DEFAULT_AIRBORNE_PARTICLES },
+  { key: 'walkSpeed', tab: 'Player', label: 'Walk speed (m/s)', min: 0.5, max: 32, step: 0.05, value: 3.6 },
+  { key: 'flySpeed', tab: 'Player', label: 'Fly speed (m/s)', min: 1, max: MAX_FLY_SPEED, step: 1,
+    sliderStops: [100, 2000, 20000], value: 16 },
+  { key: 'jumpHeight', tab: 'Player', label: 'Jump height (m)', min: 0, max: 12, step: 0.05, value: 1.2 },
+  { key: 'collisionRadius', tab: 'Player', label: 'Capsule radius (m)', min: 0.15, max: 2, step: 0.05, value: 0.35 },
+  { key: 'collisionHeight', tab: 'Player', label: 'Capsule height (m)', min: 0.6, max: 5, step: 0.05, value: 1.8 },
+  { key: 'cameraFov', tab: 'Player', label: 'Camera FOV (°)', min: 25, max: 125, step: 1, value: 60 },
+  { key: 'thirdPerson', tab: 'Player', label: 'Third person (T)', min: 0, max: 1, step: 1, toggle: true, value: 0 },
+  { key: 'playerDebug', tab: 'Player', label: 'Debug capsule', min: 0, max: 1, step: 1, toggle: true, value: 0 },
+  { key: 'fpsUncapped', tab: 'View', label: 'Uncapped FPS', min: 0, max: 1, step: 1, toggle: true, value: 1 },
+  { key: 'smoothNavigation', tab: 'View', label: 'Smooth navigation', min: 0, max: 1, step: 1, toggle: true, value: 1 },
+  { key: 'gridCell', tab: 'View', label: 'Screen grid (px)', min: 1, max: 8, step: 1, value: 1 },
+  { key: 'globalDistantRelief', tab: 'View', label: 'Global SSDM height boost', min: 0, max: 200, step: 0.05,
+    sliderStops: [4, 20], value: 1 },
   { key: 'sunAzimuth', tab: 'View', label: 'Sun azimuth', min: 0, max: 720, step: 5, value: 35 },
   { key: 'sunElevation', tab: 'View', label: 'Sun elevation', min: 0, max: 90, step: 1, value: 55 },
 ];
+
+/** Default world and per-biome settings. */
+export const DEFAULT_SETTINGS = (): SettingDef[] => {
+  const base = baseSettings();
+  const scoped = base.filter((def) => BIOME_TABS.some((tab) => tab === def.tab));
+  for (const def of scoped) def.biome = 0; // Keep legacy Meadow setting keys.
+  return [...base, ...BIOMES.flatMap(({ settings }, biome) => biome === 0 ? [] : scoped.map((def) => ({
+    ...def, biome, key: biomeSettingKey(biome, def.key), value: (settings as Readonly<Record<string, number>>)[def.key] ?? def.value,
+  })))];
+};

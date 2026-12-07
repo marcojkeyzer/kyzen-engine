@@ -1,8 +1,14 @@
 import * as THREE from 'three';
-import type { Settings } from '../../settings/Settings';
+import { BIOMES, biomeSettingKey } from '../../settings/Biomes';
+import { DEFAULT_FOG_DENSITY, type Settings } from '../../settings/Settings';
+import { TERRAIN_RADIUS } from '../../world/Terrain';
+import { HAZE_GLSL, SKY_GLSL } from '../AtmosphereGLSL';
+import { VIEW_WIND_SAMPLE_GLSL, ViewWindPass } from '../ViewWindPass';
+import { BLOSSOM_GLSL, MEADOW_GLSL, MEADOW_SPECIES } from './MeadowField';
 import { WIND_GLSL } from './WindField';
+import { CONTACT_GLSL, ContactTrail } from './ContactTrail';
 
-/** SSDM (D3): capture terrain RGB + material weights + depth, blit RGB/depth,
+/** SSDM (D3): capture terrain RGB + material IDs + depth, blit RGB/depth,
  * then depth-test a displaced, world-anchored screen grid over the result. */
 const BLIT_VERTEX_GLSL = /* glsl */ `
   void main(){ gl_Position = vec4(position.xy, 0.0, 1.0); }
@@ -36,17 +42,37 @@ const NOISE_GLSL = /* glsl */ `
   }
 `;
 
+const BIOME_CAPTURE_GLSL = /* glsl */ `
+  uniform sampler2D uBiomeIds;
+  uniform bool uBiomesEnabled;
+  uniform int uFallbackBiome;
+  uniform float uGrassDensity[${BIOMES.length}];
+  int capturedBiome(float value){ return int(round(value * 255.0)); }
+`;
+
 const VERTEX_GLSL = /* glsl */ `
   uniform sampler2D uMasks;
   uniform mat4 uProjection;
   uniform mat4 uInvProjection;
   uniform mat4 uCameraWorld;
   uniform int uGuardPixels;
-  uniform vec4 uLayerHeight;
-  uniform vec4 uLayerDensity;
+  uniform float uGlobalRelief;
+  uniform float uDistantWind[${BIOMES.length}];
+  // Rows are biomes; each row holds grass, fescue, tall grass, wildflowers.
+  uniform vec4 uPlantAmount[${BIOMES.length}], uPlantHeight[${BIOMES.length}], uPlantVariation[${BIOMES.length}];
+  uniform vec4 uFoliageStiffness[${BIOMES.length}];
+  uniform vec4 uPlantContact[${BIOMES.length}], uPlantRebound[${BIOMES.length}];
+  uniform vec2 uSurfaceContact[${BIOMES.length}], uSurfaceRebound[${BIOMES.length}]; // snow, dirt
+  uniform vec4 uLayerHeight[${BIOMES.length}];
+  uniform vec4 uLayerDensity[${BIOMES.length}];
   varying vec2 vUv;
   varying vec3 vBaseN;
   varying vec3 vDisplacedRel;
+  varying vec4 vMaterial;
+  varying vec4 vBiome;
+  varying vec3 vMeadowType;
+  varying vec3 vBlossom; // xy: local petal coordinate; z: seed/palette
+  varying float vWindSheen;
   varying float vHeight;
   varying float vGrassTip;
   varying float vEyeDepth;
@@ -57,6 +83,10 @@ const VERTEX_GLSL = /* glsl */ `
   ${DEPTH_GLSL}
   ${NOISE_GLSL}
   ${WIND_GLSL}
+  ${VIEW_WIND_SAMPLE_GLSL}
+  ${CONTACT_GLSL}
+  ${MEADOW_GLSL}
+  ${BIOME_CAPTURE_GLSL}
 
   vec3 ray(vec2 uv){
     vec3 p = (uInvProjection * vec4(uv * 2.0 - 1.0, 1.0, 1.0)).xyz;
@@ -95,6 +125,10 @@ const VERTEX_GLSL = /* glsl */ `
   }
 
   void main(){
+    vBiome = vec4(0.0);
+    vMeadowType = vec3(0.0);
+    vBlossom = vec3(0.0);
+    vWindSheen = 0.0;
     ivec2 size = textureSize(uDepth, 0), last = size - 1;
     vec2 texel = 1.0 / vec2(size);
     ivec2 px = min(ivec2(uv * vec2(size)), last);
@@ -109,6 +143,7 @@ const VERTEX_GLSL = /* glsl */ `
         vUv = uv;
         vBaseN = vec3(0.0, 1.0, 0.0);
         vDisplacedRel = vec3(0.0);
+        vMaterial = vec4(0.0);
         vHeight = 0.0;
         vGrassTip = 0.0;
         vEyeDepth = 0.0;
@@ -131,10 +166,14 @@ const VERTEX_GLSL = /* glsl */ `
     vec3 displacedRel = cameraRotation * base;
     vec3 N = up;
     float h = 0.0;
+    float heightBoost = 0.0;
     vGrassTip = 0.0;
-    vec4 masks = texelFetch(uMasks, px, 0);
-    vec4 heights = masks * uLayerHeight;
-    if (dot(heights, vec4(1.0)) > 0.002) {
+    vMaterial = texelFetch(uMasks, px, 0);
+    int biome = uBiomesEnabled ? capturedBiome(texelFetch(uBiomeIds, px, 0).r) : uFallbackBiome;
+    vec4 heights = vMaterial * uLayerHeight[biome];
+    vBiome[biome] = 1.0;
+    bool plants = vMaterial.x > 0.5 && uPlantAmount[biome].x > 0.0;
+    if (dot(heights, vec4(1.0)) > 0.002 || (plants && (uMeadowEnabled || uPlantHeight[biome].x > 0.002))) {
       ivec2 l = max(px - ivec2(1, 0), ivec2(0)), r = min(px + ivec2(1, 0), last);
       ivec2 d = max(px - ivec2(0, 1), ivec2(0)), u = min(px + ivec2(0, 1), last);
       float zl = depthAt(l), zr = depthAt(r), zd = depthAt(d), zu = depthAt(u);
@@ -162,44 +201,76 @@ const VERTEX_GLSL = /* glsl */ `
       }
       displacedRel = cameraRotation * base;
       vec2 xz = displacedRel.xz + uCameraWorld[3].xz;
-      // Same world frequencies and heights at every camera distance.
-      if (heights.x > 0.002) {
+      float rootY = displacedRel.y;
+      float eyeDistance = length(displacedRel);
+      // Start gently after the close-up zone and approach the full boost
+      // continuously. No fixed distance at which the increase stops.
+      float beyondNear = max(0.0, eyeDistance - 32.0);
+      float ramp = beyondNear / (beyondNear + 128.0);
+      float gain = 0.14 * uGlobalRelief;
+      if (plants) {
         float roots = mix(noise(xz * 3.5), noise(xz * 9.0), 0.28);
         float tuft = mix(0.22, 1.0, smoothstep(0.28, 0.76, roots));
         vec2 grain = mat2(0.8, -0.6, 0.6, 0.8) * xz;
-        float blade = noise(grain * vec2(1.0, 0.32) * uLayerDensity.x);
+        float blade = noise(grain * vec2(1.0, 0.32) * uGrassDensity[biome]);
         vec2 lean = vec2(0.23, roots - 0.5);
         vGrassTip = tuft * mix(0.64, 1.0, blade * blade);
-        float bladeHeight = heights.x * vGrassTip;
+        float tuftHeight = 1.0 + uPlantVariation[biome].x * (2.0 * noise(xz * 1.6 + vec2(12.0, 43.0)) - 1.0);
+        float bladeHeight = uPlantHeight[biome].x * tuftHeight * vGrassTip;
         vec3 lift = normalize(mix(N, up, 0.75));
-        displacedRel += lift * bladeHeight + vec3(lean.x, 0.0, lean.y) * bladeHeight;
-        if (uWind.x > 0.0) {
-          // Animate only the grass contribution, never the other masks.
-          float exposed = smoothstep(0.30, 0.72, masks.x) * (1.0 - smoothstep(0.08, 0.38, masks.y));
-          displacedRel += exposed * grassWind(xz, N, lift, bladeHeight, vGrassTip, blade);
+        vec2 lateral = lean * bladeHeight;
+        int species = 0;
+        if (uMeadowEnabled) {
+          MeadowSample meadow = meadowAt(xz, bladeHeight, uPlantAmount[biome], uPlantHeight[biome], uPlantVariation[biome]);
+          if (meadow.kind >= 0) {
+            vMeadowType[meadow.kind] = 1.0;
+            vBlossom = vec3(meadow.local, meadow.seed);
+            vGrassTip = meadow.tip;
+            bladeHeight = meadow.height;
+            lateral = meadow.lateral;
+            blade = meadow.seed;
+            species = meadow.kind + 1;
+            lift = normalize(mix(N, up, 0.93));
+          }
         }
-        h += bladeHeight;
-      }
-      if (heights.y > 0.002) {
-        vec2 q = xz * uLayerDensity.y;
+        float contact = uPlantContact[biome][species];
+        if (contact > 0.0) {
+          float press = contact * contactPressure(xz, uPlantRebound[biome][species]);
+          bladeHeight *= 1.0 - 0.94 * press;
+          lateral *= 1.0 - 0.55 * press;
+        }
+        displacedRel += lift * bladeHeight + vec3(lateral.x, 0.0, lateral.y);
+        int windBiome = viewWindBiome();
+        if (uWind[windBiome].x > 0.0) {
+          float windWeight = smoothstep(32.0, 200.0, eyeDistance);
+          displacedRel += grassWind(xz, N, lift, bladeHeight, vGrassTip, blade,
+            uFoliageStiffness[biome][species], uDistantWind[windBiome] * windWeight, windBiome, vWindSheen);
+        }
+        gain = 0.24 * uGlobalRelief;
+        h = bladeHeight;
+      } else if (heights.y > 0.002) {
+        vec2 q = xz * uLayerDensity[biome].y;
         float drift = mix(noise(q * vec2(0.35, 1.0)), noise(q * 2.6), 0.22);
         float powder = heights.y * mix(0.28, 1.0, drift);
+        float contact = uSurfaceContact[biome].x;
+        if (contact > 0.0) powder *= 1.0 - 0.94 * contact * contactPressure(xz, uSurfaceRebound[biome].x);
         displacedRel += powder * normalize(mix(N, up, 0.68));
         h += powder;
-      }
-      if (heights.z > 0.002) {
-        vec2 q = xz * uLayerDensity.z;
+      } else if (heights.z > 0.002) {
+        vec2 q = xz * uLayerDensity[biome].z;
         float fracture = abs(2.0 * noise(q * vec2(0.42, 1.3) + 0.30 * noise(q * 0.55)) - 1.0);
         float shelf = heights.z * (0.18 + 0.69 * smoothstep(0.08, 0.50, fracture) + 0.13 * noise(q * 2.7));
         displacedRel += shelf * N;
         h += shelf;
-      }
-      if (heights.w > 0.002) {
-        vec2 q = xz * uLayerDensity.w;
+      } else if (heights.w > 0.002) {
+        vec2 q = xz * uLayerDensity[biome].w;
         float aggregate = heights.w * (0.15 + 0.72 * pow(noise(q), 3.0) + 0.13 * noise(q * 3.3));
+        float contact = uSurfaceContact[biome].y;
+        if (contact > 0.0) aggregate *= 1.0 - 0.94 * contact * contactPressure(xz, uSurfaceRebound[biome].y);
         displacedRel += aggregate * normalize(mix(N, up, 0.48));
         h += aggregate;
       }
+      heightBoost = (displacedRel.y - rootY) * gain * ramp * ramp;
     }
 
     vHasSurface = 1.0;
@@ -207,8 +278,11 @@ const VERTEX_GLSL = /* glsl */ `
     vBaseN = N;
     vHeight = h;
     vEyeDepth = -base.z;
+    // Stretch the silhouette and depth only. Shade the original relief so
+    // the height slider doesn't steepen the lighting normal or darken it.
     vDisplacedRel = displacedRel;
-    gl_Position = uProjection * vec4(transpose(cameraRotation) * displacedRel, 1.0);
+    vec3 projectedRel = displacedRel + vec3(0.0, heightBoost, 0.0);
+    gl_Position = uProjection * vec4(transpose(cameraRotation) * projectedRel, 1.0);
     #include <logdepthbuf_vertex>
   }
 `;
@@ -216,15 +290,19 @@ const VERTEX_GLSL = /* glsl */ `
 const FRAGMENT_GLSL = /* glsl */ `
   uniform sampler2D uColor;
   uniform sampler2D uMasks;
-  uniform vec4 uLayerHeight;
-  uniform vec4 uLayerDensity;
-  uniform vec3 uStaticContrast;
-  uniform float uFogDensity;
+  uniform vec4 uLayerHeight[${BIOMES.length}];
+  uniform vec4 uLayerDensity[${BIOMES.length}];
+  uniform vec3 uStaticContrast[${BIOMES.length}];
   uniform mat4 uCameraWorld;
   uniform vec3 uLightDir;
   varying vec2 vUv;
   varying vec3 vBaseN;
   varying vec3 vDisplacedRel;
+  varying vec4 vMaterial;
+  varying vec4 vBiome;
+  varying vec3 vMeadowType;
+  varying vec3 vBlossom;
+  varying float vWindSheen;
   varying float vHeight;
   varying float vGrassTip;
   varying float vEyeDepth;
@@ -234,10 +312,15 @@ const FRAGMENT_GLSL = /* glsl */ `
 
   ${DEPTH_GLSL}
   ${NOISE_GLSL}
+  ${HAZE_GLSL}
+  ${SKY_GLSL}
+  ${BLOSSOM_GLSL}
+  ${BIOME_CAPTURE_GLSL}
 
   void main(){
     // Take derivatives in uniform control flow, before any fragment discards.
     vec3 dpdx = dFdx(vDisplacedRel), dpdy = dFdy(vDisplacedRel);
+    vec2 petalDx = dFdx(vBlossom.xy), petalDy = dFdy(vBlossom.xy);
     if (vHeight < 0.002 || vHasSurface < 0.995) discard;
     float sourceZ = texture(uDepth, vUv).r;
     if (sourceZ >= 1.0) discard;
@@ -245,43 +328,65 @@ const FRAGMENT_GLSL = /* glsl */ `
     // The destination may be sky, but the displaced surface must be rooted
     // in terrain at the source. Reject bridges across unrelated layers.
     if (abs(sourceDepth - vEyeDepth) > 0.12 * sourceDepth + 0.06) discard;
+    // Don't interpolate relief across different materials or biome profiles.
+    vec4 mask = texture(uMasks, vUv);
+    int biome = uBiomesEnabled ? capturedBiome(texture(uBiomeIds, vUv).r) : uFallbackBiome;
+    if (dot(mask, vMaterial) < 0.999 || vBiome[biome] < 0.999) discard;
+    if (mask.x < 0.5 && dot(mask, uLayerHeight[biome]) <= 0.002) discard;
     vec3 ground = texture(uColor, vUv).rgb;
-    vec4 mask = texture(uMasks, vUv) * step(vec4(0.002), uLayerHeight);
-    float mass = dot(mask, vec4(1.0));
-    if (mass <= 0.01) discard;
-    vec4 weights = mask / mass;
 
     vec3 macroN = normalize(vBaseN);
     vec3 geo = cross(dpdx, dpdy);
     vec3 n = geo * inversesqrt(max(dot(geo, geo), 1e-20));
     if (dot(n, macroN) < 0.0) n = -n;
-    float fogDist = length(vDisplacedRel.xz) * uFogDensity;
-    float visibleRelief = min(1.0, mass) * smoothstep(0.002, 0.035, vHeight) * exp(-fogDist * fogDist);
+    float visibility = hazeVisibility(vDisplacedRel, uCameraWorld[3].y);
+    float visibleRelief = smoothstep(0.002, 0.035, vHeight) * visibility;
     // Modulate the lighting of the captured color, never light or fog it twice.
     float lighting = max(dot(n, uLightDir), 0.0) - max(dot(macroN, uLightDir), 0.0);
     vec3 world = vDisplacedRel + uCameraWorld[3].xyz;
-    vec3 tint = vec3(0.0);
-    if (weights.x > 0.0) {
+    vec3 tint;
+    if (mask.x > 0.0) {
       vec3 bladeTint = mix(vec3(0.74, 0.80, 0.77), vec3(1.24, 1.14, 0.94), smoothstep(0.06, 0.70, vGrassTip));
       mat3x2 leafGrain = mat3x2(0.87, -0.16, -0.14, 0.08, 0.50, 0.28);
-      float fiber = noise((leafGrain * world) * uLayerDensity.x) - 0.5;
-      tint += weights.x * bladeTint * (1.0 + 0.28*lighting + 0.32*fiber);
-    }
-    vec3 strata = weights.yzw;
-    if (dot(strata, vec3(1.0)) > 0.0) {
-      float grit = noise(world.xz * max(1.0, dot(strata, uLayerDensity.yzw)) * 2.4) - 0.5;
+      float fiber = noise((leafGrain * world) * uGrassDensity[biome]) - 0.5;
+      if (vMeadowType.x > 0.5) {
+        bladeTint *= mix(vec3(0.82, 1.04, 1.25), vec3(0.84, 1.13, 1.52), vGrassTip);
+      } else if (vMeadowType.y > 0.5) {
+        float seedHead = smoothstep(0.63, 0.93, vGrassTip) * smoothstep(-0.24, 0.20, fiber);
+        bladeTint = mix(bladeTint * vec3(0.95, 1.15, 0.87), vec3(2.4, 1.9, 0.92), seedHead);
+      }
+      tint = bladeTint * (1.0 + 0.28*lighting + 0.32*fiber + vWindSheen);
+    } else {
+      float grit = noise(world.xz * max(1.0, dot(mask.yzw, uLayerDensity[biome].yzw)) * 2.4) - 0.5;
       vec3 relief = vec3(0.31, 0.55, 0.36) * lighting + vec3(0.07, 0.18, 0.12) * grit;
-      tint += vec3(dot(strata, vec3(1.0) + uStaticContrast * relief));
+      tint = vec3(1.0 + dot(mask.yzw, uStaticContrast[biome] * relief));
     }
     vec3 color = ground * mix(vec3(1.0), tint, visibleRelief);
+    if (mask.x > 0.5 && vMeadowType.z > 0.90 && vGrassTip > 0.79) {
+      float r = length(vBlossom.xy);
+      float rim = petalRim(vBlossom.xy, vBlossom.z);
+      float footprint = max(length(petalDx), length(petalDy));
+      float aa = clamp(footprint, 0.025, 0.25);
+      float petal = (1.0 - smoothstep(rim - aa, rim + aa, r)) * smoothstep(0.79, 0.99, vGrassTip);
+      // Fade unresolved chroma rather than flashing bright subpixel petals.
+      petal *= 1.0 - smoothstep(0.34, 0.85, footprint);
+      vec3 palette = vBlossom.z < 0.36 ? vec3(0.63, 0.22, 0.78)
+                   : vBlossom.z < 0.64 ? vec3(0.94, 0.77, 0.25) : vec3(0.94, 0.88, 0.78);
+      vec3 bloom = mix(vec3(0.81, 0.43, 0.04), palette, smoothstep(0.19 - aa * 0.5, 0.19 + aa * 0.5, r));
+      bloom *= 0.62 + 0.38 * max(dot(n, uLightDir), 0.0);
+      bloom = mix(skyRadiance(normalize(vDisplacedRel), uLightDir), bloom, visibility);
+      color = mix(color, bloom, petal);
+    }
     fragColor = linearToOutputTexel(vec4(color, 1.0));
     #include <logdepthbuf_fragment>
   }
 `;
 
 export class FoliagePass {
+  readonly viewWind: ViewWindPass;
+  private readonly contacts = new ContactTrail();
   private readonly fbo = new THREE.WebGLRenderTarget(1, 1, {
-    count: 2, // lit color and linear material coverage (grass, snow, stone, dirt)
+    count: 3, // lit color, one-hot material ID, and regional biome ID
     minFilter: THREE.NearestFilter,
     magFilter: THREE.NearestFilter,
     depthTexture: new THREE.DepthTexture(1, 1, THREE.UnsignedIntType),
@@ -295,10 +400,15 @@ export class FoliagePass {
   private lastAz = -1;
   private lastEl = -1;
   private gridCell = 0;
+  private profileRevision = -1;
+  private hasRelief = false;
   private windTime = 0;
   private fixedWindTime: number | null = null;
 
   constructor(private readonly settings: Settings) {
+    this.viewWind = new ViewWindPass(settings);
+    const rows4 = () => ({ value: BIOMES.map(() => new THREE.Vector4()) });
+    const rows3 = () => ({ value: BIOMES.map(() => new THREE.Vector3()) });
     this.blitMaterial = new THREE.ShaderMaterial({
       vertexShader: BLIT_VERTEX_GLSL,
       fragmentShader: BLIT_FRAGMENT_GLSL,
@@ -319,20 +429,39 @@ export class FoliagePass {
       uniforms: {
         uColor: { value: this.fbo.texture },
         uMasks: { value: this.fbo.textures[1] },
+        uBiomeIds: { value: this.fbo.textures[2] },
+        uViewWind: { value: this.viewWind.texture },
+        uBiomesEnabled: { value: false },
+        uFallbackBiome: { value: 0 },
         uDepth: { value: this.fbo.depthTexture },
         uProjection: { value: new THREE.Matrix4() },
         uInvProjection: { value: new THREE.Matrix4() },
         uCameraWorld: { value: new THREE.Matrix4() },
         uLogDepthRange: { value: 1 },
         uGuardPixels: { value: 2 },
-        uLayerHeight: { value: new THREE.Vector4() },
-        uLayerDensity: { value: new THREE.Vector4() },
-        uStaticContrast: { value: new THREE.Vector3() },
+        uGrassDensity: { value: new Float32Array(BIOMES.length) },
+        uFoliageStiffness: rows4(),
+        uPlantContact: rows4(),
+        uPlantRebound: rows4(),
+        uSurfaceContact: { value: BIOMES.map(() => new THREE.Vector2()) },
+        uSurfaceRebound: { value: BIOMES.map(() => new THREE.Vector2()) },
+        ...this.contacts.uniforms,
+        uGlobalRelief: { value: 1 },
+        uDistantWind: { value: new Float32Array(BIOMES.length) },
+        uPlantAmount: rows4(),
+        uPlantHeight: rows4(),
+        uPlantVariation: rows4(),
+        uMeadowSeedOffset: { value: new THREE.Vector2() },
+        uMeadowEnabled: { value: false },
+        uLayerHeight: rows4(),
+        uLayerDensity: rows4(),
+        uStaticContrast: rows3(),
         uWindTime: { value: 0 },
-        uWindDirection: { value: new THREE.Vector2() },
-        uWind: { value: new THREE.Vector4() },
-        uWindResponse: { value: new THREE.Vector3() },
-        uFogDensity: { value: 0.0012 },
+        uWindDirection: { value: BIOMES.map(() => new THREE.Vector2()) },
+        uWind: rows4(),
+        uWindResponse: rows3(),
+        uFogDensity: { value: DEFAULT_FOG_DENSITY },
+        uFogRange: { value: TERRAIN_RADIUS },
         uLightDir: { value: this.lightDir },
       },
     });
@@ -348,19 +477,24 @@ export class FoliagePass {
   }
 
   private rebuildGrid(cell: number): void {
-    const cols = Math.ceil(this.fbo.width / cell), rows = Math.ceil(this.fbo.height / cell);
+    // Spend extra vertices on fine grids, tapering the improvement at large
+    // resolutions without going coarser than the previous two-pixel grid.
+    const stride = Math.max(cell, Math.min(2, Math.sqrt(this.fbo.width * this.fbo.height / 1_200_000)));
+    const cols = Math.ceil(this.fbo.width / stride), rows = Math.ceil(this.fbo.height / stride);
     this.grid.geometry.dispose();
     this.grid.geometry = new THREE.PlaneGeometry(2, 2, cols, rows);
-    this.material.uniforms.uGuardPixels.value = cell;
+    this.grid.geometry.deleteAttribute('normal');
+    this.material.uniforms.uGuardPixels.value = Math.ceil(stride);
     this.gridCell = cell;
   }
 
   setTime(elapsed: number): void { this.windTime = elapsed; }
+  setWalker(position: THREE.Vector3 | null, elapsed: number): void { this.contacts.update(position, elapsed); }
 
   /** Freeze only wind, for stills and deterministic render fixtures. */
   freezeWindAt(seconds: number | null): void { this.fixedWindTime = seconds; }
 
-  private update(camera: THREE.PerspectiveCamera, grass: number, snow: number, stone: number, dirt: number): void {
+  private update(camera: THREE.PerspectiveCamera): void {
     camera.updateWorldMatrix(true, false);
     const u = this.material.uniforms;
     u.uProjection.value.copy(camera.projectionMatrix);
@@ -368,18 +502,10 @@ export class FoliagePass {
     u.uCameraWorld.value.copy(camera.matrixWorld);
     u.uLogDepthRange.value = Math.log2(camera.far + 1);
     const s = this.settings;
-    u.uLayerHeight.value.set(grass, snow, stone, dirt);
-    u.uLayerDensity.value.set(s.get('grassDensity', 24), s.get('snowDensity', 2), s.get('stoneDensity', 2.5), s.get('dirtDensity', 12));
-    u.uStaticContrast.value.set(s.get('snowContrast', 0.85), s.get('stoneContrast', 1), s.get('dirtContrast', 0.80));
-    const windAngle = THREE.MathUtils.degToRad(s.get('windDirection', 65));
+    u.uGlobalRelief.value = s.get('globalDistantRelief', 1);
     u.uWindTime.value = this.fixedWindTime ?? this.windTime;
-    u.uWindDirection.value.set(Math.sin(windAngle), Math.cos(windAngle));
-    u.uWind.value.set(s.get('windSpeed'), s.get('windGust', 0.75), s.get('windGustScale', 23), s.get('windTurbulence', 0.55));
-    u.uWindResponse.value.set(s.get('windShear', 0.65), s.get('windStiffness', 1), s.get('windFlutter', 0.45));
-    u.uFogDensity.value = this.settings.get('fogDensity', 0.0012);
-
-    const cell = Math.max(1, Math.round(this.settings.get('gridCell', 2)));
-    if (cell !== this.gridCell) this.rebuildGrid(cell);
+    u.uFogDensity.value = s.get('fogDensity', DEFAULT_FOG_DENSITY);
+    u.uFogRange.value = TERRAIN_RADIUS * s.get('terrainRange', 1);
 
     // Same live sun angles as the terrain, for differential lighting.
     const az = this.settings.get('sunAzimuth', 35), el = this.settings.get('sunElevation', 55);
@@ -392,19 +518,69 @@ export class FoliagePass {
     }
   }
 
-  /** Render the terrain capture, opaque color/depth blit, and depth-tested grid. */
-  renderToScreen(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.PerspectiveCamera): void {
-    const grass = this.settings.get('grassAmount', 0.85) > 0 ? this.settings.get('grassHeight', 0.35) : 0;
-    const snow = this.settings.get('snowCoverage', 1) > 0 ? this.settings.get('snowHeight', 0.24) : 0;
-    const stone = this.settings.get('stoneHeight', 0.24), dirt = this.settings.get('dirtHeight', 0.06);
-    const drawGrid = this.grid.visible && grass + snow + stone + dirt > 0;
-    if (drawGrid) this.update(camera, grass, snow, stone, dirt);
+  private updateProfiles(): boolean {
+    const s = this.settings, u = this.material.uniforms;
+    if (this.profileRevision === s.revision) return this.hasRelief;
+    this.profileRevision = s.revision;
+    this.hasRelief = false;
+    let meadow = false;
+    const enabled = s.get('biomesEnabled', 1) > 0, fallback = s.fallbackBiome;
+    u.uBiomesEnabled.value = enabled;
+    u.uFallbackBiome.value = fallback;
+    for (let biome = 0; biome < BIOMES.length; biome++) {
+      if (!s.biomes[biome].active || (!enabled && biome !== fallback)) continue;
+      const get = (key: string, fallback = 0) => s.get(biomeSettingKey(biome, key), fallback);
+      const snow = get('snowCoverage', 1) > 0 ? get('snowHeight', 0.24) : 0;
+      const stone = get('stoneHeight', 0.24), dirt = get('dirtHeight', 0.06);
+      this.hasRelief ||= snow + stone + dirt > 0;
+      u.uLayerHeight.value[biome].set(0, snow, stone, dirt);
+      u.uLayerDensity.value[biome].set(0, get('snowDensity', 2), get('stoneDensity', 2.5), get('dirtDensity', 12));
+      u.uStaticContrast.value[biome].set(get('snowContrast', 0.85), get('stoneContrast', 1), get('dirtContrast', 0.8));
+      u.uSurfaceContact.value[biome].set(get('snowContact', 0.9), get('dirtContact', 0.75));
+      u.uSurfaceRebound.value[biome].set(get('snowRebound', 0.35), get('dirtRebound', 0.15));
+      const angle = THREE.MathUtils.degToRad(get('windDirection', 65));
+      u.uWindDirection.value[biome].set(Math.sin(angle), Math.cos(angle));
+      u.uWind.value[biome].set(get('windSpeed'), get('windGust', 0.75), get('windGustScale', 23), get('windTurbulence', 0.55));
+      u.uWindResponse.value[biome].set(get('windShear', 0.65), get('windStiffness', 1), get('windFlutter', 0.45));
+      u.uDistantWind.value[biome] = get('distantWind', 2);
+      const covered = get('grassAmount', 0.85) > 0;
+      u.uGrassDensity.value[biome] = get('grassDensity', 24);
+      ['grass', ...MEADOW_SPECIES].forEach((prefix, slot) => {
+        const amount = get(`${prefix}Amount`, slot === 0 ? 0.85 : 0), height = get(`${prefix}Height`, slot === 0 ? 0.35 : 0);
+        u.uPlantAmount.value[biome].setComponent(slot, amount);
+        u.uPlantHeight.value[biome].setComponent(slot, height);
+        u.uPlantVariation.value[biome].setComponent(slot, get(`${prefix}Variation`));
+        u.uFoliageStiffness.value[biome].setComponent(slot, get(`${prefix}Stiffness`, 1));
+        u.uPlantContact.value[biome].setComponent(slot, get(`${prefix}Contact`, 0.85));
+        u.uPlantRebound.value[biome].setComponent(slot, get(`${prefix}Rebound`, 2.8));
+        const active = covered && amount > 0 && height > 0.002;
+        this.hasRelief ||= active;
+        meadow ||= active && slot > 0;
+      });
+    }
+    const seed = s.get('terrainSeed');
+    u.uMeadowSeedOffset.value.set(73.173 * seed, -37.819 * seed);
+    u.uMeadowEnabled.value = meadow;
+    return this.hasRelief;
+  }
+
+  /** Capture terrain, blit opaque color/depth, then draw the shared SSDM grid. */
+  renderToScreen(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.PerspectiveCamera, windDelta = 0): void {
+    const drawGrid = this.grid.visible && this.updateProfiles();
+    if (drawGrid) {
+      this.update(camera);
+      this.contacts.prepare(camera.position);
+      const cell = Math.max(1, Math.round(this.settings.get('gridCell', 1)));
+      if (cell !== this.gridCell) this.rebuildGrid(cell);
+    }
 
     const prevAutoClear = renderer.autoClear;
     const prevAlpha = renderer.getClearAlpha();
     renderer.getClearColor(this.savedClear);
     renderer.autoClear = false;
     try {
+      this.viewWind.update(renderer, camera, windDelta);
+      this.material.uniforms.uViewWind.value = this.viewWind.texture;
       renderer.setRenderTarget(this.fbo);
       // Sky bypasses the material attachment via the cleared depth value.
       renderer.setClearColor(scene.background instanceof THREE.Color ? scene.background : 0xbcd2e6, 1);
@@ -423,6 +599,7 @@ export class FoliagePass {
   }
 
   dispose(): void {
+    this.viewWind.dispose();
     this.fbo.dispose();
     this.material.dispose();
     this.blitMaterial.dispose();

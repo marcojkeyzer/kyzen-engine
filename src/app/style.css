@@ -36,7 +36,7 @@ body {
   position: fixed;
   top: 12px;
   right: 12px;
-  width: 240px;
+  width: min(240px, calc(100vw - 26px));
   font: 12px/1.5 system-ui, sans-serif;
   color: #dfe6f0;
   background: rgba(15, 18, 26, 0.85);
@@ -184,10 +184,29 @@ body {
   outline-offset: 1px;
 }
 
+.kyzen-tab-root { display: grid; gap: 8px; min-width: 0; }
+.kyzen-biome-actions { display: flex; flex-wrap: wrap; gap: 5px; }
+.kyzen-scene-library summary { cursor: pointer; }
+.kyzen-scene-library select { width: 100%; box-sizing: border-box; margin: 6px 0; color-scheme: dark; }
+
 .kyzen-tab-panel:not([hidden]) {
   display: grid;
   gap: 8px;
 }
+
+.kyzen-biome-description { margin: 0; opacity: 0.8; }
+
+.kyzen-biome-section { border-top: 1px solid rgba(255, 255, 255, 0.14); padding-top: 6px; }
+.kyzen-biome-section summary { cursor: pointer; }
+.kyzen-copy-section { margin: 8px 0 0 7px; }
+.kyzen-biome-setting {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 5px;
+  margin: 8px 0 0 7px;
+}
+.kyzen-biome-setting .kyzen-settings-row { min-width: 0; }
 
 .kyzen-settings-row {
   display: grid;
@@ -201,8 +220,72 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
+.kyzen-settings-row input {
+  accent-color: #6fae4a;
+}
+
 .kyzen-settings-row input[type='range'] {
   grid-column: 1 / -1;
   width: 100%;
-  accent-color: #6fae4a;
+}
+
+.kyzen-settings-row input[type='color'] { width: 42px; height: 26px; cursor: pointer; }
+
+.kyzen-dialog {
+  box-sizing: border-box;
+  width: min(340px, calc(100vw - 24px));
+  max-height: calc(100dvh - 24px);
+  margin: auto;
+  overflow: auto;
+  padding: 16px;
+  background: #171e2b;
+  color: #dfe6f0;
+  border: 1px solid #526541;
+  border-radius: 8px;
+  font: 13px/1.4 system-ui, sans-serif;
+  color-scheme: dark;
+}
+
+.kyzen-dialog::backdrop { background: rgba(10, 14, 22, 0.62); }
+.kyzen-dialog form, .kyzen-dialog label { display: grid; gap: 8px; }
+.kyzen-dialog form { gap: 12px; }
+.kyzen-dialog h2 { margin: 0; font-size: 16px; }
+.kyzen-dialog input, .kyzen-dialog select { width: 100%; min-width: 0; box-sizing: border-box; accent-color: #6fae4a; }
+.kyzen-biome-targets { display: grid; gap: 8px; margin: 0; padding: 8px; border: 1px solid #526541; }
+.kyzen-dialog .kyzen-biome-targets label { grid-template-columns: auto minmax(0, 1fr); align-items: center; }
+.kyzen-dialog .kyzen-biome-targets input { width: auto; margin: 0; }
+.kyzen-dialog-actions { display: flex; gap: 8px; justify-content: flex-end; }
+[data-color-editor]::backdrop { background: rgba(10, 14, 22, 0.12); }
+[data-color-editor] form { gap: 8px; }
+[data-color-editor] details label { margin-top: 6px; }
+.kyzen-color-sample { display: grid; grid-template-columns: minmax(0, 1fr) 52px; gap: 8px; align-items: end; }
+.kyzen-color-preview { height: 28px; border-radius: 5px; border: 1px solid #708061; }
+.kyzen-color-wheel {
+  position: relative;
+  justify-self: center;
+  width: min(160px, 34dvh, 100%);
+  aspect-ratio: 1;
+  border-radius: 50%;
+  cursor: crosshair;
+  touch-action: none;
+}
+.kyzen-color-wheel::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: radial-gradient(circle closest-side, white, rgba(255, 255, 255, 0)),
+    conic-gradient(from 90deg, red, yellow, lime, cyan, blue, magenta, red);
+  filter: brightness(var(--wheel-brightness, 1));
+}
+.kyzen-color-wheel span {
+  position: absolute;
+  width: 11px;
+  height: 11px;
+  border: 2px solid white;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px #111;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  box-sizing: border-box;
 }

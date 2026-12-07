@@ -34,21 +34,56 @@ npm run preview   # serve the production build
 Fly from a meadow into seeded mountain ranges with snowy ridges and carved valleys.
 The low-poly terrain uses a world-anchored, stitched LOD grid. In the **Settings** panel
 (top-right), use **Terrain** to change the seed, mountain range scale and coverage, ridge
-sharpness, valley incision, and render range. **Grass**, **Snow**, **Stone**, and **Dirt**
-let you adjust each surface's screen-space displacement separately. **Wind** controls
-prevailing speed, gusts, shelter, stiffness, and flutter; only grass moves. The default
-view is calm; raise **Wind speed** or load **Tall grass** to see it in motion.
+sharpness, valley incision, and render range. The world seed also places **Meadow**,
+**Dry Steppe**, **Wetland**, and **Highland** regions. Warped borders interleave nearby
+biomes in narrow transition zones. Meadow margins still separate wetlands from dry or
+upland regions. **Terrain → Biome region size** goes up to 32 km. Turn off
+**Procedural biomes** to use a single active biome everywhere (Meadow if available).
+Use **+ Add biome** to copy an existing biome's settings and climate into a named region.
+Up to eight biomes can be active; **Remove biome** takes a profile out of the world without
+changing a previously saved custom scene.
 
-Controls: **drag to look**, **WASD/arrows** to move, **Space/Ctrl** up/down, **Shift** sprint,
-and the **Reset camera** button (top-left).
+Each biome tab has collapsible **Grass**, **Fescue**, **Tall Grass**, **Wildflowers**,
+**Snow**, **Stone**, **Dirt**, **Wind**, and **Particles** sections. Plants share the SSDM grid,
+but each type's density, height, variation, and stiffness are editable per biome. Open **Grass → Grass
+tint** or **Particles → Color** for the live-preview colour wheel, brightness, RGB, and hex controls.
+Apply keeps the colour; Cancel restores the previous one. Particles also
+have local density, size, opacity, and swirl speed. **View → Airborne particles** controls
+their overall amount; the local density can go up to 60, allowing up to 51,000 candidates.
 
-Under **Custom preset**, **Save** stores the current settings and camera view in one
-browser-local slot. **Load** restores both, even after switching scenes or reopening the
-app. Saving again replaces the slot.
+The dominant biome at the camera supplies the wind for all visible foliage and airborne
+particles. Their other properties still follow their local biome. Snow, stone, and dirt
+stay still. **View → Global SSDM height boost** is the only distance-height control and
+runs from 0 to 200 without changing lighting. The SSDM grid defaults to one-pixel spacing at moderate resolutions;
+raise **View → Screen grid (px)** to trade detail for faster rendering.
+
+**View → Uncapped FPS** is on by default. **Smooth navigation** display-paces camera
+movement and drag-to-look, then returns to unpaced frame submission when idle. Disable
+Uncapped FPS to use display pacing all the time, or disable Smooth navigation to stay
+uncapped while moving. Terrain uses GPU-instanced tiles, so crossing a terrain boundary
+updates ring bounds rather than rebuilding large meshes. Presentation is still controlled
+by the browser and monitor.
+
+Controls: **drag to look**, **WASD/arrows** to move, **F** toggles fly/walk, and **T**
+toggles third person. **Shift** sprints; **Space** jumps when walking or rises when flying;
+**Ctrl** descends when flying. Scroll still changes fly speed (up to **100,000 m/s**).
+The **Player** tab has walk/fly speed, jump height, capsule radius and height, camera FOV,
+third-person mode, and a debug collider. Walking follows the terrain and presses down
+SSDM foliage, snow, and dirt. Each exposed layer has its own contact displacement and
+rebound controls, with fine steps near zero. At **0 rebound**, footprints don't fade
+over time; they remain in the session's trail when you leave and return.
+
+Use **Copy** next to a biome setting or **Copy section…** inside a subsection to copy
+those values to multiple active biomes at once. **Save biome preset** keeps a biome's
+current settings as its browser-local default for future built-in scenes. Scene presets still set the whole world and camera.
+**Manage named scene presets** adds, saves, loads, and removes browser-local named scenes.
+A snapshot includes every setting, the active biome roster, all biome profiles, and the
+player/camera pose. Loading it does not replace the biome-default library. The legacy
+**Custom preset** slot and built-in preview buttons are still available.
 
 See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the full architectural decisions log.
 Run `npm run playtest` for Chromium checks of terrain tiling, seeded ranges, material
-depth, selective wind, and settings tabs.
+depth, selective wind, plant varieties and height variation, and settings tabs.
 
 ## Screenshots
 

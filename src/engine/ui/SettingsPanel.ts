@@ -1,4 +1,6 @@
-import { SETTING_TABS, type SettingDef, type Settings } from '../settings/Settings';
+import { BIOMES, BIOME_TABS } from '../settings/Biomes';
+import type { SettingDef, Settings } from '../settings/Settings';
+import { createDialog, dialogActions, openColorEditor } from './ColorEditor';
 
 interface PresetAction {
   id: string;
@@ -10,6 +12,14 @@ interface CustomPresetActions {
   hasSaved(): boolean;
   save(): boolean;
   load(): boolean;
+}
+
+interface SceneLibraryActions {
+  list(): string[];
+  add(name: string): string | null;
+  save(name: string): boolean;
+  load(name: string): boolean;
+  remove(name: string): boolean;
 }
 
 /** Small inline minus/plus icons for the collapse button. */
@@ -30,9 +40,13 @@ export class SettingsPanel {
   private readonly toggle: HTMLButtonElement;
   private readonly fpsValue: HTMLSpanElement;
   private readonly speedValue: HTMLSpanElement;
-  private readonly syncSliders: (() => void)[] = [];
+  private readonly syncControls = new Map<string, () => void>();
+  private readonly tabRoot = document.createElement('div');
+  private activeTabId = 'terrain';
+  private rosterSignature = '';
 
-  constructor(private readonly settings: Settings, presets: readonly PresetAction[] = [], custom?: CustomPresetActions) {
+  constructor(private readonly settings: Settings, presets: readonly PresetAction[] = [], custom?: CustomPresetActions,
+              library?: SceneLibraryActions) {
     this.el = document.createElement('div');
     this.el.className = 'kyzen-settings';
 
@@ -81,11 +95,14 @@ export class SettingsPanel {
     const hint = document.createElement('div');
     hint.className = 'kyzen-hint';
     hint.innerHTML =
-      '<b>Controls:</b> Drag to look · WASD fly · Space/Ctrl up/down · Shift sprint · Scroll = speed';
+      '<b>Controls:</b> Drag to look · WASD move · F fly/walk · T third person · Shift sprint · Space jump/up · Ctrl fly down · Scroll fly speed';
     this.body.appendChild(hint);
 
     if (presets.length) this.body.appendChild(this.buildPresets(presets));
     if (custom) this.body.appendChild(this.buildCustomPreset(custom));
+    if (library) this.body.appendChild(this.buildSceneLibrary(library));
+    this.tabRoot.className = 'kyzen-tab-root';
+    this.body.append(this.tabRoot);
     this.buildTabs();
     this.el.appendChild(this.body);
   }
@@ -99,6 +116,8 @@ export class SettingsPanel {
   setSpeed(speed: number): void {
     this.speedValue.textContent = speed.toFixed(0);
   }
+
+  refreshSetting(key: string): void { this.syncControls.get(key)?.(); }
 
   private toggleCollapsed(): void {
     const collapsed = this.el.classList.toggle('collapsed');
@@ -120,7 +139,7 @@ export class SettingsPanel {
       button.textContent = preset.label;
       button.addEventListener('click', () => {
         preset.apply();
-        for (const sync of this.syncSliders) sync();
+        this.syncSettings();
       });
       group.appendChild(button);
     }
@@ -164,7 +183,7 @@ export class SettingsPanel {
     });
     load.addEventListener('click', () => {
       if (custom.load()) {
-        for (const sync of this.syncSliders) sync();
+        this.syncSettings();
         status.textContent = 'Custom preset loaded.';
       } else {
         load.disabled = true;
@@ -176,13 +195,95 @@ export class SettingsPanel {
     return group;
   }
 
-  private buildTabs(): void {
+  private buildSceneLibrary(library: SceneLibraryActions): HTMLElement {
+    const group = document.createElement('details');
+    group.className = 'kyzen-scene-library';
+    group.dataset.sceneLibrary = '';
+    const heading = document.createElement('summary');
+    heading.textContent = 'Manage named scene presets';
+    const select = document.createElement('select');
+    select.setAttribute('aria-label', 'Named scene');
+    const status = document.createElement('div');
+    status.className = 'kyzen-preset-status';
+    status.setAttribute('role', 'status');
+    const actions = document.createElement('div');
+    actions.className = 'kyzen-biome-actions';
+    const button = (action: string, label: string, run: () => void) => {
+      const control = document.createElement('button');
+      control.type = 'button';
+      control.className = 'kyzen-preset';
+      control.dataset.sceneAction = action;
+      control.textContent = label;
+      control.addEventListener('click', run);
+      actions.append(control);
+      return control;
+    };
+    const refresh = (preferred = select.value) => {
+      const names = library.list();
+      select.replaceChildren(...names.map((name) => new Option(name)));
+      if (names.includes(preferred)) select.value = preferred;
+      if (!names.length) select.add(new Option('No saved scenes', ''));
+      select.disabled = save.disabled = load.disabled = remove.disabled = !names.length;
+    };
+    button('add', 'Add', () => {
+      const { dialog, form } = createDialog('Add scene preset');
+      dialog.dataset.sceneEditor = '';
+      const name = document.createElement('input');
+      name.name = 'sceneName';
+      name.maxLength = 40;
+      name.required = true;
+      const row = document.createElement('label');
+      row.append('Scene name', name);
+      const error = document.createElement('span');
+      error.setAttribute('role', 'status');
+      form.append(row, error, dialogActions(dialog, 'Save new scene').actions);
+      form.addEventListener('submit', (event) => {
+        event.preventDefault();
+        const saved = library.add(name.value);
+        if (!saved) { error.textContent = 'Use a unique name and make sure browser storage is available.'; return; }
+        dialog.close();
+        refresh(saved);
+        status.textContent = 'Scene added.';
+      });
+      dialog.showModal();
+    });
+    const save = button('save', 'Save', () => { status.textContent = library.save(select.value) ? 'Scene updated.' : 'Could not save scene.'; });
+    const load = button('load', 'Load', () => {
+      if (library.load(select.value)) {
+        this.syncSettings();
+        status.textContent = 'Scene loaded.';
+      } else status.textContent = 'Could not load scene.';
+    });
+    const remove = button('remove', 'Remove', () => {
+      if (library.remove(select.value)) {
+        refresh();
+        status.textContent = 'Scene removed.';
+      } else status.textContent = 'Could not remove scene.';
+    });
+    group.append(heading, select, actions, status);
+    refresh();
+    return group;
+  }
+
+  private syncSettings(): void {
+    if (this.rosterSignature !== JSON.stringify(this.settings.biomes)) this.buildTabs();
+    else for (const sync of this.syncControls.values()) sync();
+  }
+
+  private buildTabs(preferredId = this.activeTabId): void {
+    this.syncControls.clear();
+    this.rosterSignature = JSON.stringify(this.settings.biomes);
     const list = document.createElement('div');
     list.className = 'kyzen-tabs';
     list.setAttribute('role', 'tablist');
     list.setAttribute('aria-label', 'Settings categories');
-    const groups = SETTING_TABS.map((name) => {
-      const id = name.toLowerCase();
+    const items = [
+      { id: 'terrain', name: 'Terrain', biome: -1 },
+      ...this.settings.biomes.flatMap(({ active, label }, biome) => active ? [{ id: `biome-${BIOMES[biome].id}`, name: label, biome }] : []),
+      { id: 'player', name: 'Player', biome: -1 },
+      { id: 'view', name: 'View', biome: -1 },
+    ];
+    const groups = items.map(({ id, name, biome }) => {
       const tab = document.createElement('button');
       tab.type = 'button';
       tab.id = `kyzen-tab-${id}`;
@@ -195,16 +296,22 @@ export class SettingsPanel {
       panel.setAttribute('role', 'tabpanel');
       panel.setAttribute('aria-labelledby', tab.id);
       tab.setAttribute('aria-controls', panel.id);
-      for (const def of this.settings.defs) if (def.tab === name) panel.appendChild(this.buildSlider(def));
+      if (biome >= 0) this.buildBiome(panel, biome);
+      else for (const def of this.settings.defs) {
+        if (def.tab === name && def.biome === undefined) panel.appendChild(this.buildControl(def));
+      }
       list.appendChild(tab);
       return { tab, panel };
     });
-    const select = (index: number) => groups.forEach(({ tab, panel }, i) => {
-      const active = i === index;
-      tab.setAttribute('aria-selected', String(active));
-      tab.tabIndex = active ? 0 : -1;
-      panel.hidden = !active;
-    });
+    const select = (index: number) => {
+      this.activeTabId = items[index].id;
+      groups.forEach(({ tab, panel }, i) => {
+        const active = i === index;
+        tab.setAttribute('aria-selected', String(active));
+        tab.tabIndex = active ? 0 : -1;
+        panel.hidden = !active;
+      });
+    };
     groups.forEach(({ tab }, i) => {
       tab.addEventListener('click', () => select(i));
       tab.addEventListener('keydown', (event) => {
@@ -219,8 +326,207 @@ export class SettingsPanel {
         groups[next].tab.focus();
       });
     });
-    select(0);
-    this.body.append(list, ...groups.map(({ panel }) => panel));
+    select(Math.max(0, items.findIndex(({ id }) => id === preferredId)));
+    const add = document.createElement('button');
+    add.className = 'kyzen-preset';
+    add.type = 'button';
+    add.dataset.addBiome = '';
+    add.textContent = '+ Add biome';
+    add.disabled = !this.settings.canAddBiome;
+    add.title = add.disabled ? `Maximum of ${BIOMES.length} active biomes` : 'Create a biome using an existing profile as a template';
+    add.addEventListener('click', () => this.openAddBiome(items.find(({ id }) => id === this.activeTabId)?.biome ?? -1));
+    this.tabRoot.replaceChildren(list, add, ...groups.map(({ panel }) => panel));
+  }
+
+  private openAddBiome(template: number): void {
+    const { dialog, form } = createDialog('Add biome');
+    dialog.dataset.biomeEditor = '';
+    const name = document.createElement('input');
+    name.name = 'biomeName';
+    name.maxLength = 32;
+    name.placeholder = 'Custom biome name';
+    const nameRow = document.createElement('label');
+    nameRow.append('Name', name);
+    const source = document.createElement('select');
+    source.name = 'biomeTemplate';
+    this.settings.biomes.forEach(({ active, label }, i) => { if (active) source.add(new Option(label, String(i))); });
+    source.value = String(template >= 0 ? template : this.settings.fallbackBiome);
+    const sourceRow = document.createElement('label');
+    sourceRow.append('Copy settings and climate from', source);
+    const status = document.createElement('span');
+    status.setAttribute('role', 'status');
+    form.append(nameRow, sourceRow, status, dialogActions(dialog, 'Add biome').actions);
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      const slot = this.settings.addBiome(name.value, Number(source.value));
+      if (slot === null) {
+        status.textContent = 'Choose a unique biome name and an available slot.';
+        return;
+      }
+      dialog.close();
+      this.buildTabs(`biome-${BIOMES[slot].id}`);
+      this.tabRoot.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')?.focus();
+    });
+    dialog.showModal();
+  }
+
+  private buildBiome(panel: HTMLElement, biome: number): void {
+    const definition = BIOMES[biome];
+    const description = document.createElement('p');
+    description.className = 'kyzen-biome-description';
+    description.textContent = BIOMES[this.settings.biomes[biome].climate].description;
+    const save = document.createElement('button');
+    save.type = 'button';
+    save.className = 'kyzen-preset';
+    save.dataset.saveBiome = definition.id;
+    save.textContent = 'Save biome preset';
+    const status = document.createElement('span');
+    status.className = 'kyzen-preset-status';
+    status.setAttribute('role', 'status');
+    save.addEventListener('click', () => {
+      status.textContent = this.settings.saveBiomePreset(biome) ? 'Saved as the biome default.' : 'Could not save biome preset.';
+    });
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'kyzen-preset';
+    remove.dataset.removeBiome = definition.id;
+    remove.textContent = 'Remove biome';
+    remove.disabled = !this.settings.canRemoveBiome;
+    remove.title = remove.disabled ? 'At least one biome is required' : 'Remove this biome from the world';
+    remove.addEventListener('click', () => {
+      if (!this.settings.removeBiome(biome)) return;
+      this.buildTabs(`biome-${BIOMES[this.settings.fallbackBiome].id}`);
+      this.tabRoot.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')?.focus();
+    });
+    const actions = document.createElement('div');
+    actions.className = 'kyzen-biome-actions';
+    actions.append(save, remove);
+    panel.append(description, actions, status);
+    for (const tab of BIOME_TABS) {
+      const section = document.createElement('details');
+      section.className = 'kyzen-biome-section';
+      section.dataset.biomeSection = tab;
+      section.open = tab === 'Grass';
+      const heading = document.createElement('summary');
+      heading.textContent = tab;
+      section.append(heading);
+      const controls = this.settings.defs.filter((def) => def.tab === tab && def.biome === biome);
+      const copySection = this.biomeCopyButton(biome, tab, controls, status, 'Copy section…');
+      copySection.classList.add('kyzen-copy-section');
+      copySection.dataset.copyBiomeSection = tab;
+      section.append(copySection);
+      for (const def of controls) {
+        const row = document.createElement('div');
+        row.className = 'kyzen-biome-setting';
+        const copy = this.biomeCopyButton(biome, def.label, [def], status, 'Copy');
+        copy.dataset.copyBiomeSetting = def.key;
+        row.append(this.buildControl(def), copy);
+        section.append(row);
+      }
+      panel.append(section);
+    }
+  }
+
+  private biomeCopyButton(source: number, label: string, controls: readonly SettingDef[], status: HTMLElement, text: string): HTMLButtonElement {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'kyzen-preset';
+    button.textContent = text;
+    button.setAttribute('aria-label', `Copy ${label} to other biomes`);
+    button.setAttribute('aria-haspopup', 'dialog');
+    button.disabled = !this.settings.canRemoveBiome;
+    button.title = button.disabled ? 'Add another biome to copy settings' : 'Copy to other biomes';
+    button.addEventListener('click', () => this.openBiomeCopy(source, label, controls.map(({ key }) => key), status));
+    return button;
+  }
+
+  private openBiomeCopy(source: number, label: string, keys: readonly string[], status: HTMLElement): void {
+    const { dialog, form } = createDialog(`Copy ${label} to other biomes`);
+    dialog.dataset.biomeCopy = '';
+    const hint = document.createElement('p');
+    hint.className = 'kyzen-biome-description';
+    hint.textContent = `Copy from ${this.settings.biomes[source].label}. To update a target's default, save its biome preset afterward.`;
+    const group = document.createElement('fieldset');
+    group.className = 'kyzen-biome-targets';
+    const legend = document.createElement('legend');
+    legend.textContent = 'Target biomes';
+    const checkbox = (text: string) => {
+      const row = document.createElement('label');
+      const input = document.createElement('input');
+      input.type = 'checkbox';
+      row.append(input, text);
+      group.append(row);
+      return input;
+    };
+    group.append(legend);
+    const all = checkbox('Select all');
+    all.dataset.copyAllBiomes = '';
+    const targets = this.settings.biomes.flatMap(({ label: name, active }, slot) => {
+      if (!active || slot === source) return [];
+      const input = checkbox(name);
+      input.dataset.copyTargetBiome = String(slot);
+      return [{ slot, input }];
+    });
+    const { actions, submit } = dialogActions(dialog, 'Copy');
+    const sync = () => {
+      const checked = targets.filter(({ input }) => input.checked).length;
+      all.checked = checked === targets.length;
+      all.indeterminate = checked > 0 && checked < targets.length;
+      submit.disabled = checked === 0;
+    };
+    all.addEventListener('change', () => {
+      for (const { input } of targets) input.checked = all.checked;
+      sync();
+    });
+    for (const { input } of targets) input.addEventListener('change', sync);
+    form.append(hint, group, actions);
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      const selected = targets.filter(({ input }) => input.checked).map(({ slot }) => slot);
+      if (!selected.length) return;
+      const copied = this.settings.copyBiomeSettings(source, selected, keys);
+      if (copied) {
+        this.syncSettings();
+        status.textContent = `Copied ${label} to ${copied} ${copied === 1 ? 'biome' : 'biomes'}.`;
+      }
+      dialog.close();
+    });
+    sync();
+    dialog.showModal();
+  }
+
+  private buildControl(def: SettingDef): HTMLElement {
+    if (def.toggle) return this.buildSpecialInput(def, 'checkbox');
+    if (def.color) return this.buildSpecialInput(def, 'color');
+    return this.buildSlider(def);
+  }
+
+  private buildSpecialInput(def: SettingDef, type: 'checkbox' | 'color'): HTMLElement {
+    const row = document.createElement('label');
+    row.className = 'kyzen-settings-row';
+    const name = document.createElement('span');
+    name.textContent = def.label;
+    const input = document.createElement('input');
+    input.type = type;
+    input.name = def.key;
+    if (type === 'color') {
+      input.setAttribute('aria-haspopup', 'dialog');
+      input.addEventListener('click', (event) => {
+        event.preventDefault();
+        openColorEditor(input, def.label, (color) => this.settings.set(def.key, color, false));
+      });
+    }
+    const sync = () => {
+      if (type === 'checkbox') input.checked = def.value === 1;
+      else input.value = `#${def.value.toString(16).padStart(6, '0')}`;
+    };
+    this.syncControls.set(def.key, sync);
+    sync();
+    input.addEventListener(type === 'color' ? 'input' : 'change', () => {
+      this.settings.set(def.key, type === 'checkbox' ? Number(input.checked) : Number.parseInt(input.value.slice(1), 16));
+    });
+    row.append(name, input);
+    return row;
   }
 
   private buildSlider(def: SettingDef): HTMLElement {
@@ -243,17 +549,33 @@ export class SettingsPanel {
     const input = document.createElement('input');
     input.type = 'range';
     input.name = key;
-    input.min = String(def.min);
-    input.max = String(def.max);
-    input.step = String(def.step);
+    const stops = def.sliderStops ? [def.min, ...def.sliderStops, def.max] : null;
+    const ticksPerSegment = 200;
+    input.min = stops ? '0' : String(def.min);
+    input.max = stops ? String((stops.length - 1) * ticksPerSegment) : String(def.max);
+    input.step = stops ? '1' : String(def.step);
     const sync = () => {
-      input.valueAsNumber = def.value;
-      valueLabel.textContent = def.value.toFixed(decimals);
+      const text = def.value.toFixed(decimals);
+      if (stops) {
+        const segment = stops.findIndex((end, i) => i > 0 && def.value <= end) - 1;
+        const fraction = (def.value - stops[segment]) / (stops[segment + 1] - stops[segment]);
+        input.valueAsNumber = Math.round((segment + fraction) * ticksPerSegment);
+        input.setAttribute('aria-valuetext', text);
+      } else {
+        input.valueAsNumber = def.value;
+      }
+      valueLabel.textContent = text;
     };
-    this.syncSliders.push(sync);
+    this.syncControls.set(key, sync);
     sync();
     input.addEventListener('input', () => {
-      this.settings.set(key, input.valueAsNumber);
+      let value = input.valueAsNumber;
+      if (stops) {
+        const position = value / ticksPerSegment;
+        const segment = Math.min(Math.floor(position), stops.length - 2);
+        value = Number((stops[segment] + (stops[segment + 1] - stops[segment]) * (position - segment)).toFixed(decimals));
+      }
+      this.settings.set(key, value);
       sync();
     });
     row.appendChild(input);

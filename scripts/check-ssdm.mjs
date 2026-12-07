@@ -3,18 +3,25 @@ import assert from 'node:assert/strict';
 export async function checkTerrainTiling(page) {
   const result = await page.evaluate(() => {
     const { renderer: { camera }, terrain } = window.__kyzen;
-    const { lodMeshes, queuedBands, settings } = terrain;
-    // Check actual merged chunk footprints on the smallest chunk grid, not
-    // the rectangles used to build them. Each world cell must be drawn once.
+    const { lodMeshes, settings } = terrain;
+    // Decode the same instance IDs as the GPU and check every smallest tile
+    // cell, including the borders of the holes and the outermost ring.
     const inspect = () => {
       const unit = lodMeshes[0].lod.edge;
-      const chunks = lodMeshes.flatMap(({ mesh, lod }) => {
-        const pos = mesh.geometry.attributes.position;
-        const chunks = [];
-        for (let i = 0; i < (pos?.count ?? 0); i += (lod.cells + 1) ** 2) {
-          chunks.push({ x: pos.getX(i) / unit, z: pos.getZ(i) / unit, size: lod.edge / unit });
-        }
-        return chunks;
+      const chunks = lodMeshes.flatMap(({ mesh, lod, origin, grid, hole }) => {
+        const cols = grid.x;
+        const before = hole.y * cols;
+        const sideWidth = cols - (hole.z - hole.x);
+        const middle = (hole.w - hole.y) * sideWidth;
+        const size = lod.edge / unit;
+        return Array.from({ length: mesh.geometry.instanceCount }, (_, id) => {
+          let i = id, w = cols, rowOffset = 0;
+          if (id >= before && id < before + middle) { i -= before; w = sideWidth; rowOffset = hole.y; }
+          else if (id >= before + middle) { i -= before + middle; rowOffset = hole.w; }
+          let col = i % w;
+          if (id >= before && id < before + middle && col >= hole.x) col += hole.z - hole.x;
+          return { x: origin.x / unit + col * size, z: origin.y / unit + (rowOffset + Math.floor(i / w)) * size, size };
+        });
       });
       const minX = Math.min(...chunks.map(({ x }) => x));
       const minZ = Math.min(...chunks.map(({ z }) => z));
@@ -33,23 +40,34 @@ export async function checkTerrainTiling(page) {
       }
       return { chunks: chunks.length, gaps, overlaps };
     };
-    // Finish any layout prepared by the preceding survey before testing the
-    // shifted range request, otherwise we would measure the old plan again.
-    for (let i = 0; i < lodMeshes.length && queuedBands.size; i++) terrain.update(camera);
+    terrain.update(camera);
     const before = inspect();
-    const oldGeometries = lodMeshes.map(({ mesh }) => mesh.geometry);
-    settings.set('terrainRange', 0.25);
+    const buffers = lodMeshes.map(({ mesh }) => {
+      const geometry = mesh.geometry, position = geometry.attributes.position, index = geometry.index;
+      return { geometry, position, index, posVersion: position.version, indexVersion: index.version };
+    });
+    settings.set('terrainRange', 4);
     camera.position.set(-96, 20, 160);
     terrain.update(camera);
-    const stagedOnly = queuedBands.size > 0 && lodMeshes.every(({ mesh }, i) => mesh.geometry === oldGeometries[i]);
-    for (let i = 0; i < lodMeshes.length && queuedBands.size; i++) terrain.update(camera);
-    const committed = queuedBands.size === 0 && terrain.range === 0.25 &&
-      terrain.snapX === -96 && terrain.snapZ === 160 && lodMeshes.some(({ mesh }, i) => mesh.geometry !== oldGeometries[i]);
-    return { before, after: inspect(), stagedOnly, committed };
+    const origin = lodMeshes[0].origin.clone();
+    camera.position.set(-128, 20, 224);
+    terrain.update(camera);
+    const moved = terrain.snapX === -128 && terrain.snapZ === 224 && !lodMeshes[0].origin.equals(origin);
+    const large = inspect();
+    settings.set('terrainRange', 0.25);
+    terrain.update(camera);
+    const after = inspect();
+    const reused = lodMeshes.every(({ mesh }, i) => {
+      const { geometry, position, index, posVersion, indexVersion } = buffers[i];
+      return mesh.geometry === geometry && geometry.attributes.position === position && geometry.index === index &&
+        position.version === posVersion && index.version === indexVersion;
+    });
+    return { before, large, after, moved, reused };
   });
   const report = JSON.stringify(result);
-  assert.ok(result.stagedOnly && result.committed, `A terrain rebuild must publish together: ${report}`);
-  for (const layout of [result.before, result.after]) {
+  assert.ok(result.moved && result.reused, `Flying at maximum range must reuse all tile buffers: ${report}`);
+  assert.ok(result.large.chunks > result.before.chunks, `Maximum render range should extend the terrain: ${report}`);
+  for (const layout of [result.before, result.large, result.after]) {
     assert.ok(layout.chunks > 0 && layout.gaps === 0 && layout.overlaps === 0,
       `Terrain bands must tile without gaps or overlaps: ${report}`);
   }
@@ -69,6 +87,8 @@ export async function checkSsdm(page) {
     const { camera, scene, renderer, foliage } = engine;
     const { settings } = foliage;
     settings.apply({ terrainAmplitude: 7, mountainHeight: 0, grassAmount: 0.85, grassDensity: 24,
+      biomesEnabled: 0, gridCell: 2, grassVariation: 0, fescueAmount: 0, tallGrassAmount: 0, wildflowerAmount: 0,
+      globalDistantRelief: 0, distantWind: 0,
       snowHeight: 0, stoneHeight: 0, dirtHeight: 0, windSpeed: 0 });
     camera.position.set(6, 1.4, 20);
     camera.lookAt(10, 0, 12);
@@ -104,8 +124,10 @@ export async function checkSsdm(page) {
           if (uSurveyAltitude > 0.0) {
             float elevation = uSurveyAltitude - (exp2(depth*uLogRange)-1.0);
             gl_FragDepth = 0.0;
-            float snow = depth < 1.0 ? texelFetch(uMasks, ivec2(gl_FragCoord.xy), 0).g : 0.0;
-            fragColor = vec4(step(200.0, elevation), snow, 0.0, 1.0);
+            vec4 mask = texelFetch(uMasks, ivec2(gl_FragCoord.xy), 0);
+            bool valid = all(equal(mask, step(vec4(0.5), mask))) && dot(mask, vec4(1.0)) == (depth < 1.0 ? 1.0 : 0.0);
+            float material = valid ? dot(mask, vec4(0.2, 0.4, 0.6, 0.8)) : 1.0;
+            fragColor = vec4(step(200.0, elevation), mask.g, material, 1.0);
             return;
           }
           if (depth >= 1.0) discard;
@@ -140,15 +162,18 @@ export async function checkSsdm(page) {
       fragmentShader: `
         #include <logdepthbuf_pars_fragment>
         uniform vec4 uWeights;
+        uniform float uFixtureBiome;
         layout(location = 0) out vec4 fragColor;
         layout(location = 1) out vec4 mask;
+        layout(location = 2) out vec4 biome;
         void main(){
           #include <logdepthbuf_fragment>
           fragColor = vec4(0.14, 0.3, 0.05, 1.0);
           mask = uWeights;
+          biome = vec4(uFixtureBiome / 255.0, 0.0, 0.0, 1.0);
         }
       `,
-      uniforms: { uWeights: { value: [1, 0, 0, 0] } },
+      uniforms: { uWeights: { value: [1, 0, 0, 0] }, uFixtureBiome: { value: 0 } },
     });
     ridgeScene.add(ridge);
     const ridgeCamera = camera.clone();
@@ -240,6 +265,25 @@ export async function checkSsdm(page) {
       };
       const distantRidge = measureRidge(ridgeFlat, ridgeGrass);
       const maxExpectedRise = Math.ceil(0.35 * canvas.height * ridgeCamera.projectionMatrix.elements[5] / (2 * 2500)) + 1;
+      settings.set('globalDistantRelief', 2);
+      render(0.35, ridgeScene, ridgeCamera);
+      const boostedRidge = measureRidge(ridgeFlat, pixels());
+      settings.set('globalDistantRelief', 20);
+      render(0.35, ridgeScene, ridgeCamera);
+      const extremeRidge = measureRidge(ridgeFlat, pixels());
+
+      // Keep a meter of relief the same projected size on a nearer ridge,
+      // but still past the old 200m plateau. Its boost should be smaller.
+      const midDistance = 350;
+      ridge.position.z = -midDistance * 0.8;
+      ridge.scale.y = midDistance * 0.2;
+      ridgeCamera.fov = Math.atan(Math.tan(0.4 * Math.PI / 180) * 2500 / midDistance) * 360 / Math.PI;
+      ridgeCamera.updateProjectionMatrix();
+      render(0, ridgeScene, ridgeCamera);
+      const midFlat = pixels();
+      render(0.35, ridgeScene, ridgeCamera);
+      const midRidge = measureRidge(midFlat, pixels());
+      settings.set('globalDistantRelief', 0);
 
       // On a level ridge, changes in the silhouette measure blade geometry,
       // not the ground texture or shading.
@@ -286,6 +330,36 @@ export async function checkSsdm(page) {
           if (Math.abs(bareCanopy[green] - shadedCanopy[green]) >= 4) canopyContrast++;
         }
       }
+      const canopyChange = (a, b, signed = false) => {
+        let total = 0;
+        for (let y = 0; y < canvas.height; y++) {
+          for (let x = 0; x < canvas.width; x++) {
+            if (isSky(bareCanopy, x, y)) continue;
+            const i = (y * canvas.width + x) * 4 + 1;
+            const delta = b[i] - a[i];
+            total += signed ? delta : Math.abs(delta);
+          }
+        }
+        return total / canopyPixels;
+      };
+      settings.set('globalDistantRelief', 2);
+      render(0.35, ridgeScene, ridgeCamera);
+      const canopyBrightnessShift = canopyChange(shadedCanopy, pixels(), true);
+      settings.set('globalDistantRelief', 0);
+      settings.set('windSpeed', 10);
+      const motionAt = (emphasis) => {
+        settings.set('distantWind', emphasis);
+        foliage.freezeWindAt(0);
+        render(0.35, ridgeScene, ridgeCamera);
+        const first = pixels();
+        foliage.freezeWindAt(3.7);
+        render(0.35, ridgeScene, ridgeCamera);
+        return canopyChange(first, pixels());
+      };
+      const baseMotion = motionAt(0);
+      const boostedMotion = motionAt(2);
+      settings.apply({ windSpeed: 0, distantWind: 0 });
+
       // A deliberately steep coarse triangle with a valid material mask.
       // Its geometric normal must not override the terrain's grass decision.
       ridge.rotation.x = -Math.PI * 0.05;
@@ -314,6 +388,43 @@ export async function checkSsdm(page) {
         }
         return count;
       };
+      settings.apply({ windSpeed: 0, grassContact: 1, grassRebound: 0.5 });
+      render(0.7, ridgeScene, ridgeCamera);
+      const unpressed = pixels();
+      foliage.setWalker(ridgeCamera.position.clone().set(0, 0, -5), 100);
+      render(0.7, ridgeScene, ridgeCamera);
+      const contactChange = changed(unpressed, pixels());
+      foliage.setWalker(null, 101);
+      render(0.7, ridgeScene, ridgeCamera);
+      const slowRebound = changed(unpressed, pixels());
+      settings.set('grassRebound', 12);
+      render(0.7, ridgeScene, ridgeCamera);
+      const fastRebound = changed(unpressed, pixels());
+      const surfaceContact = {};
+      for (const [name, slot] of [['snow', 1], ['dirt', 3]]) {
+        const layerHeight = `${name}Height`, amount = `${name}Contact`, speed = `${name}Rebound`;
+        settings.apply({ [layerHeight]: 0.7, [amount]: 1, [speed]: 0 });
+        ridge.material.uniforms.uWeights.value = [0, 0, 0, 0];
+        ridge.material.uniforms.uWeights.value[slot] = 1;
+        foliage.setWalker(null, 0);
+        render(0, ridgeScene, ridgeCamera);
+        const clean = pixels();
+        foliage.setWalker(ridgeCamera.position.clone().set(0, 0, -5), 1);
+        render(0, ridgeScene, ridgeCamera);
+        const footprint = pixels();
+        foliage.setWalker(null, 400);
+        ridgeCamera.position.x = 80;
+        render(0, ridgeScene, ridgeCamera);
+        ridgeCamera.position.x = 0;
+        render(0, ridgeScene, ridgeCamera);
+        const persisted = changed(footprint, pixels()) === 0;
+        settings.set(speed, 0.001);
+        render(0, ridgeScene, ridgeCamera);
+        surfaceContact[name] = { pressed: changed(clean, footprint), persisted, fineRebound: changed(footprint, pixels()) };
+        settings.set(layerHeight, 0);
+      }
+      foliage.setWalker(null, 0);
+      settings.set('windSpeed', 13);
       for (const [i, key] of ['snowHeight', 'stoneHeight', 'dirtHeight'].entries()) {
         ridge.material.uniforms.uWeights.value = [0, 0, 0, 0];
         ridge.material.uniforms.uWeights.value[i + 1] = 1;
@@ -340,6 +451,14 @@ export async function checkSsdm(page) {
       render(0.7, ridgeScene, ridgeCamera);
       const windMotion = changed(wind1, pixels());
       const windDepth = Math.abs(countMarker(-0.005) - depth1);
+      foliage.freezeWindAt(0);
+      settings.apply({ globalDistantRelief: 200, distantWind: 2 });
+      render(0.7, ridgeScene, ridgeCamera);
+      const nearEmphasis = changed(wind1, pixels());
+      settings.apply({ globalDistantRelief: 0, distantWind: 0, grassStiffness: 5 });
+      render(0.7, ridgeScene, ridgeCamera);
+      const grassStiffness = changed(wind1, pixels());
+      settings.set('grassStiffness', 1);
 
       // Inspect real captured depth from above. Peaks must be present in
       // several world regions and moving the seed must change the ranges.
@@ -350,7 +469,8 @@ export async function checkSsdm(page) {
       survey.lookAt(0, 0, 0);
       survey.updateProjectionMatrix();
       const surveyAt = (seed) => {
-        settings.apply({ terrainSeed: seed, mountainHeight: 670, mountainScale: 700, mountainDensity: 0.69 });
+        settings.apply({ terrainSeed: seed, mountainHeight: 670, mountainScale: 700, mountainDensity: 0.69,
+          grassAmount: 0.6, dirtExposure: 0.3 });
         terrain.update(survey);
         render(0, scene, survey);
         probe.material.uniforms.uSurveyAltitude.value = survey.position.y;
@@ -362,10 +482,14 @@ export async function checkSsdm(page) {
       const a = surveyAt(3);
       const b = surveyAt(31);
       const regions = [0, 0, 0, 0];
-      let alpineSnow = 0;
+      let alpineSnow = 0, invalidMasks = 0;
+      const materialCounts = [0, 0, 0, 0];
       for (let y = 0; y < canvas.height; y++) {
         for (let x = 0; x < canvas.width; x++) {
           const i = (y*canvas.width + x)*4;
+          if (a[i+2] === 255 || b[i+2] === 255) invalidMasks++;
+          const material = Math.round(a[i+2] / 51) - 1;
+          if (material >= 0 && material < materialCounts.length) materialCounts[material]++;
           if (a[i] > 127) {
             regions[(x >= canvas.width / 2 ? 1 : 0) + (y >= canvas.height / 2 ? 2 : 0)]++;
             if (a[i+1] > 127) alpineSnow++;
@@ -373,12 +497,213 @@ export async function checkSsdm(page) {
         }
       }
       const seededPeakChange = changed(a, b);
+      probe.material.uniforms.uSurveyAltitude.value = 0;
+
+      // Look down on a flat outer ring and sample just inside its edge. The
+      // old forced horizon fade painted this pixel sky blue even at zero fog.
+      const beforeHaze = settings.snapshot();
+      settings.apply({ terrainRange: 0.25, terrainAmplitude: 0, mountainHeight: 0, snowCoverage: 0 });
+      survey.position.y = 700;
+      survey.fov = 150;
+      survey.updateProjectionMatrix();
+      terrain.update(survey);
+      const halfWidth = survey.position.y * survey.aspect * Math.tan(survey.fov * Math.PI / 360);
+      const edgeX = Math.floor(canvas.width * 0.5 * (1 + 2036 / halfWidth));
+      const edgePixel = (Math.floor(canvas.height / 2) * canvas.width + edgeX) * 4;
+      const edgeColor = (density) => {
+        settings.set('fogDensity', density);
+        terrain.update(survey);
+        render(0, scene, survey);
+        return pixels().slice(edgePixel, edgePixel + 3);
+      };
+      const clearEdge = edgeColor(0);
+      const lightEdge = edgeColor(0.000025);
+      const hazyEdge = edgeColor(0.0006);
+      terrain.group.visible = false;
+      const skyColor = edgeColor(0);
+      terrain.group.visible = true;
+      const skyDifference = (color) => color.reduce((sum, channel, i) => sum + Math.abs(channel - skyColor[i]), 0);
+      const horizonHaze = [clearEdge, lightEdge, hazyEdge].map(skyDifference);
+      settings.apply({ ...beforeHaze, mountainHeight: 0, grassAmount: 1, dirtExposure: 0, windSpeed: 0 });
+      const coverView = camera.clone();
+      coverView.position.set(6, 2.7, 20);
+      coverView.lookAt(10, 0.1, 12);
+      terrain.update(coverView);
+      render(0, scene, coverView);
+      const bareMeadow = pixels();
+      const defaultTint = settings.get('grassTint');
+      settings.set('grassTint', 0x9245b6);
+      terrain.update(coverView);
+      render(0, scene, coverView);
+      const tintedGrass = changed(bareMeadow, pixels());
+      settings.set('grassTint', defaultTint);
+      terrain.update(coverView);
+      render(0, scene, coverView);
+      const bareDepth = countMarker(-0.0005);
+      const species = {};
+      for (const prefix of ['fescue', 'tallGrass', 'wildflower']) {
+        const amount = `${prefix}Amount`, variation = `${prefix}Variation`, stiffness = `${prefix}Stiffness`;
+        settings.apply({ [amount]: 0.85, [variation]: 0 });
+        render(0, scene, coverView);
+        const uniform = pixels();
+        const occluded = bareDepth - countMarker(-0.0005);
+        settings.set(variation, 0.55);
+        render(0, scene, coverView);
+        const variationPixels = changed(uniform, pixels());
+        settings.apply({ windSpeed: 11, [stiffness]: 0.2 });
+        render(0, scene, coverView);
+        const soft = pixels();
+        settings.set(stiffness, 5);
+        render(0, scene, coverView);
+        species[prefix] = { visible: changed(bareMeadow, uniform), variation: variationPixels, occluded,
+          stiffness: changed(soft, pixels()) };
+        settings.apply({ [amount]: 0, windSpeed: 0 });
+      }
+      settings.set('dirtExposure', 1);
+      terrain.update(coverView);
+      render(0, scene, coverView);
+      const bareDirt = pixels();
+      settings.apply({ fescueAmount: 1, tallGrassAmount: 1, wildflowerAmount: 1 });
+      render(0, scene, coverView);
+      const coverOnDirt = changed(bareDirt, pixels());
+
+      // Each type should respond to the same global distant height control.
+      settings.apply({ fescueAmount: 0, tallGrassAmount: 0, wildflowerAmount: 0 });
+      ridge.position.z = -350;
+      ridge.scale.set(100, 100, 1);
+      ridgeCamera.position.set(0, 8, 0);
+      ridgeCamera.lookAt(0, 0, -360);
+      ridgeCamera.fov = 12;
+      ridgeCamera.updateProjectionMatrix();
+      const speciesBoost = {};
+      for (const prefix of ['fescue', 'tallGrass', 'wildflower']) {
+        const amount = `${prefix}Amount`;
+        settings.apply({ [amount]: 1, globalDistantRelief: 0 });
+        render(0, ridgeScene, ridgeCamera);
+        const unboosted = pixels();
+        settings.set('globalDistantRelief', 20);
+        render(0, ridgeScene, ridgeCamera);
+        speciesBoost[prefix] = changed(unboosted, pixels());
+        settings.apply({ [amount]: 0, globalDistantRelief: 0 });
+      }
+      // Check local profile sampling with two captures that differ only in biome ID.
+      settings.apply({ biomesEnabled: 1, 'wetland.grassHeight': 1, 'wetland.fescueAmount': 0,
+        'wetland.tallGrassAmount': 0, 'wetland.wildflowerAmount': 0, 'wetland.windSpeed': 0, globalDistantRelief: 0 });
+      render(0, ridgeScene, ridgeCamera);
+      const meadowOnly = pixels();
+      ridge.material.uniforms.uFixtureBiome.value = 2;
+      render(0, ridgeScene, ridgeCamera);
+      const wetlandCalm = pixels();
+      const localProfileChange = changed(meadowOnly, wetlandCalm);
+      // The fixture is Wetland, but the eye is still in the starting Meadow.
+      settings.set('wetland.windSpeed', 13);
+      render(0, ridgeScene, ridgeCamera);
+      const surfaceWindChange = changed(wetlandCalm, pixels());
+      settings.set('windSpeed', 13);
+      render(0, ridgeScene, ridgeCamera);
+      const viewWindChange = changed(wetlandCalm, pixels());
+
+      // Particle drift is integrated in the same GPU lookup, not reset when
+      // the camera switches profiles. Read the two packed texels for a test.
+      const windPass = foliage.viewWind;
+      const windCamera = ridgeCamera.clone();
+      const readWind = (seconds) => {
+        windPass.update(renderer, windCamera, seconds);
+        const packed = new Uint8Array(8);
+        renderer.readRenderTargetPixels(windPass.targets[windPass.current], 0, 0, 2, 1, packed);
+        const meters = (i) => (packed[i] * 65536 + packed[i + 1] * 256 + packed[i + 2]) / 262144;
+        return { biome: packed[3], x: meters(0), z: meters(4) };
+      };
+      settings.apply({ windSpeed: 10, windDirection: 90 });
+      const originWind = readWind(0);
+      const meadowDrift = readWind(1);
+      let crossed = meadowDrift;
+      for (let i = 0; i < 25 && crossed.biome === 0; i++) {
+        windCamera.position.set(550 + (i % 5) * 360, 8, 550 + Math.floor(i / 5) * 360);
+        crossed = readWind(0);
+      }
+      const otherBiome = ['meadow', 'steppe', 'wetland', 'highland'][crossed.biome];
+      if (crossed.biome > 0 && otherBiome) settings.apply({
+        [`${otherBiome}.windSpeed`]: 15, [`${otherBiome}.windDirection`]: 0,
+      });
+      const crossedDrift = readWind(1);
+      const travelDelta = (end, start) => (end - start + 64) % 64;
+      const windTravel = { originWind, meadowDrift, crossed, crossedDrift,
+        meadowX: travelDelta(meadowDrift.x, originWind.x), otherZ: travelDelta(crossedDrift.z, crossed.z) };
+
+      // The global boost must also lift each non-foliage material.
+      ridgeCamera.fov = 0.8;
+      ridgeCamera.position.set(0, 5, 0);
+      ridgeCamera.lookAt(0, 5, -1);
+      ridgeCamera.updateProjectionMatrix();
+      ridge.position.z = -2000;
+      ridge.scale.set(50, 500, 1);
+      const materialBoosts = {};
+      for (const [i, name] of ['snow', 'stone', 'dirt'].entries()) {
+        const height = `wetland.${name}Height`;
+        ridge.material.uniforms.uWeights.value = [0, 0, 0, 0];
+        ridge.material.uniforms.uWeights.value[i + 1] = 1;
+        settings.set(height, 0.7);
+        render(0, ridgeScene, ridgeCamera);
+        const normal = pixels();
+        settings.set('globalDistantRelief', 20);
+        render(0, ridgeScene, ridgeCamera);
+        materialBoosts[name] = changed(normal, pixels());
+        settings.apply({ [height]: 0, globalDistantRelief: 0 });
+      }
+
+      // Read the biome-ID MRT directly from a full-world survey. Compare two seeds.
+      const { width, height } = canvas;
+      const gl = renderer.getContext();
+      survey.position.set(0, 1650, 0);
+      survey.fov = 92;
+      survey.updateProjectionMatrix();
+      const biomeIds = (seed) => {
+        settings.apply({ terrainSeed: seed, terrainRange: 1, biomesEnabled: 1, biomeScale: 340 });
+        terrain.update(survey);
+        render(0, scene, survey);
+        const ids = new Uint8Array(width * height * 4);
+        renderer.setRenderTarget(foliage.fbo);
+        gl.readBuffer(gl.COLOR_ATTACHMENT2);
+        gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, ids);
+        gl.readBuffer(gl.COLOR_ATTACHMENT0);
+        renderer.setRenderTarget(null);
+        return ids;
+      };
+      const regionsA = biomeIds(3), regionsB = biomeIds(31);
+      const biomeCounts = [0, 0, 0, 0];
+      let seedBiomeChanges = 0, overlapPixels = 0, neighborPatches = 0;
+      for (let i = 0; i < regionsA.length; i += 4) {
+        if (!regionsA[i + 3]) continue;
+        biomeCounts[regionsA[i]]++;
+        if (regionsA[i] !== regionsB[i]) seedBiomeChanges++;
+        if (regionsA[i + 1]) {
+          overlapPixels++;
+          if (regionsA[i] === regionsA[i + 2]) neighborPatches++;
+        }
+      }
+      const added = settings.addBiome('Biome field fixture', 2);
+      const extraRegions = biomeIds(3);
+      if (added !== null) settings.removeBiome(added);
+      const removedRegions = biomeIds(3);
+      let addedBiomePixels = 0, removedBiomeDifferences = 0;
+      for (let i = 0; i < extraRegions.length; i += 4) {
+        if (extraRegions[i + 3] && extraRegions[i] === added) addedBiomePixels++;
+        if (removedRegions[i] !== regionsA[i]) removedBiomeDifferences++;
+      }
+      settings.apply(beforeHaze);
+      terrain.update(survey);
       return {
-        behind, flat, short, tall, distantFlat, distantGrass, distantRidge, maxExpectedRise,
-        bladeRidge, densitySilhouetteChanges, canopyPixels, canopyContrast, facetFlat, facetGrass,
-        staticMaterials, windMotion, windDepth, regions, alpineSnow, seededPeakChange,
+        behind, flat, short, tall, distantFlat, distantGrass, distantRidge, maxExpectedRise, boostedRidge, extremeRidge, midRidge,
+        contactChange, slowRebound, fastRebound, surfaceContact,
+        bladeRidge, densitySilhouetteChanges, canopyPixels, canopyContrast, canopyBrightnessShift,
+        baseMotion, boostedMotion, nearEmphasis, grassStiffness, facetFlat, facetGrass,
+        staticMaterials, windMotion, windDepth, regions, alpineSnow, seededPeakChange, invalidMasks, materialCounts,
+        horizonHaze, species, speciesBoost, coverOnDirt, localProfileChange, viewWindChange, surfaceWindChange, windTravel,
+        materialBoosts, biomeCounts, seedBiomeChanges, overlapPixels, neighborPatches, tintedGrass, addedBiomePixels, removedBiomeDifferences,
       };
     } finally {
+      terrain.group.visible = true;
       foliage.freezeWindAt(null);
       renderer.autoClear = prevAutoClear;
       probe.material.dispose();
@@ -395,7 +720,24 @@ export async function checkSsdm(page) {
   assert.ok(distantRidge.ridgeColumns > 500, `The distant ridge fixture must be visible: ${result}`);
   assert.ok(distantRidge.extendedColumns > 0.95 * distantRidge.ridgeColumns, `Grass must visibly extend the distant ridge: ${result}`);
   assert.equal(distantRidge.detachedPixels, 0, `Grass must not create detached speckles above the ridge: ${result}`);
-  assert.ok(distantRidge.maxRise <= depth.maxExpectedRise, `Default grass must not exceed its projected height at the ridge: ${result}`);
+  assert.ok(distantRidge.maxRise <= depth.maxExpectedRise, `Unboosted grass must not exceed its projected height at the ridge: ${result}`);
+  assert.ok(depth.boostedRidge.maxRise > distantRidge.maxRise && depth.boostedRidge.detachedPixels === 0,
+    `Distant SSDM emphasis must strengthen the silhouette without detaching grass: ${result}`);
+  assert.ok(depth.extremeRidge.maxRise > 2 * depth.boostedRidge.maxRise,
+    `The upper end of distant SSDM must allow much taller silhouettes: ${result}`);
+  assert.ok(depth.midRidge.maxRise > depth.boostedRidge.maxRise && depth.extremeRidge.maxRise > depth.midRidge.maxRise + 5,
+    `The boost should keep growing past the mid-distance ridge: ${result}`);
+  assert.ok(Math.abs(depth.canopyBrightnessShift) < 2,
+    `Distant SSDM height boost must not noticeably change canopy brightness: ${result}`);
+  assert.ok(depth.boostedMotion > depth.baseMotion * 1.10, `Distant wind must show stronger motion across the canopy: ${result}`);
+  assert.equal(depth.nearEmphasis, 0, `Distance emphasis must leave close-up rendering alone: ${result}`);
+  assert.ok(depth.grassStiffness > 1000, `Regular grass stiffness must change its wind response: ${result}`);
+  assert.ok(depth.contactChange > 1000 && depth.slowRebound > depth.fastRebound + 100,
+    `Foot contact must depress relief and the rebound control must affect recovery: ${result}`);
+  for (const [material, { pressed, persisted, fineRebound }] of Object.entries(depth.surfaceContact)) {
+    assert.ok(pressed > 100 && persisted && fineRebound > 100,
+      `${material} should deform, retain footprints at zero rebound, and respond to a 0.001 rate: ${result}`);
+  }
   assert.ok(bladeRidge.ridgeColumns > 500 && bladeRidge.minRise > 0 &&
     bladeRidge.maxRise - bladeRidge.minRise >= 2 && bladeRidge.detachedPixels === 0,
     `Distant blades must vary the ridge height without detached pixels: ${result}`);
@@ -412,5 +754,36 @@ export async function checkSsdm(page) {
   assert.ok(depth.regions.filter((count) => count > 1000).length >= 3 && depth.seededPeakChange > 10000,
     `Seeded mountains must occur in multiple world regions: ${result}`);
   assert.ok(depth.alpineSnow > 1000, `Procedural mountains must feed a snow mask to the SSDM pass: ${result}`);
+  assert.equal(depth.invalidMasks, 0, `Each terrain pixel must have exactly one material; sky must have none: ${result}`);
+  assert.ok(depth.materialCounts.every((count) => count > 1000), `The survey must cover all four materials: ${result}`);
+  const [clear, light, hazy] = depth.horizonHaze;
+  assert.ok(clear > 50 && clear > light && light > 50 && hazy <= 1,
+    `Zero haze must reveal the outer terrain, while increasing haze fades it into the sky: ${result}`);
+  for (const [name, { visible, variation, occluded, stiffness }] of Object.entries(depth.species)) {
+    assert.ok(visible > 500 && variation > 0.05 * visible, `${name} must render and respond to height variation: ${result}`);
+    assert.ok(occluded > 100, `${name} must write displaced depth with regular grass relief disabled: ${result}`);
+    assert.ok(stiffness > 25, `${name} stiffness must change its own wind response: ${result}`);
+  }
+  for (const [name, boosted] of Object.entries(depth.speciesBoost)) {
+    assert.ok(boosted > 100, `${name} must respond to the global distance height boost: ${result}`);
+  }
+  assert.equal(depth.coverOnDirt, 0, `Meadow plants should not grow on bare dirt: ${result}`);
+  assert.ok(depth.localProfileChange > 1000, `The captured biome ID must select its own foliage preset: ${result}`);
+  assert.ok(depth.viewWindChange > 1000 && depth.surfaceWindChange === 0,
+    `Wind must use the camera's Meadow profile even over a Wetland surface: ${result}`);
+  const { originWind, meadowDrift, crossed, meadowX, otherZ } = depth.windTravel;
+  assert.ok(originWind.biome === 0 && Math.abs(meadowX - 2.95) < 0.0001 && crossed.biome !== 0 &&
+    crossed.x === meadowDrift.x && crossed.z === meadowDrift.z && Math.abs(otherZ - 4.15) < 0.0001,
+  `Particles should share the camera's wind and keep continuous travel across biomes: ${result}`);
+  assert.ok(depth.overlapPixels > 1000 && depth.neighborPatches > 100,
+    `Biome borders should include interleaved patches of neighboring profiles: ${result}`);
+  assert.ok(depth.tintedGrass > 1000, `Grass tint must recolor the terrain capture: ${result}`);
+  assert.ok(depth.addedBiomePixels > 1000 && depth.removedBiomeDifferences === 0,
+    `Added biomes must occupy seeded regions and removal must restore the original distribution: ${result}`);
+  assert.ok(depth.biomeCounts.every((count) => count > 1000) && depth.seedBiomeChanges > 10000,
+    `World regions must be diverse and seeded: ${result}`);
+  for (const [name, raised] of Object.entries(depth.materialBoosts)) {
+    assert.ok(raised > 100, `${name} must respond to the global distance height boost: ${result}`);
+  }
   return result;
 }

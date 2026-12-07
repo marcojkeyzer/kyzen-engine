@@ -16,8 +16,13 @@ export class Clock {
 
   /** Begin or restart the clock. */
   start(): void {
-    this.last = performance.now();
     this.elapsed = 0;
+    this.resync();
+  }
+
+  /** Resume ticking without treating time spent paused as a frame delta. */
+  resync(): void {
+    this.last = performance.now();
     this.delta = 0;
   }
 
