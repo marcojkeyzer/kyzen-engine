@@ -11,7 +11,7 @@ export const CONTACT_GLSL = /* glsl */ `
   uniform int uContactCount;
   uniform float uContactTime;
   uniform vec4 uContactBounds;
-  uniform vec3 uContacts[${CAPACITY}]; // world XZ, timestamp
+  uniform vec3 uContacts[${CAPACITY}]; // camera-relative XZ, timestamp
 
   float contactPressure(vec2 xz, float rebound){
     if (uContactCount == 0 || any(lessThan(xz, uContactBounds.xy)) || any(greaterThan(xz, uContactBounds.zw))) return 0.0;
@@ -38,6 +38,7 @@ export class ContactTrail {
   };
   private readonly tiles = new Map<string, Map<string, THREE.Vector3>>();
   private readonly nearby: THREE.Vector3[] = [];
+  private readonly worldBounds = new THREE.Vector4();
   private lastFootprint: THREE.Vector3 | null = null;
   private needsSelection = true;
   private selectionX = NaN;
@@ -86,7 +87,14 @@ export class ContactTrail {
       this.selectionZ = sz;
       this.selectNearby((sx + 0.5) * SPACING, (sz + 0.5) * SPACING);
     }
-    for (let i = 0; i < this.nearby.length; i++) this.uniforms.uContacts.value[i].copy(this.nearby[i]);
+    // Subtract the camera in CPU double precision before uploading positions.
+    const { x, z } = cameraPosition;
+    const b = this.worldBounds;
+    this.uniforms.uContactBounds.value.set(b.x - x, b.y - z, b.z - x, b.w - z);
+    for (let i = 0; i < this.nearby.length; i++) {
+      const stamp = this.nearby[i];
+      this.uniforms.uContacts.value[i].set(stamp.x - x, stamp.y - z, stamp.z);
+    }
   }
 
   private selectNearby(x: number, z: number): void {
@@ -112,7 +120,7 @@ export class ContactTrail {
       x1 = Math.max(x1, stamp.x);
       z1 = Math.max(z1, stamp.y);
     }
-    this.uniforms.uContactBounds.value.set(x0 - RADIUS, z0 - RADIUS, x1 + RADIUS, z1 + RADIUS);
+    this.worldBounds.set(x0 - RADIUS, z0 - RADIUS, x1 + RADIUS, z1 + RADIUS);
   }
 
   private push(x: number, z: number, time: number): void {

@@ -14,7 +14,7 @@
 ## Status
 
 - **Milestone 1 (DONE):** Procedural clipmap terrain with distance-based LOD (resolution
-  reduction, no culling), procedural texturing, and a tweakable settings UI.
+  reduction, tile-level frustum culling), procedural texturing, and a tweakable settings UI.
 - **M2 / M2.1 (DONE):** SSDM terrain foliage with world-anchored screen-grid displacement
   and logarithmic depth; supersedes the original fullscreen raymarch. See D3.
 - **M3 (NEXT):** Classify tiles to skip empty sky and non-foliage terrain without reducing
@@ -24,7 +24,7 @@
 
 ---
 
-## D1 — Rendering philosophy: reduce resolution, never cull
+## D1 — Rendering philosophy: reduce resolution, not distance
 
 **Decision:** Objects are **never distance-culled**. Render distance goes as far as
 visibility allows (fog controls the visible horizon). Instead of disappearing, geometry
@@ -40,9 +40,12 @@ predictable while never creating visible "empty" distance.
 band's outer rectangle aligns to the next coarser chunk grid and is exactly that band's inner
 hole. Each point in the footprint belongs to one band. Sampling stays on a fixed world grid
 as the camera moves, though a point can change resolution when a band crosses it. Each band
-instances one immutable tile. The vertex shader maps the instance ID to a world tile outside
-the inner hole from a few uniforms. Translation and range changes update all ring bounds
-and counts in one pass, with no mesh rebuild or buffer upload.
+instances one immutable tile. The CPU tests conservative tile height bounds against the
+camera frustum and packs the visible ring-relative coordinates into a reusable instance
+buffer for each band. A stationary view reuses the list; movement never rebuilds meshes.
+Frustum culling drops off-screen work, not distant visible terrain. Each ring also
+projects from a ring-local mesh origin via a CPU-computed model-view transform;
+large world offsets do not enter the GPU projection.
 
 **Seam handling:** the shader identifies odd fine-edge vertices and interpolates the height
 of their two coarse endpoints, so the meshes meet without collapsing vertices. All adjacent
@@ -51,9 +54,9 @@ bands use the same aligned boundary.
 **Remaining refinement:** changing LOD can still cause a discrete height pop; geomorphing
 could blend between densities. Very high render ranges still increase GPU work.
 
-**Verification:** `scripts/playtest.mjs` checks decoded instance footprints for holes and
-overlap at several ranges, verifies that moving at maximum range reuses the same buffers,
-and exercises camera movement and stationary rendering in Chromium/SwiftShader.
+**Verification:** `scripts/playtest.mjs` checks complete ring layouts for holes and overlap,
+validates the visible subset and updates on camera rotation, and verifies that flying at
+maximum range reuses the geometry and instance buffers.
 
 ---
 
@@ -118,6 +121,12 @@ mesh LOD — you can have thick foliage *and* low triangle counts, which is exac
    separate height, frequency, and shading controls. Capture, displacement, and later passes
    use the same logarithmic depth. At silhouettes, anchor sky-adjacent vertices to real ridge
    samples. Reject fragments that bridge unrelated depth layers, materials, or foliage biomes.
+   When a projected grid cell spans several plants, use broad canopy relief instead of
+   point-sampling individual stems. Terrain grain and relief shading also filter noise
+   by pixel footprint, so distant surfaces keep coverage without subpixel shimmer.
+   Fine visual detail uses a bounded, mirrored world phase reconstructed from camera-local
+   offsets and an integer noise hash. It repeats every 16,384 m without wrapping terrain,
+   biome positions, or the contact archive. Nearby contacts are uploaded camera-relative.
 4. **Wind:** advect spatial gust fronts with a prevailing wind and curl-like eddies. Ground
    shelter, canopy height, slope, plant stiffness, and tip flutter affect bend; the blade
    loses vertical height as it leans. Grass relief and meadow plants move; snow, stone,
@@ -227,7 +236,7 @@ roadmap.
 
 ## Roadmap (in dependency order)
 
-- [x] **M1:** Procedural clipmap terrain (distance-based LOD, no culling) + procedural texturing + settings UI.
+- [x] **M1:** Procedural clipmap terrain (distance-based LOD, tile-level frustum culling) + procedural texturing + settings UI.
 - [x] **M1.5:** overlap-free LOD with aligned nested chunk bounds and stitched boundary heights.
 - [x] **M2:** Screen-space foliage: terrain capture → world-anchored displaced grid (`FoliagePass`).
 - [x] **M2.1:** Blit and grass pass write compatible depth for later forward objects.

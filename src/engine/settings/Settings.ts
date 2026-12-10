@@ -214,6 +214,7 @@ export class Settings {
 }
 
 export const MAX_FLY_SPEED = 100_000;
+export const MAX_TERRAIN_RANGE = 4;
 export const DEFAULT_FOG_DENSITY = 0.0006;
 export const DEFAULT_AIRBORNE_PARTICLES = 0.55;
 export const MAX_AIRBORNE_PARTICLES = 10;
@@ -241,7 +242,7 @@ const baseSettings = (): SettingDef[] => [
   { key: 'terrainWarp', tab: 'Terrain', label: 'Range meander', min: 0, max: 1.6, step: 0.05, value: 0.70 },
   { key: 'valleyDepth', tab: 'Terrain', label: 'Valley incision', min: 0, max: 1, step: 0.05, value: 0.45 },
   { key: 'cragStrength', tab: 'Terrain', label: 'Crag roughness', min: 0, max: 0.6, step: 0.01, value: 0.18 },
-  { key: 'terrainRange', tab: 'Terrain', label: 'Render range', min: 0.25, max: 4, step: 0.25, value: 1 },
+  { key: 'terrainRange', tab: 'Terrain', label: 'Render range', min: 0.25, max: MAX_TERRAIN_RANGE, step: 0.25, value: 1 },
   { key: 'grassTint', tab: 'Grass', label: 'Grass tint', min: 0, max: 0xffffff, step: 1, color: true, value: 0x758657 },
   { key: 'grassAmount', tab: 'Grass', label: 'Grass coverage', min: 0, max: 1, step: 0.01, value: 0.85 },
   { key: 'grassDensity', tab: 'Grass', label: 'Foliage density', min: 2, max: 80, step: 1, value: 24 },

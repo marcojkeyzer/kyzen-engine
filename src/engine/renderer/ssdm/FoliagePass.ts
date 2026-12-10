@@ -3,6 +3,7 @@ import { BIOMES, biomeSettingKey } from '../../settings/Biomes';
 import { DEFAULT_FOG_DENSITY, type Settings } from '../../settings/Settings';
 import { TERRAIN_RADIUS } from '../../world/Terrain';
 import { HAZE_GLSL, SKY_GLSL } from '../AtmosphereGLSL';
+import { setSurfaceDetailPhase, SURFACE_DETAIL_GLSL } from '../SurfaceDetail';
 import { VIEW_WIND_SAMPLE_GLSL, ViewWindPass } from '../ViewWindPass';
 import { BLOSSOM_GLSL, MEADOW_GLSL, MEADOW_SPECIES } from './MeadowField';
 import { WIND_GLSL } from './WindField';
@@ -33,13 +34,9 @@ const DEPTH_GLSL = /* glsl */ `
 `;
 
 const NOISE_GLSL = /* glsl */ `
-  float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123); }
-  float noise(vec2 p){
-    vec2 i = floor(p), f = fract(p);
-    vec2 w = f*f*(3.0-2.0*f);
-    return mix(mix(hash(i), hash(i + vec2(1,0)), w.x),
-               mix(hash(i + vec2(0,1)), hash(i + vec2(1,1)), w.x), w.y);
-  }
+  ${SURFACE_DETAIL_GLSL}
+  float hash(vec2 p){ return detailHash(p); }
+  float noise(vec2 p){ return detailNoiseField(p).x; }
 `;
 
 const BIOME_CAPTURE_GLSL = /* glsl */ `
@@ -56,6 +53,7 @@ const VERTEX_GLSL = /* glsl */ `
   uniform mat4 uInvProjection;
   uniform mat4 uCameraWorld;
   uniform int uGuardPixels;
+  uniform vec2 uGridNdcStep;
   uniform float uGlobalRelief;
   uniform float uDistantWind[${BIOMES.length}];
   // Rows are biomes; each row holds grass, fescue, tall grass, wildflowers.
@@ -69,7 +67,7 @@ const VERTEX_GLSL = /* glsl */ `
   varying vec3 vBaseN;
   varying vec3 vDisplacedRel;
   varying vec4 vMaterial;
-  varying vec4 vBiome;
+  varying vec2 vBiome;
   varying vec3 vMeadowType;
   varying vec3 vBlossom; // xy: local petal coordinate; z: seed/palette
   varying float vWindSheen;
@@ -125,7 +123,7 @@ const VERTEX_GLSL = /* glsl */ `
   }
 
   void main(){
-    vBiome = vec4(0.0);
+    vBiome = vec2(0.0);
     vMeadowType = vec3(0.0);
     vBlossom = vec3(0.0);
     vWindSheen = 0.0;
@@ -171,7 +169,7 @@ const VERTEX_GLSL = /* glsl */ `
     vMaterial = texelFetch(uMasks, px, 0);
     int biome = uBiomesEnabled ? capturedBiome(texelFetch(uBiomeIds, px, 0).r) : uFallbackBiome;
     vec4 heights = vMaterial * uLayerHeight[biome];
-    vBiome[biome] = 1.0;
+    vBiome = vec2(float(biome), float(biome * biome));
     bool plants = vMaterial.x > 0.5 && uPlantAmount[biome].x > 0.0;
     if (dot(heights, vec4(1.0)) > 0.002 || (plants && (uMeadowEnabled || uPlantHeight[biome].x > 0.002))) {
       ivec2 l = max(px - ivec2(1, 0), ivec2(0)), r = min(px + ivec2(1, 0), last);
@@ -200,7 +198,8 @@ const VERTEX_GLSL = /* glsl */ `
         }
       }
       displacedRel = cameraRotation * base;
-      vec2 xz = displacedRel.xz + uCameraWorld[3].xz;
+      vec2 relativeXZ = displacedRel.xz;
+      vec2 xz = surfaceDetailXZ(relativeXZ);
       float rootY = displacedRel.y;
       float eyeDistance = length(displacedRel);
       // Start gently after the close-up zone and approach the full boost
@@ -208,34 +207,56 @@ const VERTEX_GLSL = /* glsl */ `
       float beyondNear = max(0.0, eyeDistance - 32.0);
       float ramp = beyondNear / (beyondNear + 128.0);
       float gain = 0.14 * uGlobalRelief;
+      // World width of a grid cell on a plane at this view depth. Don't
+      // point-sample individual stalks when a cell spans several of them.
+      // Using the projected size rather than distance preserves zoomed detail.
+      vec2 extent = -base.z * uGridNdcStep / vec2(uProjection[0][0], uProjection[1][1]);
+      float cellWidth = max(extent.x, extent.y);
+      float detail = 1.0 - smoothstep(0.50, 1.30, cellWidth);
       if (plants) {
-        float roots = mix(noise(xz * 3.5), noise(xz * 9.0), 0.28);
-        float tuft = mix(0.22, 1.0, smoothstep(0.28, 0.76, roots));
-        vec2 grain = mat2(0.8, -0.6, 0.6, 0.8) * xz;
-        float blade = noise(grain * vec2(1.0, 0.32) * uGrassDensity[biome]);
-        vec2 lean = vec2(0.23, roots - 0.5);
-        vGrassTip = tuft * mix(0.64, 1.0, blade * blade);
-        float tuftHeight = 1.0 + uPlantVariation[biome].x * (2.0 * noise(xz * 1.6 + vec2(12.0, 43.0)) - 1.0);
-        float bladeHeight = uPlantHeight[biome].x * tuftHeight * vGrassTip;
+        vec4 plantHeight = uPlantHeight[biome];
+        vec4 amount = uPlantAmount[biome];
         vec3 lift = normalize(mix(N, up, 0.75));
-        vec2 lateral = lean * bladeHeight;
+        float bladeHeight = 0.0, blade = 0.5;
+        vec2 lateral = vec2(0.0);
         int species = 0;
-        if (uMeadowEnabled) {
-          MeadowSample meadow = meadowAt(xz, bladeHeight, uPlantAmount[biome], uPlantHeight[biome], uPlantVariation[biome]);
-          if (meadow.kind >= 0) {
-            vMeadowType[meadow.kind] = 1.0;
-            vBlossom = vec3(meadow.local, meadow.seed);
-            vGrassTip = meadow.tip;
-            bladeHeight = meadow.height;
-            lateral = meadow.lateral;
-            blade = meadow.seed;
-            species = meadow.kind + 1;
-            lift = normalize(mix(N, up, 0.93));
+        if (detail > 0.0) {
+          float roots = mix(noise(xz * 3.5), noise(xz * 9.0), 0.28);
+          float tuft = mix(0.22, 1.0, smoothstep(0.28, 0.76, roots));
+          vec2 grain = mat2(0.8, -0.6, 0.6, 0.8) * xz;
+          blade = noise(grain * vec2(1.0, 0.32) * uGrassDensity[biome]);
+          vGrassTip = tuft * mix(0.64, 1.0, blade * blade);
+          float tuftHeight = 1.0 + uPlantVariation[biome].x * (2.0 * noise(xz * 1.6 + vec2(12.0, 43.0)) - 1.0);
+          bladeHeight = plantHeight.x * tuftHeight * vGrassTip;
+          lateral = vec2(0.23, roots - 0.5) * bladeHeight;
+          if (uMeadowEnabled) {
+            MeadowSample meadow = meadowAt(xz, bladeHeight, amount, plantHeight, uPlantVariation[biome]);
+            if (meadow.kind >= 0) {
+              vMeadowType[meadow.kind] = detail;
+              vBlossom = vec3(meadow.local, meadow.seed);
+              vGrassTip = meadow.tip;
+              bladeHeight = meadow.height;
+              lateral = meadow.lateral;
+              blade = meadow.seed;
+              species = meadow.kind + 1;
+              lift = normalize(mix(N, up, mix(0.75, 0.93, detail)));
+            }
           }
+        }
+        if (detail < 1.0) {
+          // Keep a broad canopy, including a share of the taller species,
+          // rather than stretching isolated random samples into spikes.
+          float canopy = 0.48 * plantHeight.x + dot(amount.yzw * max(plantHeight.yzw - plantHeight.xxx * 0.48, 0.0), vec3(0.13, 0.19, 0.10));
+          float broad = (1.0 - smoothstep(0.2, 0.75, cellWidth * 0.035));
+          if (broad > 0.0) canopy *= 1.0 + 0.24 * (noise(xz * 0.035) - 0.5) * broad;
+          bladeHeight = mix(canopy, bladeHeight, detail);
+          blade = mix(0.5, blade, detail);
+          vGrassTip = mix(0.48, vGrassTip, detail);
+          lateral *= detail;
         }
         float contact = uPlantContact[biome][species];
         if (contact > 0.0) {
-          float press = contact * contactPressure(xz, uPlantRebound[biome][species]);
+          float press = contact * contactPressure(relativeXZ, uPlantRebound[biome][species]);
           bladeHeight *= 1.0 - 0.94 * press;
           lateral *= 1.0 - 0.55 * press;
         }
@@ -250,23 +271,28 @@ const VERTEX_GLSL = /* glsl */ `
         h = bladeHeight;
       } else if (heights.y > 0.002) {
         vec2 q = xz * uLayerDensity[biome].y;
-        float drift = mix(noise(q * vec2(0.35, 1.0)), noise(q * 2.6), 0.22);
-        float powder = heights.y * mix(0.28, 1.0, drift);
+        float drift = detail > 0.0 ? mix(noise(q * vec2(0.35, 1.0)), noise(q * 2.6), 0.22) : 0.5;
+        float powder = heights.y * mix(0.64, mix(0.28, 1.0, drift), detail);
         float contact = uSurfaceContact[biome].x;
-        if (contact > 0.0) powder *= 1.0 - 0.94 * contact * contactPressure(xz, uSurfaceRebound[biome].x);
+        if (contact > 0.0) powder *= 1.0 - 0.94 * contact * contactPressure(relativeXZ, uSurfaceRebound[biome].x);
         displacedRel += powder * normalize(mix(N, up, 0.68));
         h += powder;
       } else if (heights.z > 0.002) {
         vec2 q = xz * uLayerDensity[biome].z;
-        float fracture = abs(2.0 * noise(q * vec2(0.42, 1.3) + 0.30 * noise(q * 0.55)) - 1.0);
-        float shelf = heights.z * (0.18 + 0.69 * smoothstep(0.08, 0.50, fracture) + 0.13 * noise(q * 2.7));
+        float textureHeight = 0.59;
+        if (detail > 0.0) {
+          float fracture = abs(2.0 * noise(q * vec2(0.42, 1.3) + 0.30 * noise(q * 0.55)) - 1.0);
+          textureHeight = 0.18 + 0.69 * smoothstep(0.08, 0.50, fracture) + 0.13 * noise(q * 2.7);
+        }
+        float shelf = heights.z * mix(0.59, textureHeight, detail);
         displacedRel += shelf * N;
         h += shelf;
       } else if (heights.w > 0.002) {
         vec2 q = xz * uLayerDensity[biome].w;
-        float aggregate = heights.w * (0.15 + 0.72 * pow(noise(q), 3.0) + 0.13 * noise(q * 3.3));
+        float textureHeight = detail > 0.0 ? 0.15 + 0.72 * pow(noise(q), 3.0) + 0.13 * noise(q * 3.3) : 0.33;
+        float aggregate = heights.w * mix(0.33, textureHeight, detail);
         float contact = uSurfaceContact[biome].y;
-        if (contact > 0.0) aggregate *= 1.0 - 0.94 * contact * contactPressure(xz, uSurfaceRebound[biome].y);
+        if (contact > 0.0) aggregate *= 1.0 - 0.94 * contact * contactPressure(relativeXZ, uSurfaceRebound[biome].y);
         displacedRel += aggregate * normalize(mix(N, up, 0.48));
         h += aggregate;
       }
@@ -299,7 +325,7 @@ const FRAGMENT_GLSL = /* glsl */ `
   varying vec3 vBaseN;
   varying vec3 vDisplacedRel;
   varying vec4 vMaterial;
-  varying vec4 vBiome;
+  varying vec2 vBiome;
   varying vec3 vMeadowType;
   varying vec3 vBlossom;
   varying float vWindSheen;
@@ -317,6 +343,11 @@ const FRAGMENT_GLSL = /* glsl */ `
   ${BLOSSOM_GLSL}
   ${BIOME_CAPTURE_GLSL}
 
+  float filteredGrain(vec2 point, vec2 dx, vec2 dy){
+    float weight = 1.0 - smoothstep(0.2, 0.75, max(length(dx), length(dy)));
+    return weight > 0.0 ? (noise(point) - 0.5) * weight : 0.0;
+  }
+
   void main(){
     // Take derivatives in uniform control flow, before any fragment discards.
     vec3 dpdx = dFdx(vDisplacedRel), dpdy = dFdy(vDisplacedRel);
@@ -331,7 +362,10 @@ const FRAGMENT_GLSL = /* glsl */ `
     // Don't interpolate relief across different materials or biome profiles.
     vec4 mask = texture(uMasks, vUv);
     int biome = uBiomesEnabled ? capturedBiome(texture(uBiomeIds, vUv).r) : uFallbackBiome;
-    if (dot(mask, vMaterial) < 0.999 || vBiome[biome] < 0.999) discard;
+    // Interpolated mean squared difference is zero only when the contributing
+    // vertices agree with the captured ID. Works for custom slots as well.
+    float b = float(biome);
+    if (dot(mask, vMaterial) < 0.999 || vBiome.y - b * (2.0 * vBiome.x - b) > 0.001) discard;
     if (mask.x < 0.5 && dot(mask, uLayerHeight[biome]) <= 0.002) discard;
     vec3 ground = texture(uColor, vUv).rgb;
 
@@ -343,12 +377,14 @@ const FRAGMENT_GLSL = /* glsl */ `
     float visibleRelief = smoothstep(0.002, 0.035, vHeight) * visibility;
     // Modulate the lighting of the captured color, never light or fog it twice.
     float lighting = max(dot(n, uLightDir), 0.0) - max(dot(macroN, uLightDir), 0.0);
-    vec3 world = vDisplacedRel + uCameraWorld[3].xyz;
+    vec2 detailXZ = surfaceDetailXZ(vDisplacedRel.xz);
+    vec3 detailPoint = vec3(detailXZ.x, vDisplacedRel.y + uCameraWorld[3].y, detailXZ.y);
     vec3 tint;
     if (mask.x > 0.0) {
       vec3 bladeTint = mix(vec3(0.74, 0.80, 0.77), vec3(1.24, 1.14, 0.94), smoothstep(0.06, 0.70, vGrassTip));
       mat3x2 leafGrain = mat3x2(0.87, -0.16, -0.14, 0.08, 0.50, 0.28);
-      float fiber = noise((leafGrain * world) * uGrassDensity[biome]) - 0.5;
+      float density = uGrassDensity[biome];
+      float fiber = filteredGrain((leafGrain * detailPoint) * density, (leafGrain * dpdx) * density, (leafGrain * dpdy) * density);
       if (vMeadowType.x > 0.5) {
         bladeTint *= mix(vec3(0.82, 1.04, 1.25), vec3(0.84, 1.13, 1.52), vGrassTip);
       } else if (vMeadowType.y > 0.5) {
@@ -357,7 +393,8 @@ const FRAGMENT_GLSL = /* glsl */ `
       }
       tint = bladeTint * (1.0 + 0.28*lighting + 0.32*fiber + vWindSheen);
     } else {
-      float grit = noise(world.xz * max(1.0, dot(mask.yzw, uLayerDensity[biome].yzw)) * 2.4) - 0.5;
+      float frequency = max(1.0, dot(mask.yzw, uLayerDensity[biome].yzw)) * 2.4;
+      float grit = filteredGrain(detailXZ * frequency, dpdx.xz * frequency, dpdy.xz * frequency);
       vec3 relief = vec3(0.31, 0.55, 0.36) * lighting + vec3(0.07, 0.18, 0.12) * grit;
       tint = vec3(1.0 + dot(mask.yzw, uStaticContrast[biome] * relief));
     }
@@ -396,6 +433,7 @@ export class FoliagePass {
   private readonly blitMaterial: THREE.ShaderMaterial;
   private readonly blitQuad: THREE.Mesh;
   private readonly lightDir = new THREE.Vector3();
+  private readonly cameraPosition = new THREE.Vector3();
   private readonly savedClear = new THREE.Color();
   private lastAz = -1;
   private lastEl = -1;
@@ -437,8 +475,10 @@ export class FoliagePass {
         uProjection: { value: new THREE.Matrix4() },
         uInvProjection: { value: new THREE.Matrix4() },
         uCameraWorld: { value: new THREE.Matrix4() },
+        uDetailPhase: { value: new THREE.Vector2() },
         uLogDepthRange: { value: 1 },
         uGuardPixels: { value: 2 },
+        uGridNdcStep: { value: new THREE.Vector2() },
         uGrassDensity: { value: new Float32Array(BIOMES.length) },
         uFoliageStiffness: rows4(),
         uPlantContact: rows4(),
@@ -485,6 +525,7 @@ export class FoliagePass {
     this.grid.geometry = new THREE.PlaneGeometry(2, 2, cols, rows);
     this.grid.geometry.deleteAttribute('normal');
     this.material.uniforms.uGuardPixels.value = Math.ceil(stride);
+    this.material.uniforms.uGridNdcStep.value.set(2 / cols, 2 / rows);
     this.gridCell = cell;
   }
 
@@ -500,6 +541,8 @@ export class FoliagePass {
     u.uProjection.value.copy(camera.projectionMatrix);
     u.uInvProjection.value.copy(camera.projectionMatrixInverse);
     u.uCameraWorld.value.copy(camera.matrixWorld);
+    const eye = this.cameraPosition.setFromMatrixPosition(camera.matrixWorld);
+    setSurfaceDetailPhase(u.uDetailPhase.value, eye.x, eye.z);
     u.uLogDepthRange.value = Math.log2(camera.far + 1);
     const s = this.settings;
     u.uGlobalRelief.value = s.get('globalDistantRelief', 1);
@@ -569,7 +612,7 @@ export class FoliagePass {
     const drawGrid = this.grid.visible && this.updateProfiles();
     if (drawGrid) {
       this.update(camera);
-      this.contacts.prepare(camera.position);
+      this.contacts.prepare(this.cameraPosition);
       const cell = Math.max(1, Math.round(this.settings.get('gridCell', 1)));
       if (cell !== this.gridCell) this.rebuildGrid(cell);
     }

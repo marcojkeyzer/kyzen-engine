@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { HAZE_GLSL, SKY_GLSL } from '../renderer/AtmosphereGLSL';
-import { DEFAULT_FOG_DENSITY, type Settings } from '../settings/Settings';
+import { setSurfaceDetailPhase, SURFACE_DETAIL_GLSL } from '../renderer/SurfaceDetail';
+import { DEFAULT_FOG_DENSITY, MAX_TERRAIN_RANGE, type Settings } from '../settings/Settings';
 import { BIOMES, biomeSettingKey } from '../settings/Biomes';
 import { BIOME_GLSL, biomeUniforms, updateBiomeUniforms } from './BiomeField';
 import { MOUNTAIN_FIELD_GLSL } from './MountainField';
@@ -13,9 +14,8 @@ import { GroundProbe } from './GroundProbe';
  * geometry; their outer edges align to the next coarser chunk grid. The
  * height field stays world-anchored when a region switches resolution.
  *
- * Each LOD band draws instances of one immutable tile. The shader decodes
- * world tile coordinates from the instance ID and the ring bounds, so flying
- * never merges or uploads new terrain buffers. Nothing is distance-culled —
+ * Each LOD band draws instances of one immutable tile, with a compact list
+ * of the tiles that intersect the view frustum. Nothing is distance-culled —
  * bands extend to the horizon (~8 km) and get coarser with range.
  *
  * Texturing is fully procedural (D2). Milestone 2 adds SSDM-style foliage.
@@ -106,35 +106,22 @@ const TERRAIN_MATERIAL_GLSL = /* glsl */ `
 const VERTEX_GLSL = /* glsl */ `
   uniform vec2 uRingOrigin;
   uniform vec4 uRingGrid; // columns, rows, tile edge, vertex spacing
-  uniform vec4 uRingHole; // min/max tile indices relative to the origin; upper bound excluded
+  in vec2 aTile; // visible tile indices relative to the ring origin
   uniform bool uStitchRing;
-  varying vec3 vWorld;
+  varying vec3 vTile;
   #include <common>
   #include <logdepthbuf_pars_vertex>
 
   ${TERRAIN_FIELD_GLSL}
 
-  ivec2 ringTile(int id, int columns, ivec4 hole){
-    int before = hole.y * columns;
-    int middleWidth = columns - (hole.z - hole.x);
-    int middle = (hole.w - hole.y) * middleWidth;
-    if (id < before) return ivec2(id % columns, id / columns);
-    if (id < before + middle) {
-      int i = id - before;
-      int x = i % middleWidth;
-      return ivec2(x >= hole.x ? x + hole.z - hole.x : x, hole.y + i / middleWidth);
-    }
-    int i = id - before - middle;
-    return ivec2(i % columns, hole.w + i / columns);
-  }
-
   void main(){
     int columns = int(uRingGrid.x), rows = int(uRingGrid.y);
-    ivec2 tile = ringTile(gl_InstanceID, columns, ivec4(uRingHole));
+    ivec2 tile = ivec2(aTile);
     const int cells = ${TILE_CELLS};
     ivec2 vertex = ivec2(gl_VertexID % (cells + 1), gl_VertexID / (cells + 1));
     float spacing = uRingGrid.w;
-    vec2 xz = uRingOrigin + vec2(tile) * uRingGrid.z + vec2(vertex) * spacing;
+    vec2 localXZ = vec2(tile) * uRingGrid.z + vec2(vertex) * spacing;
+    vec2 xz = uRingOrigin + localXZ;
     vec2 stitch = vec2(0.0);
     if (uStitchRing) {
       bool xEdge = (tile.x == 0 && vertex.x == 0) || (tile.x == columns - 1 && vertex.x == cells);
@@ -145,9 +132,10 @@ const VERTEX_GLSL = /* glsl */ `
     }
     float y = any(notEqual(stitch, vec2(0.0)))
       ? 0.5 * (elevation(xz - stitch) + elevation(xz + stitch)) : elevation(xz);
-    vec3 wpos = vec3(xz.x, y, xz.y);
-    vWorld = wpos;
-    gl_Position = projectionMatrix * modelViewMatrix * vec4(wpos, 1.0);
+    vTile = vec3(localXZ.x, y, localXZ.y);
+    // Three forms the camera-relative ring transform on the CPU. Keep the
+    // large absolute origin out of the GPU projection and interpolation.
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(vTile, 1.0);
     #include <logdepthbuf_vertex>
   }
 `;
@@ -162,7 +150,9 @@ const FRAGMENT_GLSL = /* glsl */ `
   uniform vec3 uDirtColor;
   uniform vec3 uRockColor;
   uniform vec3 uLightDir;
-  varying vec3 vWorld;
+  uniform vec2 uRingOrigin;
+  uniform vec3 uTileEye;
+  varying vec3 vTile;
   layout(location = 0) out vec4 outColor;
   layout(location = 1) out vec4 outMasks;
   layout(location = 2) out vec4 outBiome;
@@ -173,19 +163,23 @@ const FRAGMENT_GLSL = /* glsl */ `
   ${BIOME_GLSL}
   ${SKY_GLSL}
   ${HAZE_GLSL}
+  ${SURFACE_DETAIL_GLSL}
 
   float resolved(float cells){ return 1.0 - smoothstep(0.2, 0.75, cells); }
 
   float textureBand(vec2 p, float frequency, float footprint){
     float w = resolved(frequency * footprint);
-    return w > 0.0 ? mix(0.5, noise(p * frequency), w) : 0.5;
+    return w > 0.0 ? mix(0.5, detailNoiseField(p * frequency).x, w) : 0.5;
   }
 
   vec2 noiseGradient(vec2 p){ return noiseField(p).yz; }
 
   void main(){
-    vec2 xz = vWorld.xz + uSeedOffset;
-    vec2 sx = dFdx(xz), sy = dFdy(xz);
+    vec2 worldXZ = uRingOrigin + vTile.xz;
+    vec2 xz = worldXZ + uSeedOffset;
+    vec3 ray = vTile - uTileEye;
+    vec2 detailXZ = surfaceDetailXZ(ray.xz);
+    vec2 sx = dFdx(vTile.xz), sy = dFdy(vTile.xz);
     float footprint = max(length(sx), length(sy));
 
     // Lighting samples the continuous height field, not the rasterized face.
@@ -226,9 +220,9 @@ const FRAGMENT_GLSL = /* glsl */ `
     float alpine = 0.0;
     float elevationForBiome = biomeHeight * uAmplitude;
     if (uMountainHeight > 0.0) {
-      vec3 mountain = uMountainHeight * mountainProfile(vWorld.xz);
+      vec3 mountain = uMountainHeight * mountainProfile(worldXZ);
       if (mountain.x > 0.0) {
-        vec3 crag = mountainCrags(vWorld.xz);
+        vec3 crag = mountainCrags(worldXZ);
         biomeGradient += mountain.yz;
         gradient += mountain.yz * crag.x + mountain.x * crag.yz * resolved(0.033 * footprint);
         // The biome follows the continuous landform, not a coarse triangle's
@@ -237,38 +231,44 @@ const FRAGMENT_GLSL = /* glsl */ `
         alpine = smoothstep(175.0, 350.0, mountain.x);
       }
     }
-    BiomeZone zone = worldBiomeZone(vWorld.xz);
-    int biome = overlappingBiome(zone, vWorld.xz);
+    BiomeZone zone = worldBiomeZone(worldXZ);
+    int biome = overlappingBiome(zone, worldXZ);
     vec3 grass = uBiomeGrass[biome];
     int material = terrainMaterial(xz, terrainNormal(biomeGradient).y, elevationForBiome, alpine, grass.x, biome);
     vec3 n = terrainNormal(gradient);
     vec3 base;
     vec4 materialMask;
     if (material == MATERIAL_SNOW) {
-      base = vec3(0.78, 0.82, 0.86) * mix(0.87, 1.03, textureBand(xz, 0.85, footprint));
+      base = vec3(0.78, 0.82, 0.86) * mix(0.87, 1.03, textureBand(detailXZ, 0.85, footprint));
       materialMask = vec4(0.0, 1.0, 0.0, 0.0);
     } else if (material == MATERIAL_ROCK) {
-      float stone = 0.72 * textureBand(xz + vec2(63.0, 12.0), 0.19, footprint)
-                  + 0.28 * textureBand(xz, 1.9, footprint);
+      float stone = 0.72 * textureBand(detailXZ + vec2(63.0, 12.0), 0.19, footprint)
+                  + 0.28 * textureBand(detailXZ, 1.9, footprint);
       base = uRockColor * mix(0.69, 1.27, stone);
       materialMask = vec4(0.0, 0.0, 1.0, 0.0);
     } else if (material == MATERIAL_GRASS) {
-      vec2 p = xz + vec2(28.0, -37.0);
-      float meadow = 0.65 * noise(p * 0.085) + 0.35 * noise(p * 0.33);
+      vec2 p = detailXZ + vec2(28.0, -37.0);
+      float meadow = 0.65 * textureBand(p, 0.085, footprint) + 0.35 * textureBand(p, 0.33, footprint);
       float thatch = smoothstep(0.46, 0.79, meadow);
       base = mix(uGrassColor2, uGrassColor, smoothstep(0.17, 0.74, meadow));
       base = mix(base, uDryGrassColor, 0.46 * thatch);
       mat2 leafGrain = mat2(0.87, -0.50, 0.50, 0.87);
-      vec2 grain = (leafGrain * xz) * vec2(1.0, 0.27) * grass.y;
-      vec3 tint = mix(uBiomeGrassTint[zone.primary], uBiomeGrassTint[zone.secondary], zone.overlap);
-      base *= tint * (1.0 + (noise(grain) - 0.5) * 0.46);
-      if (grass.z > 0.0) {
-        vec2 bladeGradient = transpose(leafGrain) * (noiseGradient(grain) * vec2(1.0, 0.27));
-        n = normalize(n + vec3(-bladeGradient.x, 0.0, -bladeGradient.y) * (0.23 * grass.z));
+      vec2 scale = vec2(1.0, 0.27) * grass.y;
+      // Filter in the stretched grain's own coordinates. At grazing angles
+      // the unresolved bands otherwise print moire into the terrain capture.
+      float grainWeight = resolved(max(length((leafGrain * sx) * scale), length((leafGrain * sy) * scale)));
+      base *= mix(uBiomeGrassTint[zone.primary], uBiomeGrassTint[zone.secondary], zone.overlap);
+      if (grainWeight > 0.0) {
+        vec3 grain = detailNoiseField((leafGrain * detailXZ) * scale);
+        base *= 1.0 + (grain.x - 0.5) * (0.46 * grainWeight);
+        if (grass.z > 0.0) {
+          vec2 bladeGradient = transpose(leafGrain) * (grain.yz * vec2(1.0, 0.27));
+          n = normalize(n + vec3(-bladeGradient.x, 0.0, -bladeGradient.y) * (0.23 * grass.z * grainWeight));
+        }
       }
       materialMask = vec4(1.0, 0.0, 0.0, 0.0);
     } else {
-      float earth = 0.65 * textureBand(xz, 0.27, footprint) + 0.35 * textureBand(xz, 3.8, footprint);
+      float earth = 0.65 * textureBand(detailXZ, 0.27, footprint) + 0.35 * textureBand(detailXZ, 3.8, footprint);
       base = uDirtColor * mix(vec3(0.67, 0.70, 0.74), vec3(1.20, 1.15, 1.08), earth);
       materialMask = vec4(0.0, 0.0, 0.0, 1.0);
     }
@@ -279,7 +279,6 @@ const FRAGMENT_GLSL = /* glsl */ `
     vec3 ambient = mix(vec3(0.36, 0.32, 0.27), vec3(0.62, 0.68, 0.74), 0.5 + 0.5*n.y);
     vec3 color = base * (ambient + vec3(0.67, 0.61, 0.51) * diff);
 
-    vec3 ray = vWorld - cameraPosition;
     color = mix(skyRadiance(normalize(ray), uLightDir), color, hazeVisibility(ray, cameraPosition.y));
 
     #include <logdepthbuf_fragment>
@@ -303,6 +302,7 @@ interface LodMesh {
   origin: THREE.Vector2;
   grid: THREE.Vector4;
   hole: THREE.Vector4;
+  tiles: THREE.InstancedBufferAttribute;
 }
 
 export class Terrain {
@@ -312,6 +312,11 @@ export class Terrain {
   private readonly material: THREE.ShaderMaterial;
   private probe?: GroundProbe;
   private readonly cam = new THREE.Vector3();
+  private readonly frustum = new THREE.Frustum();
+  private readonly viewProjection = new THREE.Matrix4();
+  private readonly lastViewProjection = new THREE.Matrix4();
+  private readonly tileBounds = new THREE.Box3();
+  private cullDirty = true;
   private readonly lightDir = new THREE.Vector3(0.6, 0.9, 0.35).normalize();
   private lastAz = -1;
   private lastEl = -1;
@@ -328,27 +333,36 @@ export class Terrain {
       const geometry = new THREE.InstancedBufferGeometry();
       geometry.setIndex(tile.index!.clone());
       geometry.setAttribute('position', tile.attributes.position.clone());
+      const align = LODS[i + 1]?.edge ?? lod.edge;
+      // Worst-case dimension after rounding both sides out to the coarser grid.
+      const width = (Math.ceil(2 * lod.radius * MAX_TERRAIN_RANGE / align) + 1) * align / lod.edge;
+      const tiles = new THREE.InstancedBufferAttribute(new Uint16Array(2 * width * width), 2);
+      tiles.setUsage(THREE.DynamicDrawUsage);
+      geometry.setAttribute('aTile', tiles);
       geometry.instanceCount = 0;
       const mesh = new THREE.Mesh(geometry, this.material);
       mesh.frustumCulled = false;
       const origin = new THREE.Vector2(), grid = new THREE.Vector4(0, 0, lod.edge, lod.spacing), hole = new THREE.Vector4();
-      mesh.onBeforeRender = () => {
+      mesh.onBeforeRender = (_renderer, _scene, camera) => {
         const u = this.material.uniforms;
+        const eye = u.uTileEye.value.setFromMatrixPosition(camera.matrixWorld);
+        setSurfaceDetailPhase(u.uDetailPhase.value, eye.x + u.uSeedOffset.value.x, eye.z + u.uSeedOffset.value.y);
+        mesh.worldToLocal(eye);
         u.uRingOrigin.value = origin;
         u.uRingGrid.value = grid;
-        u.uRingHole.value = hole;
         u.uStitchRing.value = i + 1 < LODS.length;
         this.material.uniformsNeedUpdate = true;
       };
       this.group.add(mesh);
-      this.lodMeshes.push({ mesh, lod, origin, grid, hole });
+      this.lodMeshes.push({ mesh, lod, origin, grid, hole, tiles });
     });
     tile.dispose();
   }
 
-  /** Update chunk placement + live settings. Call every frame. */
+  /** Update chunk placement, live settings and visibility for the render camera. */
   update(camera: THREE.Camera): void {
-    this.cam.copy(camera.position);
+    camera.updateWorldMatrix(true, false);
+    this.cam.setFromMatrixPosition(camera.matrixWorld);
 
     // Update only the bounds when crossing a world step. Tiles themselves
     // are immutable and stay aligned to the same world grid.
@@ -361,24 +375,35 @@ export class Terrain {
       this.snapZ = sz;
       this.range = range;
       this.layoutRings(sx, sz, range);
+      this.cullDirty = true;
     }
 
+    this.updateProfiles();
+    this.updateVisibility(camera);
+  }
+
+  private updateProfiles(): void {
     const s = this.settings;
     if (this.profileRevision === s.revision) return;
     this.profileRevision = s.revision;
     const u = this.material.uniforms;
-    u.uAmplitude.value = s.get('terrainAmplitude', 7);
-    u.uMountainHeight.value = s.get('mountainHeight', 420);
+    const amplitude = s.get('terrainAmplitude', 7), detail = s.get('detailAmount', 0.9);
+    const mountain = s.get('mountainHeight', 420), density = s.get('mountainDensity', 0.58);
+    const crags = s.get('cragStrength', 0.18);
+    this.cullDirty ||= u.uAmplitude.value !== amplitude || u.uDetailAmount.value !== detail ||
+      u.uMountainHeight.value !== mountain || u.uMountainDensity.value !== density || u.uCragStrength.value !== crags;
+    u.uAmplitude.value = amplitude;
+    u.uMountainHeight.value = mountain;
     u.uMountainScale.value = s.get('mountainScale', 760);
-    u.uMountainDensity.value = s.get('mountainDensity', 0.58);
+    u.uMountainDensity.value = density;
     u.uRidgeSharpness.value = s.get('ridgeSharpness', 1.85);
     u.uTerrainWarp.value = s.get('terrainWarp', 0.70);
     u.uValleyDepth.value = s.get('valleyDepth', 0.45);
-    u.uCragStrength.value = s.get('cragStrength', 0.18);
+    u.uCragStrength.value = crags;
     const seed = s.get('terrainSeed');
     u.uSeedOffset.value.set(73.173 * seed, -37.819 * seed);
     u.uFeatureScale.value = s.get('featureScale', 1.6);
-    u.uDetailAmount.value = s.get('detailAmount', 0.9);
+    u.uDetailAmount.value = detail;
     updateBiomeUniforms(s, u);
     const baseTint: THREE.Color = u.uGrassColor.value;
     BIOMES.forEach((_, biome) => {
@@ -392,7 +417,7 @@ export class Terrain {
       u.uBiomeSurface.value[biome].set(cosine(get('rockSlope', 33)), get('dirtExposure', 0.07));
     });
     u.uFogDensity.value = s.get('fogDensity', DEFAULT_FOG_DENSITY);
-    u.uFogRange.value = TERRAIN_RADIUS * range;
+    u.uFogRange.value = TERRAIN_RADIUS * this.range;
 
     // Sun direction is a live setting (azimuth/elevation in degrees).
     const az = s.get('sunAzimuth', 35);
@@ -417,7 +442,8 @@ export class Terrain {
       uniforms: {
         uRingOrigin: { value: new THREE.Vector2() },
         uRingGrid: { value: new THREE.Vector4() },
-        uRingHole: { value: new THREE.Vector4() },
+        uTileEye: { value: new THREE.Vector3() },
+        uDetailPhase: { value: new THREE.Vector2() },
         uStitchRing: { value: false },
         uAmplitude: { value: 7 },
         uMountainHeight: { value: 420 },
@@ -462,16 +488,70 @@ export class Terrain {
       };
       const edge = lod.edge;
       origin.set(outer.minX, outer.minZ);
+      mesh.position.set(outer.minX, 0, outer.minZ);
       grid.x = (outer.maxX - outer.minX) / edge;
       grid.y = (outer.maxZ - outer.minZ) / edge;
       if (inner) {
         hole.set((inner.minX - outer.minX) / edge, (inner.minZ - outer.minZ) / edge,
           (inner.maxX - outer.minX) / edge, (inner.maxZ - outer.minZ) / edge);
       } else hole.set(0, 0, 0, 0);
-      mesh.geometry.instanceCount = grid.x * grid.y - (hole.z - hole.x) * (hole.w - hole.y);
-      this.group.userData[String(li)] = mesh.geometry.instanceCount * mesh.geometry.attributes.position.count;
       inner = outer;
     });
+  }
+
+  private updateVisibility(camera: THREE.Camera): void {
+    this.group.updateWorldMatrix(true, false);
+    const matrix = this.viewProjection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
+      .multiply(this.group.matrixWorld);
+    if (!this.cullDirty && this.lastViewProjection.equals(matrix)) return;
+    this.lastViewProjection.copy(matrix);
+    this.cullDirty = false;
+    this.frustum.setFromProjectionMatrix(matrix, camera.coordinateSystem);
+
+    // Conservative analytic bounds for the GLSL height field. Noise is [0,1],
+    // and mountains only add height. Tighten the upper bound in the starter basin.
+    const u = this.material.uniforms;
+    const baseMin = -0.5 * u.uAmplitude.value;
+    const baseMax = (1 + (31 / 32) * (1.5 + 0.5 * u.uDetailAmount.value)) * 0.5 * u.uAmplitude.value;
+    const mountainMax = u.uMountainDensity.value > 0 ? u.uMountainHeight.value * (1 + 0.5 * u.uCragStrength.value) : 0;
+    const box = this.tileBounds;
+    const pad = 0.05; // allow for GPU rounding and edge vertices
+    for (const [i, { mesh, lod, origin, grid, hole, tiles }] of this.lodMeshes.entries()) {
+      const data = tiles.array;
+      let count = 0;
+      let dirty = false;
+      const edge = lod.edge;
+      for (let row = 0; row < grid.y; row++) {
+        const z = origin.y + row * edge;
+        const maxZ = Math.max(Math.abs(z), Math.abs(z + edge));
+        for (let col = 0; col < grid.x; col++) {
+          if (row >= hole.y && row < hole.w && col === hole.x && hole.z > hole.x) { col = hole.z - 1; continue; }
+          const x = origin.x + col * edge;
+          const maxX = Math.max(Math.abs(x), Math.abs(x + edge));
+          const radius2 = maxX * maxX + maxZ * maxZ;
+          const t = radius2 < 370 ** 2 ? Math.max(0, (Math.sqrt(radius2) - 130) / 240) : 1;
+          const maxY = baseMax + mountainMax * t * t * (3 - 2 * t);
+          box.min.set(x - pad, baseMin - pad, z - pad);
+          box.max.set(x + edge + pad, maxY + pad, z + edge + pad);
+          if (!this.frustum.intersectsBox(box)) continue;
+          const offset = 2 * count++;
+          if (data[offset] !== col || data[offset + 1] !== row) {
+            data[offset] = col;
+            data[offset + 1] = row;
+            dirty = true;
+          }
+        }
+      }
+      if (dirty) {
+        // A second camera update before a draw must keep any pending uploads.
+        const uploadCount = Math.max(2 * count, tiles.updateRanges[0]?.count ?? 0);
+        tiles.clearUpdateRanges();
+        tiles.addUpdateRange(0, uploadCount);
+        tiles.needsUpdate = true;
+      }
+      mesh.geometry.instanceCount = count;
+      this.group.userData[String(i)] = count * mesh.geometry.attributes.position.count;
+    }
   }
 
   sampleGround(renderer: THREE.WebGLRenderer, camera: THREE.Camera, x: number, z: number, radius: number): Promise<number | null> {

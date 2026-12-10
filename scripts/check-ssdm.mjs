@@ -2,26 +2,30 @@ import assert from 'node:assert/strict';
 
 export async function checkTerrainTiling(page) {
   const result = await page.evaluate(() => {
-    const { renderer: { camera }, terrain } = window.__kyzen;
+    const { renderer: { camera, renderer, scene, foliage }, terrain } = window.__kyzen;
     const { lodMeshes, settings } = terrain;
-    // Decode the same instance IDs as the GPU and check every smallest tile
-    // cell, including the borders of the holes and the outermost ring.
+    // Check the full world layout separately from the visible instance list.
     const inspect = () => {
       const unit = lodMeshes[0].lod.edge;
-      const chunks = lodMeshes.flatMap(({ mesh, lod, origin, grid, hole }) => {
-        const cols = grid.x;
-        const before = hole.y * cols;
-        const sideWidth = cols - (hole.z - hole.x);
-        const middle = (hole.w - hole.y) * sideWidth;
+      let submitted = 0, invalid = 0;
+      const chunks = lodMeshes.flatMap(({ mesh, lod, origin, grid, hole, tiles }) => {
         const size = lod.edge / unit;
-        return Array.from({ length: mesh.geometry.instanceCount }, (_, id) => {
-          let i = id, w = cols, rowOffset = 0;
-          if (id >= before && id < before + middle) { i -= before; w = sideWidth; rowOffset = hole.y; }
-          else if (id >= before + middle) { i -= before + middle; rowOffset = hole.w; }
-          let col = i % w;
-          if (id >= before && id < before + middle && col >= hole.x) col += hole.z - hole.x;
-          return { x: origin.x / unit + col * size, z: origin.y / unit + (rowOffset + Math.floor(i / w)) * size, size };
-        });
+        const inHole = (col, row) => col >= hole.x && col < hole.z && row >= hole.y && row < hole.w;
+        const band = [];
+        for (let row = 0; row < grid.y; row++) {
+          for (let col = 0; col < grid.x; col++) {
+            if (!inHole(col, row)) band.push({ x: origin.x / unit + col * size, z: origin.y / unit + row * size, size });
+          }
+        }
+        const count = mesh.geometry.instanceCount;
+        submitted += count;
+        const seen = new Set();
+        for (let i = 0; i < count; i++) {
+          const col = tiles.array[2 * i], row = tiles.array[2 * i + 1], id = row * grid.x + col;
+          if (!(col < grid.x && row < grid.y) || inHole(col, row) || seen.has(id)) invalid++;
+          seen.add(id);
+        }
+        return band;
       });
       const minX = Math.min(...chunks.map(({ x }) => x));
       const minZ = Math.min(...chunks.map(({ z }) => z));
@@ -38,13 +42,46 @@ export async function checkTerrainTiling(page) {
         if (count === 0) gaps++;
         if (count > 1) overlaps++;
       }
-      return { chunks: chunks.length, gaps, overlaps };
+      return { chunks: chunks.length, gaps, overlaps, submitted, invalid };
     };
     terrain.update(camera);
     const before = inspect();
+    const target = foliage.fbo;
+    const capture = () => {
+      const buffer = new Uint8Array(target.width * target.height * 4);
+      const previous = renderer.getRenderTarget();
+      try {
+        renderer.setRenderTarget(target);
+        renderer.clear(true, true, false);
+        renderer.render(scene, camera);
+        renderer.readRenderTargetPixels(target, 0, 0, target.width, target.height, buffer);
+      } finally { renderer.setRenderTarget(previous); }
+      return buffer;
+    };
+    const culled = capture();
+    const intersectsBox = terrain.frustum.intersectsBox;
+    let sameCapture;
+    try {
+      terrain.frustum.intersectsBox = () => true;
+      terrain.cullDirty = true;
+      terrain.update(camera);
+      sameCapture = capture().every((value, i) => value === culled[i]);
+    } finally {
+      terrain.frustum.intersectsBox = intersectsBox;
+      terrain.cullDirty = true;
+      terrain.update(camera);
+    }
+    const versions = lodMeshes.map(({ tiles }) => tiles.version);
+    terrain.update(camera);
+    const idleReused = lodMeshes.every(({ tiles }, i) => versions[i] === tiles.version);
+    const orientation = camera.quaternion.clone();
+    camera.rotateOnWorldAxis(camera.up, Math.PI);
+    terrain.update(camera);
+    const turned = lodMeshes.some(({ tiles }, i) => versions[i] !== tiles.version);
+    camera.quaternion.copy(orientation);
     const buffers = lodMeshes.map(({ mesh }) => {
       const geometry = mesh.geometry, position = geometry.attributes.position, index = geometry.index;
-      return { geometry, position, index, posVersion: position.version, indexVersion: index.version };
+      return { geometry, position, index, tiles: geometry.attributes.aTile, posVersion: position.version, indexVersion: index.version };
     });
     settings.set('terrainRange', 4);
     camera.position.set(-96, 20, 160);
@@ -58,19 +95,91 @@ export async function checkTerrainTiling(page) {
     terrain.update(camera);
     const after = inspect();
     const reused = lodMeshes.every(({ mesh }, i) => {
-      const { geometry, position, index, posVersion, indexVersion } = buffers[i];
+      const { geometry, position, index, tiles, posVersion, indexVersion } = buffers[i];
       return mesh.geometry === geometry && geometry.attributes.position === position && geometry.index === index &&
-        position.version === posVersion && index.version === indexVersion;
+        geometry.attributes.aTile === tiles && position.version === posVersion && index.version === indexVersion;
     });
-    return { before, large, after, moved, reused };
+    return { before, large, after, moved, reused, idleReused, turned, sameCapture };
   });
   const report = JSON.stringify(result);
   assert.ok(result.moved && result.reused, `Flying at maximum range must reuse all tile buffers: ${report}`);
   assert.ok(result.large.chunks > result.before.chunks, `Maximum render range should extend the terrain: ${report}`);
+  assert.ok(result.idleReused && result.turned, `Visibility should update on rotation, not on idle frames: ${report}`);
+  assert.ok(result.sameCapture, `Frustum culling must leave the terrain capture unchanged: ${report}`);
   for (const layout of [result.before, result.large, result.after]) {
     assert.ok(layout.chunks > 0 && layout.gaps === 0 && layout.overlaps === 0,
       `Terrain bands must tile without gaps or overlaps: ${report}`);
+    assert.ok(layout.submitted > 0 && layout.submitted < layout.chunks && layout.invalid === 0,
+      `Submitted instances should be a valid subset of the terrain layout: ${report}`);
   }
+  return report;
+}
+
+export async function checkLargeWorldSsdm(page) {
+  const result = await page.evaluate(() => {
+    const { renderer: backend, terrain } = window.__kyzen;
+    const { renderer, scene, foliage } = backend;
+    const camera = backend.camera.clone();
+    const settings = terrain.settings;
+    const original = settings.snapshot();
+    const roster = settings.biomes;
+    const width = backend.domElement.width, height = backend.domElement.height;
+    backend.resize(320, 200);
+    camera.aspect = 320 / 200;
+    camera.updateProjectionMatrix();
+    camera.position.set(6, 1.65, 20);
+    camera.lookAt(10, 0, 12);
+    const walker = camera.position.clone();
+    const gl = renderer.getContext();
+    const pixels = (offset, relief, contact = false) => {
+      camera.position.set(offset + 6, 1.65, 20 - offset);
+      foliage.setWalker(null, -1);
+      if (contact) foliage.setWalker(walker.set(offset + 7, 0, 18 - offset), 0);
+      foliage.grid.visible = relief;
+      terrain.update(camera);
+      foliage.renderToScreen(renderer, scene, camera);
+      const data = new Uint8Array(320 * 200 * 4);
+      gl.readPixels(0, 0, 320, 200, gl.RGBA, gl.UNSIGNED_BYTE, data);
+      return data;
+    };
+    const changed = (a, b) => {
+      let count = 0;
+      for (let i = 0; i < a.length; i += 4) {
+        if (Math.abs(a[i] - b[i]) > 2 || Math.abs(a[i+1] - b[i+1]) > 2 || Math.abs(a[i+2] - b[i+2]) > 2) count++;
+      }
+      return count;
+    };
+    const oldGrid = foliage.grid.visible;
+    try {
+      const profile = { dirtExposure: 0, grassAmount: 1, grassHeight: 0.5, grassDensity: 32,
+        grassContact: 1, grassRebound: 0, grassVariation: 0.29, windSpeed: 0,
+        snowHeight: 0, stoneHeight: 0, dirtHeight: 0, fescueAmount: 0, tallGrassAmount: 0, wildflowerAmount: 0 };
+      settings.apply({ ...profile, terrainSeed: 0, terrainAmplitude: 0, mountainHeight: 0, terrainRange: 0.25,
+        biomesEnabled: 0, gridCell: 2 }, roster.map((slot, i) => ({ ...slot, active: i === 0 })));
+      // This offset is a multiple of both the detail period and LOD ring
+      // alignment. A float at this origin cannot represent every meter.
+      const far = 2 ** 25;
+      const bare = pixels(0, false), grass = pixels(0, true), pressed = pixels(0, true, true);
+      const farBare = pixels(far, false), farGrass = pixels(far, true), farPressed = pixels(far, true, true);
+      // The last custom slot used to index past the four-component varying.
+      settings.apply(Object.fromEntries(Object.entries(profile).map(([key, value]) => [`custom-4.${key}`, value])),
+        roster.map((slot, i) => ({ ...slot, active: i === 7 })));
+      const customBare = pixels(far, false), customGrass = pixels(far, true);
+      return { relief: changed(bare, grass), contact: changed(grass, pressed), bareDrift: changed(bare, farBare),
+        reliefDrift: changed(grass, farGrass), contactDrift: changed(pressed, farPressed), customRelief: changed(customBare, customGrass) };
+    } finally {
+      foliage.setWalker(null, -1);
+      foliage.grid.visible = oldGrid;
+      settings.apply(original, roster);
+      backend.resize(width, height);
+      terrain.update(backend.camera);
+    }
+  });
+  const report = JSON.stringify(result);
+  assert.ok(result.relief > 1000 && result.contact > 100 && result.customRelief > 1000,
+    `Default and custom profiles should still render grass, including contact: ${report}`);
+  assert.ok(result.bareDrift < 100 && result.reliefDrift < 100 && result.contactDrift < 100,
+    `Translating to a large origin should preserve capture, relief and contact: ${report}`);
   return report;
 }
 
@@ -308,6 +417,30 @@ export async function checkSsdm(page) {
           if (isSky(levelRidge, x, y) && isSky(defaultBlades, x, y) !== isSky(denseBlades, x, y)) densitySilhouetteChanges++;
         }
       }
+      // At a wide projected footprint, changing fine blade density must not
+      // reshuffle the silhouette, but the broad canopy should still rise.
+      ridge.position.z = -2500;
+      ridge.scale.set(850, 300, 1);
+      ridgeCamera.fov = 20;
+      ridgeCamera.position.y = 45;
+      ridgeCamera.updateProjectionMatrix();
+      render(0, ridgeScene, ridgeCamera);
+      const coarseBare = pixels();
+      settings.set('globalDistantRelief', 80);
+      render(0.35, ridgeScene, ridgeCamera);
+      const coarseGrass = pixels();
+      settings.set('grassDensity', 60);
+      render(0.35, ridgeScene, ridgeCamera);
+      const coarseDense = pixels();
+      const coarseRidge = measureRidge(coarseBare, coarseGrass);
+      let coarseDensityChanges = 0;
+      for (let y = 0; y < canvas.height; y++) {
+        for (let x = 0; x < canvas.width; x++) {
+          if (isSky(coarseBare, x, y) && isSky(coarseGrass, x, y) !== isSky(coarseDense, x, y)) coarseDensityChanges++;
+        }
+      }
+      settings.apply({ grassDensity: 24, globalDistantRelief: 0 });
+
       // At normal FOV, look at a flat grass patch entirely beyond the old
       // 48 m shading fade. Measure contrast only inside the same surface in
       // both frames, so a moving silhouette cannot satisfy this check.
@@ -696,7 +829,7 @@ export async function checkSsdm(page) {
       return {
         behind, flat, short, tall, distantFlat, distantGrass, distantRidge, maxExpectedRise, boostedRidge, extremeRidge, midRidge,
         contactChange, slowRebound, fastRebound, surfaceContact,
-        bladeRidge, densitySilhouetteChanges, canopyPixels, canopyContrast, canopyBrightnessShift,
+        bladeRidge, densitySilhouetteChanges, coarseRidge, coarseDensityChanges, canopyPixels, canopyContrast, canopyBrightnessShift,
         baseMotion, boostedMotion, nearEmphasis, grassStiffness, facetFlat, facetGrass,
         staticMaterials, windMotion, windDepth, regions, alpineSnow, seededPeakChange, invalidMasks, materialCounts,
         horizonHaze, species, speciesBoost, coverOnDirt, localProfileChange, viewWindChange, surfaceWindChange, windTravel,
@@ -727,6 +860,8 @@ export async function checkSsdm(page) {
     `The upper end of distant SSDM must allow much taller silhouettes: ${result}`);
   assert.ok(depth.midRidge.maxRise > depth.boostedRidge.maxRise && depth.extremeRidge.maxRise > depth.midRidge.maxRise + 5,
     `The boost should keep growing past the mid-distance ridge: ${result}`);
+  assert.ok(depth.coarseRidge.extendedColumns > 500 && depth.coarseRidge.detachedPixels === 0 && depth.coarseDensityChanges === 0,
+    `An unresolved canopy should retain a connected silhouette without fine-grain aliasing: ${result}`);
   assert.ok(Math.abs(depth.canopyBrightnessShift) < 2,
     `Distant SSDM height boost must not noticeably change canopy brightness: ${result}`);
   assert.ok(depth.boostedMotion > depth.baseMotion * 1.10, `Distant wind must show stronger motion across the canopy: ${result}`);

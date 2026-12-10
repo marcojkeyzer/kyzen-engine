@@ -60,9 +60,9 @@ raise **View → Screen grid (px)** to trade detail for faster rendering.
 **View → Uncapped FPS** is on by default. **Smooth navigation** display-paces camera
 movement and drag-to-look, then returns to unpaced frame submission when idle. Disable
 Uncapped FPS to use display pacing all the time, or disable Smooth navigation to stay
-uncapped while moving. Terrain uses GPU-instanced tiles, so crossing a terrain boundary
-updates ring bounds rather than rebuilding large meshes. Presentation is still controlled
-by the browser and monitor.
+uncapped while moving. Terrain uses GPU-instanced tiles; the CPU submits only tiles whose
+height bounds intersect the view frustum. Crossing a terrain boundary updates ring bounds
+rather than rebuilding meshes. Presentation is still controlled by the browser and monitor.
 
 Controls: **drag to look**, **WASD/arrows** to move, **F** toggles fly/walk, and **T**
 toggles third person. **Shift** sprints; **Space** jumps when walking or rises when flying;
@@ -114,7 +114,7 @@ src/
 
 ## Roadmap
 
-- [x] **M1:** Procedural clipmap terrain (distance-based LOD, no culling) + procedural texturing + settings UI
+- [x] **M1:** Procedural clipmap terrain (distance-based LOD, tile-level frustum culling) + procedural texturing + settings UI
 - [x] **M2:** Screen-space foliage (SSDM): terrain capture → world-anchored displaced grid (`FoliagePass.ts`)
 - [x] **M2.1:** Terrain and grass write consistent depth for later forward objects
 - [ ] **M3:** Tiled foliage classification without distance-based grass blending — *next*
