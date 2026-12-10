@@ -4,6 +4,7 @@ import type { FoliagePass } from '../ssdm/FoliagePass';
 import type { Settings } from '../../settings/Settings';
 import type { Terrain } from '../../world/Terrain';
 import { Atmosphere } from './Atmosphere';
+import type { Forest } from './Forest';
 import { ViewWindPass } from '../ViewWindPass';
 
 /**
@@ -36,7 +37,7 @@ export class ThreeRenderer implements Renderer {
   private playerHeight = 1.8;
   private frameFence: WebGLSync | null = null;
 
-  constructor(container: HTMLElement, settings: Settings, private readonly foliage?: FoliagePass) {
+  constructor(container: HTMLElement, settings: Settings, private readonly foliage?: FoliagePass, private readonly forest?: Forest) {
     this.renderer = new THREE.WebGLRenderer({
       antialias: true,
       powerPreference: 'high-performance',
@@ -100,6 +101,7 @@ export class ThreeRenderer implements Renderer {
 
   /** @inheritdoc */
   render(_world?: unknown, trackGpuCompletion = false): void {
+    this.forest?.prepare(this.camera, this.drawSize.y);
     if (this.foliage) {
       this.foliage.renderToScreen(this.renderer, this.scene, this.camera, this.windDelta);
     } else {
@@ -107,6 +109,7 @@ export class ThreeRenderer implements Renderer {
       this.renderer.render(this.scene, this.camera);
     }
     this.windDelta = 0;
+    this.forest?.render(this.renderer, this.camera);
     if (this.player.visible) {
       // Render after SSDM: the player never enters the terrain capture.
       const autoClear = this.renderer.autoClear;
@@ -137,6 +140,7 @@ export class ThreeRenderer implements Renderer {
     this.frameFence = null;
     if (this.foliage) this.foliage.dispose();
     else this.viewWind.dispose();
+    this.forest?.dispose();
     this.atmosphere.dispose();
     this.capsule.geometry.dispose();
     this.capsule.material.dispose();

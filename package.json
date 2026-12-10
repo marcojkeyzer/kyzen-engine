@@ -8,6 +8,7 @@
     "build": "tsc && vite build",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
+    "test:mipmaps": "node --experimental-strip-types --test scripts/check-cutout-mips.mjs",
     "playtest": "npm run build && node scripts/playtest.mjs",
     "screenshots": "npm run build && node scripts/shot.mjs"
   },

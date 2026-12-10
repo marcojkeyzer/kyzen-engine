@@ -4,6 +4,7 @@ import { DEFAULT_FOG_DENSITY, type Settings } from '../../settings/Settings';
 import { TERRAIN_RADIUS } from '../../world/Terrain';
 import { HAZE_GLSL, SKY_GLSL } from '../AtmosphereGLSL';
 import { setSurfaceDetailPhase, SURFACE_DETAIL_GLSL } from '../SurfaceDetail';
+import { SURFACE_GRAIN_GLSL } from '../three/SurfaceGrainTexture';
 import { VIEW_WIND_SAMPLE_GLSL, ViewWindPass } from '../ViewWindPass';
 import { BLOSSOM_GLSL, MEADOW_GLSL, MEADOW_SPECIES } from './MeadowField';
 import { WIND_GLSL } from './WindField';
@@ -337,15 +338,17 @@ const FRAGMENT_GLSL = /* glsl */ `
   #include <logdepthbuf_pars_fragment>
 
   ${DEPTH_GLSL}
-  ${NOISE_GLSL}
+  ${SURFACE_DETAIL_GLSL}
+  ${SURFACE_GRAIN_GLSL}
   ${HAZE_GLSL}
   ${SKY_GLSL}
   ${BLOSSOM_GLSL}
   ${BIOME_CAPTURE_GLSL}
 
   float filteredGrain(vec2 point, vec2 dx, vec2 dy){
-    float weight = 1.0 - smoothstep(0.2, 0.75, max(length(dx), length(dy)));
-    return weight > 0.0 ? (noise(point) - 0.5) * weight : 0.0;
+    float cells = max(length(dx), length(dy));
+    float weight = 1.0 - smoothstep(0.2, 0.75, cells);
+    return weight > 0.0 ? (mipSurfaceGrain(point, cells).x - 0.5) * weight : 0.0;
   }
 
   void main(){
@@ -443,7 +446,7 @@ export class FoliagePass {
   private windTime = 0;
   private fixedWindTime: number | null = null;
 
-  constructor(private readonly settings: Settings) {
+  constructor(private readonly settings: Settings, surfaceGrain: THREE.Texture) {
     this.viewWind = new ViewWindPass(settings);
     const rows4 = () => ({ value: BIOMES.map(() => new THREE.Vector4()) });
     const rows3 = () => ({ value: BIOMES.map(() => new THREE.Vector3()) });
@@ -476,6 +479,7 @@ export class FoliagePass {
         uInvProjection: { value: new THREE.Matrix4() },
         uCameraWorld: { value: new THREE.Matrix4() },
         uDetailPhase: { value: new THREE.Vector2() },
+        uSurfaceGrain: { value: surfaceGrain },
         uLogDepthRange: { value: 1 },
         uGuardPixels: { value: 2 },
         uGridNdcStep: { value: new THREE.Vector2() },

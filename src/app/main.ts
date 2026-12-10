@@ -1,6 +1,8 @@
 import { Engine } from '../engine/Engine';
 import { FreeCamera } from '../engine/camera/FreeCamera';
 import { FoliagePass } from '../engine/renderer/ssdm/FoliagePass';
+import { Forest } from '../engine/renderer/three/Forest';
+import { createSurfaceGrainTexture } from '../engine/renderer/three/SurfaceGrainTexture';
 import { ThreeRenderer } from '../engine/renderer/three/ThreeRenderer';
 import { Settings, DEFAULT_SETTINGS } from '../engine/settings/Settings';
 import { SettingsPanel } from '../engine/ui/SettingsPanel';
@@ -22,9 +24,11 @@ const syncPlayer = () => {
   });
 };
 const settings: Settings = new Settings(DEFAULT_SETTINGS(), syncPlayer);
-const terrain = new Terrain(settings);
-const surfaceRelief = new FoliagePass(settings);
-const renderer = new ThreeRenderer(app, settings, surfaceRelief);
+const surfaceGrain = createSurfaceGrainTexture();
+const terrain = new Terrain(settings, surfaceGrain);
+const surfaceRelief = new FoliagePass(settings, surfaceGrain);
+const forest = new Forest(settings, terrain);
+const renderer = new ThreeRenderer(app, settings, surfaceRelief, forest);
 renderer.scene.add(terrain.group);
 
 // Free-fly camera drives the renderer's camera.
@@ -130,13 +134,14 @@ const engine = new Engine(
 engine.start();
 
 // Debug/playtest hook.
-(window as unknown as { __kyzen: unknown }).__kyzen = { engine, renderer, terrain, cam };
+(window as unknown as { __kyzen: unknown }).__kyzen = { engine, renderer, terrain, cam, forest };
 
 // Basic cleanup for HMR-friendly dev.
 if (import.meta.hot) {
   import.meta.hot.dispose(() => {
     engine.stop();
     terrain.dispose();
+    surfaceGrain.dispose();
     renderer.dispose();
     window.removeEventListener('resize', resize);
   });

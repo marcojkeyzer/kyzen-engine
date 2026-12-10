@@ -108,6 +108,19 @@ export function createSceneLibrary(settings: Settings, camera: FreeCamera) {
   };
 }
 
+const JUNGLE_SETTINGS = {
+  forestEnabled: 1, forestDensity: 0.95, forestTreeline: 725, forestMaxSlope: 42, terrainSeed: 3,
+  'steppe.forestDensity': 0.6, 'steppe.forestTreeline': 680, 'steppe.forestMaxSlope': 38,
+  'wetland.forestDensity': 1, 'wetland.forestTreeline': 720, 'wetland.forestMaxSlope': 36,
+  'highland.forestDensity': 0.76, 'highland.forestTreeline': 755, 'highland.forestMaxSlope': 46,
+  mountainHeight: 600, mountainScale: 710, mountainDensity: 0.69, terrainAmplitude: 10,
+  fogDensity: 0.00034, gridCell: 2, sunAzimuth: 245, sunElevation: 39,
+  snowLine: 1200, 'steppe.snowLine': 1200, 'wetland.snowLine': 1200, 'highland.snowLine': 1200,
+  rockSlope: 60, 'steppe.rockSlope': 57, 'wetland.rockSlope': 60, 'highland.rockSlope': 53,
+  grassHeight: 0.23, wildflowerAmount: 0.10, 'wetland.tallGrassHeight': 0.95,
+  'wetland.wildflowerAmount': 0.16, globalDistantRelief: 0.48,
+};
+
 const SCENE_OVERRIDES: readonly ScenePreset[] = [
   {
     id: 'meadow-overview',
@@ -131,6 +144,18 @@ const SCENE_OVERRIDES: readonly ScenePreset[] = [
       'wetland.tallGrassHeight': 1.96, 'wetland.tallGrassAmount': 0.93,
       sunAzimuth: 110, sunElevation: 32, windSpeed: 7,
     },
+  },
+  {
+    id: 'jungle-overlook',
+    label: 'Jungle overlook',
+    view: { position: [-102, 125, 92], target: [-40, 70, -680], speed: 28 },
+    settings: JUNGLE_SETTINGS,
+  },
+  {
+    id: 'jungle-ground',
+    label: 'Under the jungle canopy',
+    view: { position: [-15, 11.4, 49], target: [-38, 12.9, 20], speed: 6 },
+    settings: JUNGLE_SETTINGS,
   },
   {
     id: 'mountain-overlook',

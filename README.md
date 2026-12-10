@@ -44,7 +44,7 @@ Up to eight biomes can be active; **Remove biome** takes a profile out of the wo
 changing a previously saved custom scene.
 
 Each biome tab has collapsible **Grass**, **Fescue**, **Tall Grass**, **Wildflowers**,
-**Snow**, **Stone**, **Dirt**, **Wind**, and **Particles** sections. Plants share the SSDM grid,
+**Trees**, **Snow**, **Stone**, **Dirt**, **Wind**, and **Particles** sections. Plants share the SSDM grid,
 but each type's density, height, variation, and stiffness are editable per biome. Open **Grass → Grass
 tint** or **Particles → Color** for the live-preview colour wheel, brightness, RGB, and hex controls.
 Apply keeps the colour; Cancel restores the previous one. Particles also
@@ -84,6 +84,34 @@ player/camera pose. Loading it does not replace the biome-default library. The l
 See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the full architectural decisions log.
 Run `npm run playtest` for Chromium checks of terrain tiling, seeded ranges, material
 depth, selective wind, plant varieties and height variation, and settings tabs.
+
+For future tree and understory cards, [`createCutoutTexture`](src/engine/renderer/three/CutoutTexture.ts)
+builds coverage-preserving mipmaps from standalone RGBA images. Pass the same cutoff
+(default `0.5`) to the material's `alphaTest`. The existing terrain and SSDM shading
+share an opaque, mipmapped grain texture baked once at startup. Terrain height, relief
+displacement, and SSDM depth and material IDs aren't mipmapped. Run `npm run test:mipmaps`
+(Node 22+) for the texture fixtures.
+
+## Forest prototype
+
+Choose **Scene presets → Jungle overlook** to survey the canopy or **Under the jungle
+canopy** for a ground-level view (**F** to walk). **Terrain → Forest** is the master
+switch. Under each biome’s **Trees** section, set **Forest density**, **Forest treeline**,
+and **Maximum planting slope**. The slope is measured from horizontal across a four-meter
+footprint around each root. Set a biome’s density to zero to leave it treeless.
+Existing meadow presets leave trees off.
+
+The forest grows its tree mesh with a procedural trunk, forked limbs and leaf sprays.
+Nearby leaves use shader parallax and shallow depth relief. Four mipmapped views baked
+from the same mesh blend into camera-facing cards, so trees keep their roots and crown
+shape as detail changes. Overlapping LODs dither from meshes to individual cards to grove
+cards. At the horizon, sparse normal-sized tree silhouettes sit over a wooded tint on the
+terrain; there are no stretched canopy meshes. **View → Distant tree density (%)**
+scales the biome's nearby planting rate at the horizon: 100% matches that rate and
+0% removes both distant silhouettes and canopy shading. The shading represents
+crowns that are too distant to draw individually and leaves terrain depth and material IDs intact. A GPU cache resolves each root’s biome, height, and planting eligibility once
+per layout or settings change. The tree geometry is culled in tiles and drawn after SSDM.
+Trunk collisions, cast shadows, and separate jungle understory meshes aren't implemented yet.
 
 ## Screenshots
 

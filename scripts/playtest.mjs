@@ -14,6 +14,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import puppeteer from 'puppeteer';
 import { checkLargeWorldSsdm, checkSsdm, checkTerrainTiling } from './check-ssdm.mjs';
+import { checkForest } from './check-forest.mjs';
 
 const PORT = 4173;
 
@@ -319,6 +320,7 @@ async function run() {
   logs.push(`SSDM depth/ridge probe: ${await checkSsdm(page)}`);
   logs.push(`Terrain LOD tiling: ${await checkTerrainTiling(page)}`);
   logs.push(`Large-world SSDM: ${await checkLargeWorldSsdm(page)}`);
+  logs.push(`Forest LOD and depth isolation: ${await checkForest(page)}`);
 
   const activeTab = () => page.$eval('[role=tab][aria-selected=true]', (tab) => tab.textContent);
   assert.equal(await activeTab(), 'Terrain');

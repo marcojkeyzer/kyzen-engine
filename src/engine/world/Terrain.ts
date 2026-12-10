@@ -1,11 +1,13 @@
 import * as THREE from 'three';
 import { HAZE_GLSL, SKY_GLSL } from '../renderer/AtmosphereGLSL';
 import { setSurfaceDetailPhase, SURFACE_DETAIL_GLSL } from '../renderer/SurfaceDetail';
+import { SURFACE_GRAIN_GLSL } from '../renderer/three/SurfaceGrainTexture';
 import { DEFAULT_FOG_DENSITY, MAX_TERRAIN_RANGE, type Settings } from '../settings/Settings';
 import { BIOMES, biomeSettingKey } from '../settings/Biomes';
 import { BIOME_GLSL, biomeUniforms, updateBiomeUniforms } from './BiomeField';
 import { MOUNTAIN_FIELD_GLSL } from './MountainField';
 import { GroundProbe } from './GroundProbe';
+import { FOREST_FIELD_GLSL, forestUniforms, updateForestUniforms } from './ForestField';
 
 /**
  * Procedural terrain as a WORLD-ANCHORED LOD chunk grid (D1 + D2).
@@ -60,7 +62,7 @@ const NOISE_GLSL = /* glsl */ `
   }
 `;
 
-const TERRAIN_FIELD_GLSL = /* glsl */ `
+export const TERRAIN_FIELD_GLSL = /* glsl */ `
   uniform float uAmplitude;
   uniform float uFeatureScale;
   uniform float uDetailAmount;
@@ -161,15 +163,18 @@ const FRAGMENT_GLSL = /* glsl */ `
   ${TERRAIN_FIELD_GLSL}
   ${TERRAIN_MATERIAL_GLSL}
   ${BIOME_GLSL}
+  ${FOREST_FIELD_GLSL}
   ${SKY_GLSL}
   ${HAZE_GLSL}
   ${SURFACE_DETAIL_GLSL}
+  ${SURFACE_GRAIN_GLSL}
 
   float resolved(float cells){ return 1.0 - smoothstep(0.2, 0.75, cells); }
 
   float textureBand(vec2 p, float frequency, float footprint){
-    float w = resolved(frequency * footprint);
-    return w > 0.0 ? mix(0.5, detailNoiseField(p * frequency).x, w) : 0.5;
+    float cells = frequency * footprint;
+    float w = resolved(cells);
+    return w > 0.0 ? mix(0.5, mipSurfaceGrain(p * frequency, cells).x, w) : 0.5;
   }
 
   vec2 noiseGradient(vec2 p){ return noiseField(p).yz; }
@@ -234,7 +239,8 @@ const FRAGMENT_GLSL = /* glsl */ `
     BiomeZone zone = worldBiomeZone(worldXZ);
     int biome = overlappingBiome(zone, worldXZ);
     vec3 grass = uBiomeGrass[biome];
-    int material = terrainMaterial(xz, terrainNormal(biomeGradient).y, elevationForBiome, alpine, grass.x, biome);
+    float terrainUp = terrainNormal(biomeGradient).y;
+    int material = terrainMaterial(xz, terrainUp, elevationForBiome, alpine, grass.x, biome);
     vec3 n = terrainNormal(gradient);
     vec3 base;
     vec4 materialMask;
@@ -256,10 +262,11 @@ const FRAGMENT_GLSL = /* glsl */ `
       vec2 scale = vec2(1.0, 0.27) * grass.y;
       // Filter in the stretched grain's own coordinates. At grazing angles
       // the unresolved bands otherwise print moire into the terrain capture.
-      float grainWeight = resolved(max(length((leafGrain * sx) * scale), length((leafGrain * sy) * scale)));
+      float grainCells = max(length((leafGrain * sx) * scale), length((leafGrain * sy) * scale));
+      float grainWeight = resolved(grainCells);
       base *= mix(uBiomeGrassTint[zone.primary], uBiomeGrassTint[zone.secondary], zone.overlap);
       if (grainWeight > 0.0) {
-        vec3 grain = detailNoiseField((leafGrain * detailXZ) * scale);
+        vec3 grain = mipSurfaceGrain((leafGrain * detailXZ) * scale, grainCells);
         base *= 1.0 + (grain.x - 0.5) * (0.46 * grainWeight);
         if (grass.z > 0.0) {
           vec2 bladeGradient = transpose(leafGrain) * (grain.yz * vec2(1.0, 0.27));
@@ -271,6 +278,12 @@ const FRAGMENT_GLSL = /* glsl */ `
       float earth = 0.65 * textureBand(detailXZ, 0.27, footprint) + 0.35 * textureBand(detailXZ, 3.8, footprint);
       base = uDirtColor * mix(vec3(0.67, 0.70, 0.74), vec3(1.20, 1.15, 1.08), earth);
       materialMask = vec4(0.0, 0.0, 0.0, 1.0);
+    }
+
+    float wooded = distantForest(worldXZ, ray.xz, biome, vTile.y, terrainUp, uint(uBiomeSeed));
+    if (wooded > 0.0) {
+      float crowns = textureBand(detailXZ, 0.095, footprint);
+      base = mix(base, vec3(0.058, 0.130, 0.043) * mix(0.65, 1.40, crowns), 0.88 * wooded);
     }
 
     // A cool open sky, softer earth bounce and warm direct sun. Keep the
@@ -307,6 +320,8 @@ interface LodMesh {
 
 export class Terrain {
   readonly group = new THREE.Group();
+  /** World-space extents for passes that plant objects on the rendered LOD. */
+  readonly elevationRings = LODS.map(() => new THREE.Vector4());
 
   private readonly lodMeshes: LodMesh[] = [];
   private readonly material: THREE.ShaderMaterial;
@@ -326,8 +341,8 @@ export class Terrain {
   private snapZ = NaN;
   get ready(): boolean { return Number.isFinite(this.snapX); }
 
-  constructor(private readonly settings: Settings) {
-    this.material = this.buildMaterial();
+  constructor(private readonly settings: Settings, surfaceGrain: THREE.Texture) {
+    this.material = this.buildMaterial(surfaceGrain);
     const tile = new THREE.PlaneGeometry(1, 1, TILE_CELLS, TILE_CELLS);
     LODS.forEach((lod, i) => {
       const geometry = new THREE.InstancedBufferGeometry();
@@ -405,6 +420,7 @@ export class Terrain {
     u.uFeatureScale.value = s.get('featureScale', 1.6);
     u.uDetailAmount.value = detail;
     updateBiomeUniforms(s, u);
+    updateForestUniforms(s, u);
     const baseTint: THREE.Color = u.uGrassColor.value;
     BIOMES.forEach((_, biome) => {
       const get = (key: string, fallback: number) => s.get(biomeSettingKey(biome, key), fallback);
@@ -433,7 +449,7 @@ export class Terrain {
     u.uLightDir.value.copy(this.lightDir);
   }
 
-  private buildMaterial(): THREE.ShaderMaterial {
+  private buildMaterial(surfaceGrain: THREE.Texture): THREE.ShaderMaterial {
     return new THREE.ShaderMaterial({
       vertexShader: VERTEX_GLSL,
       fragmentShader: FRAGMENT_GLSL,
@@ -444,6 +460,7 @@ export class Terrain {
         uRingGrid: { value: new THREE.Vector4() },
         uTileEye: { value: new THREE.Vector3() },
         uDetailPhase: { value: new THREE.Vector2() },
+        uSurfaceGrain: { value: surfaceGrain },
         uStitchRing: { value: false },
         uAmplitude: { value: 7 },
         uMountainHeight: { value: 420 },
@@ -459,6 +476,7 @@ export class Terrain {
         uFeatureScale: { value: 1.6 },
         uDetailAmount: { value: 0.9 },
         ...biomeUniforms(),
+        ...forestUniforms(),
         uBiomeGrassTint: { value: BIOMES.map(() => new THREE.Color()) },
         uBiomeGrass: { value: BIOMES.map(() => new THREE.Vector3(0.85, 24, 1.1)) },
         uFogDensity: { value: DEFAULT_FOG_DENSITY },
@@ -488,6 +506,7 @@ export class Terrain {
       };
       const edge = lod.edge;
       origin.set(outer.minX, outer.minZ);
+      this.elevationRings[li].set(outer.minX, outer.minZ, outer.maxX, outer.maxZ);
       mesh.position.set(outer.minX, 0, outer.minZ);
       grid.x = (outer.maxX - outer.minX) / edge;
       grid.y = (outer.maxZ - outer.minZ) / edge;
@@ -552,6 +571,15 @@ export class Terrain {
       mesh.geometry.instanceCount = count;
       this.group.userData[String(i)] = count * mesh.geometry.attributes.position.count;
     }
+  }
+
+  /** Shared live inputs for terrain-anchored geometry and atmospheric haze. */
+  surfaceUniforms(): Record<string, THREE.IUniform> {
+    const u = this.material.uniforms;
+    const keys = ['uAmplitude', 'uFeatureScale', 'uDetailAmount', 'uSeedOffset', 'uMountainHeight', 'uMountainScale',
+      'uMountainDensity', 'uRidgeSharpness', 'uTerrainWarp', 'uValleyDepth', 'uCragStrength', 'uLightDir', 'uFogDensity', 'uFogRange', 'uSurfaceGrain',
+      'uBiomeScale', 'uBiomeSeed', 'uFallbackBiome', 'uBiomeClimateMasks', 'uForestEnabled', 'uForestProfiles', 'uForestHorizon'];
+    return Object.fromEntries(keys.map((key) => [key, u[key]]));
   }
 
   sampleGround(renderer: THREE.WebGLRenderer, camera: THREE.Camera, x: number, z: number, radius: number): Promise<number | null> {
