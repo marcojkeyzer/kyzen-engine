@@ -24,6 +24,8 @@ export interface SettingDef {
   sliderStops?: readonly number[];
   /** Render this 0/1 setting as a checkbox. */
   toggle?: boolean;
+  /** Display a zero-based integer setting as a named choice. */
+  choices?: readonly string[];
   color?: boolean;
   biome?: number;
   value: SettingValue;
@@ -152,7 +154,9 @@ export class Settings {
   private setSilent(key: string, value: number): void {
     const def = this.map.get(key);
     if (!def) return;
-    def.value = def.toggle ? Number(value >= 0.5) : Math.min(def.max, Math.max(def.min, def.color ? Math.round(value) : value));
+    // A previous version allowed two complete turns of the sun slider.
+    if (key === 'sunAzimuth' && value > 360) value %= 360;
+    def.value = def.toggle ? Number(value >= 0.5) : Math.min(def.max, Math.max(def.min, def.color || def.choices ? Math.round(value) : value));
   }
 
   savedBiomePresets(): Record<string, SettingValue> {
@@ -232,10 +236,10 @@ const baseSettings = (): SettingDef[] => [
   { key: 'terrainSeed', tab: 'Terrain', label: 'World seed', min: 0, max: 999, step: 1, value: 0 },
   { key: 'biomesEnabled', tab: 'Terrain', label: 'Procedural biomes', min: 0, max: 1, step: 1, toggle: true, value: 1 },
   { key: 'biomeScale', tab: 'Terrain', label: 'Biome region size (m)', min: 120, max: 32000, step: 10, sliderStops: [800, 4800], value: 340 },
-  { key: 'terrainAmplitude', tab: 'Terrain', label: 'Terrain height', min: 0, max: 60, step: 0.5, value: 7 },
+  { key: 'terrainAmplitude', tab: 'Terrain', label: 'Terrain height', min: 0, max: 320, step: 0.5, sliderStops: [20, 80], value: 7 },
   { key: 'featureScale', tab: 'Terrain', label: 'Foothill scale', min: 0.5, max: 6, step: 0.1, value: 1.6 },
   { key: 'detailAmount', tab: 'Terrain', label: 'Ground roughness', min: 0, max: 2, step: 0.05, value: 0.9 },
-  { key: 'mountainHeight', tab: 'Terrain', label: 'Mountain height (m)', min: 0, max: 1600, step: 5, value: 420 },
+  { key: 'mountainHeight', tab: 'Terrain', label: 'Mountain height (m)', min: 0, max: 3200, step: 5, sliderStops: [400, 1200], value: 420 },
   { key: 'mountainScale', tab: 'Terrain', label: 'Range scale (m)', min: 240, max: 2400, step: 20, value: 760 },
   { key: 'mountainDensity', tab: 'Terrain', label: 'Range coverage', min: 0, max: 1, step: 0.01, value: 0.58 },
   { key: 'ridgeSharpness', tab: 'Terrain', label: 'Ridge sharpness', min: 0.75, max: 4, step: 0.05, value: 1.85 },
@@ -243,9 +247,10 @@ const baseSettings = (): SettingDef[] => [
   { key: 'valleyDepth', tab: 'Terrain', label: 'Valley incision', min: 0, max: 1, step: 0.05, value: 0.45 },
   { key: 'cragStrength', tab: 'Terrain', label: 'Crag roughness', min: 0, max: 0.6, step: 0.01, value: 0.18 },
   { key: 'terrainRange', tab: 'Terrain', label: 'Render range', min: 0.25, max: MAX_TERRAIN_RANGE, step: 0.25, value: 1 },
+  { key: 'alpineRock', tab: 'Terrain', label: 'Force bare rock at high altitude', min: 0, max: 1, step: 1, toggle: true, value: 0 },
   { key: 'forestEnabled', tab: 'Terrain', label: 'Forest', min: 0, max: 1, step: 1, toggle: true, value: 0 },
   { key: 'forestDensity', tab: 'Trees', label: 'Forest density', min: 0, max: 1, step: 0.01, value: 0.88 },
-  { key: 'forestTreeline', tab: 'Trees', label: 'Forest treeline (m)', min: 200, max: 1800, step: 25, value: 650 },
+  { key: 'forestTreeline', tab: 'Trees', label: 'Forest treeline (m)', min: 200, max: 6000, step: 25, sliderStops: [800, 1800], value: 650 },
   { key: 'forestMaxSlope', tab: 'Trees', label: 'Maximum planting slope (°)', min: 0, max: 75, step: 1, value: 37 },
   { key: 'grassTint', tab: 'Grass', label: 'Grass tint', min: 0, max: 0xffffff, step: 1, color: true, value: 0x758657 },
   { key: 'grassAmount', tab: 'Grass', label: 'Grass coverage', min: 0, max: 1, step: 0.01, value: 0.85 },
@@ -275,7 +280,7 @@ const baseSettings = (): SettingDef[] => [
   { key: 'particleOpacity', tab: 'Particles', label: 'Opacity', min: 0, max: 1, step: 0.05, value: 0.65 },
   { key: 'particleDrift', tab: 'Particles', label: 'Drift speed', min: 0, max: 4, step: 0.05, value: 1 },
   { key: 'particleColor', tab: 'Particles', label: 'Color', min: 0, max: 0xffffff, step: 1, color: true, value: 0xf8e5bb },
-  { key: 'snowLine', tab: 'Snow', label: 'Snowline (m)', min: 0, max: 1300, step: 5, value: 235 },
+  { key: 'snowLine', tab: 'Snow', label: 'Snowline (m)', min: 0, max: 6000, step: 5, sliderStops: [350, 1300], value: 235 },
   { key: 'snowSpread', tab: 'Snow', label: 'Snowline variation (m)', min: 0, max: 180, step: 5, value: 45 },
   { key: 'snowSlope', tab: 'Snow', label: 'Maximum snow slope (°)', min: 20, max: 85, step: 1, value: 58 },
   { key: 'snowCoverage', tab: 'Snow', label: 'Snow coverage', min: 0, max: 1, step: 0.01, value: 1 },
@@ -283,7 +288,7 @@ const baseSettings = (): SettingDef[] => [
   { key: 'snowDensity', tab: 'Snow', label: 'Drift frequency', min: 0.25, max: 12, step: 0.25, value: 2 },
   { key: 'snowContrast', tab: 'Snow', label: 'Snow relief contrast', min: 0, max: 2, step: 0.05, value: 0.85 },
   ...contactSettings('Snow', 'snow', 0.9, 0.35),
-  { key: 'rockSlope', tab: 'Stone', label: 'Stone exposure slope (°)', min: 12, max: 68, step: 1, value: 33 },
+  { key: 'rockSlope', tab: 'Stone', label: 'Stone exposure slope (°)', min: 12, max: 90, step: 1, value: 33 },
   { key: 'stoneHeight', tab: 'Stone', label: 'Stone relief (m)', min: 0, max: 2, step: 0.01, value: 0.24 },
   { key: 'stoneDensity', tab: 'Stone', label: 'Fracture frequency', min: 0.25, max: 16, step: 0.25, value: 2.5 },
   { key: 'stoneContrast', tab: 'Stone', label: 'Stone relief contrast', min: 0, max: 2, step: 0.05, value: 1 },
@@ -316,11 +321,17 @@ const baseSettings = (): SettingDef[] => [
   { key: 'fpsUncapped', tab: 'View', label: 'Uncapped FPS', min: 0, max: 1, step: 1, toggle: true, value: 1 },
   { key: 'smoothNavigation', tab: 'View', label: 'Smooth navigation', min: 0, max: 1, step: 1, toggle: true, value: 1 },
   { key: 'gridCell', tab: 'View', label: 'Screen grid (px)', min: 1, max: 8, step: 1, value: 1 },
-  { key: 'forestHorizonDensity', tab: 'View', label: 'Distant tree density (%)', min: 0, max: 200, step: 5, value: 100 },
   { key: 'globalDistantRelief', tab: 'View', label: 'Global SSDM height boost', min: 0, max: 200, step: 0.05,
     sliderStops: [4, 20], value: 1 },
-  { key: 'sunAzimuth', tab: 'View', label: 'Sun azimuth', min: 0, max: 720, step: 5, value: 35 },
-  { key: 'sunElevation', tab: 'View', label: 'Sun elevation', min: 0, max: 90, step: 1, value: 55 },
+  { key: 'sunAzimuth', tab: 'View', label: 'Sun azimuth (° from north)', min: 0, max: 360, step: 1, value: 35 },
+  { key: 'sunElevation', tab: 'View', label: 'Sun elevation (° above horizon)', min: -18, max: 90, step: 1, value: 55 },
+  { key: 'sunShadows', tab: 'View', label: 'Sun shadows', min: 0, max: 1, step: 1, value: 1, toggle: true },
+  { key: 'sunShadowQuality', tab: 'View', label: 'Shadow quality', min: 0, max: 2, step: 1, value: 1, choices: ['Economy', 'Balanced', 'High'] },
+  { key: 'sunShadowStrength', tab: 'View', label: 'Shadow strength (%)', min: 0, max: 100, step: 5, value: 100 },
+  { key: 'sunShadowRange', tab: 'View', label: 'Local shadow reach (m)', min: 100, max: 500, step: 5, value: 235 },
+  { key: 'sunShadowTrees', tab: 'View', label: 'Trees cast shadows', min: 0, max: 1, step: 1, value: 1, toggle: true },
+  { key: 'sunShadowTerrain', tab: 'View', label: 'Distant terrain shadows', min: 0, max: 1, step: 1, value: 1, toggle: true },
+  { key: 'sunShafts', tab: 'View', label: 'Light shaft strength', min: 0, max: 2, step: 0.05, value: 0.7 },
 ];
 
 /** Default world and per-biome settings. */

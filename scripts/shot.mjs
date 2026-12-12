@@ -31,7 +31,7 @@ try {
     headless: true,
     args: ['--no-sandbox', '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'],
   });
-  const page = await browser.newPage();
+  const [page] = await browser.pages();
   await page.setViewport({ width: 1280, height: 800, deviceScaleFactor: 1 });
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.message));

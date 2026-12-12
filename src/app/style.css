@@ -119,6 +119,12 @@ body {
   border-radius: 6px;
 }
 
+.kyzen-sun-controls {
+  display: grid;
+  grid-column: 1 / -1;
+  gap: 5px;
+}
+
 .kyzen-presets legend {
   padding: 0 4px;
   color: rgba(223, 230, 240, 0.8);

@@ -89,7 +89,7 @@ async function run() {
   });
   const url = `http://localhost:${PORT}/`;
   const openPage = async () => {
-    const tab = await browser.newPage();
+    const [tab] = await browser.pages();
     await tab.setViewport({ width: 960, height: 540 });
     tab.on('console', (m) => {
       const t = m.text();
@@ -102,7 +102,7 @@ async function run() {
   };
 
   cp('goto');
-  let page = await withTimeout(openPage(), 25000, 'goto');
+  const page = await withTimeout(openPage(), 25000, 'goto');
   cp('wait canvas');
   await withTimeout(page.waitForSelector('canvas', { timeout: 15000 }), 20000, 'canvas');
   await sleep(1200);
@@ -320,7 +320,7 @@ async function run() {
   logs.push(`SSDM depth/ridge probe: ${await checkSsdm(page)}`);
   logs.push(`Terrain LOD tiling: ${await checkTerrainTiling(page)}`);
   logs.push(`Large-world SSDM: ${await checkLargeWorldSsdm(page)}`);
-  logs.push(`Forest LOD and depth isolation: ${await checkForest(page)}`);
+  logs.push(`Forest streaming, high-altitude biomes, and sun shadows: ${await checkForest(page)}`);
 
   const activeTab = () => page.$eval('[role=tab][aria-selected=true]', (tab) => tab.textContent);
   assert.equal(await activeTab(), 'Terrain');
@@ -607,8 +607,7 @@ async function run() {
   // A new tab in the same browser context loads the same saved settings
   // and pose without reloading a live SwiftShader context in place.
   cp('reopen for preset persistence');
-  await page.close();
-  page = await withTimeout(openPage(), 25000, 'reopen');
+  await withTimeout(page.reload({ waitUntil: 'domcontentloaded', timeout: 20000 }), 25000, 'reload');
   await page.waitForFunction(() => !!window.__kyzen);
   const restored = await presetSnapshot();
   assert.deepEqual(restored, savedView, 'Camera, settings, and added biomes should survive reload');

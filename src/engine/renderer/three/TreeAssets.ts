@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { mergeGeometries, mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
 import { createCutoutTexture } from './CutoutTexture';
 
-const CARD_WIDTH = 1.18;
+export const TREE_CARD_WIDTH = 1.18;
 const CARD_BOTTOM = -0.12;
 const CARD_TOP = 1.19;
 export const TREE_CARD_VIEWS = 4;
@@ -119,12 +119,12 @@ function roundCrown(detail: number): THREE.BufferGeometry {
 }
 
 export function buildTreeCard(): THREE.BufferGeometry {
-  return new THREE.PlaneGeometry(CARD_WIDTH, CARD_TOP - CARD_BOTTOM).translate(0, (CARD_TOP + CARD_BOTTOM) * 0.5, 0);
+  return new THREE.PlaneGeometry(TREE_CARD_WIDTH, CARD_TOP - CARD_BOTTOM).translate(0, (CARD_TOP + CARD_BOTTOM) * 0.5, 0);
 }
 
 /** Orthographic bake of the actual tree mesh. Rasterize back-to-front, with a
  * supersampled canvas so the mip generator receives a clean alpha edge. */
-export function bakeTreeCard(tree: THREE.BufferGeometry, angle: number): THREE.DataTexture {
+export function bakeTreeCard(tree: THREE.BufferGeometry, angle: number, overhead = false): THREE.DataTexture {
   const side = 192;
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = side * 2;
@@ -133,14 +133,14 @@ export function bakeTreeCard(tree: THREE.BufferGeometry, angle: number): THREE.D
   const index = tree.index!;
   const faces = Array.from({ length: index.count / 3 }, (_, face) => face * 3);
   const sin = Math.sin(angle), cos = Math.cos(angle);
-  const depthAt = (i: number) => position.getX(i) * sin + position.getZ(i) * cos;
+  const depthAt = (i: number) => overhead ? position.getY(i) : position.getX(i) * sin + position.getZ(i) * cos;
   const depth = (i: number) => depthAt(index.getX(i)) + depthAt(index.getX(i + 1)) + depthAt(index.getX(i + 2));
   faces.sort((a, b) => depth(a) - depth(b));
   ctx.scale(2, 2);
   const tint = new THREE.Color();
   const light = new THREE.Vector3(-0.45, 0.75, 0.50).normalize();
-  const x = (j: number) => side * (0.5 + (position.getX(j) * cos - position.getZ(j) * sin) / CARD_WIDTH);
-  const y = (j: number) => side * (CARD_TOP - position.getY(j)) / (CARD_TOP - CARD_BOTTOM);
+  const x = (j: number) => side * (0.5 + (overhead ? position.getX(j) : position.getX(j) * cos - position.getZ(j) * sin) / TREE_CARD_WIDTH);
+  const y = (j: number) => side * (overhead ? 0.5 + position.getZ(j) / TREE_CARD_WIDTH : (CARD_TOP - position.getY(j)) / (CARD_TOP - CARD_BOTTOM));
   for (const face of faces) {
     const i = index.getX(face), j = index.getX(face + 1), k = index.getX(face + 2);
     const diffuse = Math.max(0, normal.getX(i) * light.x + normal.getY(i) * light.y + normal.getZ(i) * light.z);

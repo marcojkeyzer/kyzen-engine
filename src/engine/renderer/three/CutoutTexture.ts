@@ -95,25 +95,42 @@ function alphaScale(data: Uint8Array, threshold: number, target: number): number
 function finishLevel(raw: MipLevel, scale: number): MipLevel {
   const { width, height } = raw;
   const data = new Uint8Array(raw.data);
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      const i = 4 * (y * width + x);
-      const alpha = raw.data[i + 3];
-      if (alpha > 0) {
-        data[i + 3] = Math.min(255, Math.round(alpha * scale));
-        continue;
-      }
-      let neighbor = i;
-      for (let sy = Math.max(0, y - 1); sy <= Math.min(height - 1, y + 1); sy++) {
-        for (let sx = Math.max(0, x - 1); sx <= Math.min(width - 1, x + 1); sx++) {
-          const j = 4 * (sy * width + sx);
-          if (raw.data[j + 3] > raw.data[neighbor + 3]) neighbor = j;
-        }
-      }
-      data[i] = raw.data[neighbor];
-      data[i + 1] = raw.data[neighbor + 1];
-      data[i + 2] = raw.data[neighbor + 2];
+  const known = new Uint8Array(width * height);
+  for (let p = 0; p < known.length; p++) {
+    const i = 4 * p;
+    if (raw.data[i + 3] > 0) {
+      known[p] = 1;
+      data[i + 3] = Math.min(255, Math.round(raw.data[i + 3] * scale));
     }
+  }
+  // Flood leaf colour outward. A single ring still left transparent black
+  // inside the card, which bilinear/mip filtering pulled into distant crowns
+  // as black speckles. Four rings are enough to cover the filter footprint.
+  for (let pass = 0; pass < 4; pass++) {
+    let filled = 0;
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const p = y * width + x;
+        if (known[p]) continue;
+        let neighbor = -1, bestAlpha = -1;
+        for (let sy = Math.max(0, y - 1); sy <= Math.min(height - 1, y + 1); sy++) {
+          for (let sx = Math.max(0, x - 1); sx <= Math.min(width - 1, x + 1); sx++) {
+            const q = sy * width + sx;
+            if (!known[q]) continue;
+            const alpha = raw.data[4 * q + 3];
+            if (alpha > bestAlpha) { bestAlpha = alpha; neighbor = q; }
+          }
+        }
+        if (neighbor < 0) continue;
+        const i = 4 * p, j = 4 * neighbor;
+        data[i] = data[j];
+        data[i + 1] = data[j + 1];
+        data[i + 2] = data[j + 2];
+        known[p] = 1;
+        filled++;
+      }
+    }
+    if (!filled) break;
   }
   return { data, width, height };
 }

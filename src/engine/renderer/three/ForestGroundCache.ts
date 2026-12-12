@@ -1,7 +1,8 @@
 import * as THREE from 'three';
+import { BIOMES } from '../../settings/Biomes';
 import { BIOME_GLSL } from '../../world/BiomeField';
-import { FOREST_FIELD_GLSL } from '../../world/ForestField';
-import { TERRAIN_FIELD_GLSL } from '../../world/Terrain';
+import { FOREST_FIELD_GLSL, TREE_SITE_SPACING } from '../../world/ForestField';
+import { PLANTING_SURFACE_GLSL, TERRAIN_FIELD_GLSL, TERRAIN_MATERIAL_GLSL } from '../../world/Terrain';
 
 const WIDTH = 256;
 export const FOREST_GROUND_LOOKUP = /* glsl */ `
@@ -12,12 +13,15 @@ export const FOREST_GROUND_LOOKUP = /* glsl */ `
 const FRAGMENT = /* glsl */ `
   uniform sampler2D uCandidateRoots;
   uniform int uCandidateCount;
-  uniform vec2 uForestOrigin;
   uniform vec4 uElevationRings[7];
+  uniform vec3 uBiomeGrass[${BIOMES.length}];
   out vec4 outColor;
   ${BIOME_GLSL}
   ${FOREST_FIELD_GLSL}
   ${TERRAIN_FIELD_GLSL}
+  ${TERRAIN_MATERIAL_GLSL}
+
+  ${PLANTING_SURFACE_GLSL}
 
   float ringVertex(vec2 p, vec4 bounds, float spacing, bool stitch){
     if (stitch) {
@@ -56,17 +60,28 @@ const FRAGMENT = /* glsl */ `
     outColor = vec4(0.0);
     if (cell.y * ${WIDTH} + cell.x >= uCandidateCount) return;
     vec4 candidate = texelFetch(uCandidateRoots, cell, 0);
-    vec2 root = uForestOrigin + candidate.xy;
+    vec2 root = candidate.xy;
     int biome = worldBiome(root);
     vec3 profile = uForestProfiles[biome];
-    if (profile.x <= 0.0 || candidate.z < groveThreshold(profile.x) || candidate.w > treeSiteProbability(profile.x)) return;
-    // Measure the actual landform over a four-meter footprint, independently
-    // of the rendered terrain LOD. The draw shader only sees accepted roots.
-    vec2 dx = vec2(2.0, 0.0), dz = vec2(0.0, 2.0);
-    vec2 gradient = 0.25 * vec2(elevation(root + dx) - elevation(root - dx), elevation(root + dz) - elevation(root - dz));
-    if (inversesqrt(1.0 + dot(gradient, gradient)) < profile.y) return;
+    ivec2 site = ivec2(floor(root / ${TREE_SITE_SPACING}.0));
+    if (profile.x <= 0.0 || candidate.w > treeSiteProbability(profile.x) ||
+        groveHash(site, uint(uBiomeSeed) + 4001u) > groveEdge(groveThreshold(profile.x), candidate.z)) return;
+    // Same broad footprint as the visible ground material. The draw shader
+    // only ever sees accepted roots.
+    vec3 surface = plantingSurface(root);
+    float up = surface.x;
+    // Thinning trees out on steep ground used to be a hard cutoff. Because
+    // the mountain surface has shallow shelves between slopes, that cutoff
+    // left rows of bare contour bands. Fade the planting probability instead:
+    // slopes near the limit keep most of their trees, steeper ground thins
+    // gradually, and the stable per-root roll keeps the transition ragged.
+    float slopeChance = treeSlopeChance(profile.y, up);
+    if (groveHash(ivec2(floor(root)), uint(biome + 9101)) > slopeChance) return;
     float floorY = groundAtRoot(root);
     if (floorY >= profile.z) return;
+    // Match the rendered terrain material: only grass and dirt are plantable.
+    int material = terrainMaterial(root + uSeedOffset, up, surface.y, surface.z, uBiomeGrass[biome].x, biome);
+    if (material == MATERIAL_ROCK || material == MATERIAL_SNOW) return;
     float n = floor(clamp((floorY + 8192.0) * 1024.0, 0.0, 16777215.0));
     outColor = vec4(floor(n / 65536.0), floor(mod(n, 65536.0) / 256.0), mod(n, 256.0), float(biome + 1)) / 255.0;
   }
@@ -93,8 +108,9 @@ export class ForestGroundCache {
     this.mesh.frustumCulled = false;
   }
 
-  setCandidates(roots: number[]): void {
-    const count = roots.length / 4;
+  /** Upload world-anchored roots. Existing blocks keep their texel indices;
+   * only newly generated edge tiles contribute new values. */
+  setRoots(roots: Float32Array, count: number): void {
     const needed = Math.max(1, Math.ceil(count / WIDTH));
     if (!this.input || this.input.image.height < needed) {
       this.input?.dispose();
@@ -104,7 +120,7 @@ export class ForestGroundCache {
       this.mesh.material.uniforms.uCandidateRoots.value = this.input;
       this.target.setSize(WIDTH, height);
     }
-    this.rootData.set(roots);
+    this.rootData.set(roots.subarray(0, count * 4));
     this.input.needsUpdate = true;
     this.mesh.material.uniforms.uCandidateCount.value = count;
   }

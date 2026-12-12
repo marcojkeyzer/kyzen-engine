@@ -4,6 +4,7 @@ import type { FoliagePass } from '../ssdm/FoliagePass';
 import type { Settings } from '../../settings/Settings';
 import type { Terrain } from '../../world/Terrain';
 import { Atmosphere } from './Atmosphere';
+import { SunLighting } from './SunLighting';
 import type { Forest } from './Forest';
 import { ViewWindPass } from '../ViewWindPass';
 
@@ -25,6 +26,7 @@ export class ThreeRenderer implements Renderer {
   private readonly renderer: THREE.WebGLRenderer;
   private readonly gl: WebGL2RenderingContext;
   private readonly atmosphere: Atmosphere;
+  private readonly sunlight?: SunLighting;
   private readonly viewWind: ViewWindPass;
   private windDelta = 0;
   private readonly drawSize = new THREE.Vector2();
@@ -37,7 +39,7 @@ export class ThreeRenderer implements Renderer {
   private playerHeight = 1.8;
   private frameFence: WebGLSync | null = null;
 
-  constructor(container: HTMLElement, settings: Settings, private readonly foliage?: FoliagePass, private readonly forest?: Forest) {
+  constructor(container: HTMLElement, settings: Settings, private readonly foliage?: FoliagePass, private readonly forest?: Forest, terrain?: Terrain) {
     this.renderer = new THREE.WebGLRenderer({
       antialias: true,
       powerPreference: 'high-performance',
@@ -52,6 +54,7 @@ export class ThreeRenderer implements Renderer {
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0xbcd2e6); // clear color behind the sky pass
     this.atmosphere = new Atmosphere(settings);
+    if (terrain) this.sunlight = new SunLighting(settings, terrain);
     this.viewWind = foliage?.viewWind ?? new ViewWindPass(settings);
     this.scene.add(this.atmosphere.sky);
     this.player.add(this.capsule, this.capsuleDebug);
@@ -102,6 +105,8 @@ export class ThreeRenderer implements Renderer {
   /** @inheritdoc */
   render(_world?: unknown, trackGpuCompletion = false): void {
     this.forest?.prepare(this.camera, this.drawSize.y);
+    this.forest?.update(this.renderer, this.camera);
+    this.sunlight?.update(this.renderer, this.camera, this.forest);
     if (this.foliage) {
       this.foliage.renderToScreen(this.renderer, this.scene, this.camera, this.windDelta);
     } else {
@@ -117,6 +122,7 @@ export class ThreeRenderer implements Renderer {
       try { this.renderer.render(this.player, this.camera); }
       finally { this.renderer.autoClear = autoClear; }
     }
+    this.sunlight?.renderShafts(this.renderer, this.camera);
     this.atmosphere.renderParticles(this.renderer, this.camera, this.drawSize.y, this.viewWind.texture);
     if (this.frameFence || trackGpuCompletion) {
       const gl = this.gl;
@@ -142,6 +148,7 @@ export class ThreeRenderer implements Renderer {
     else this.viewWind.dispose();
     this.forest?.dispose();
     this.atmosphere.dispose();
+    this.sunlight?.dispose();
     this.capsule.geometry.dispose();
     this.capsule.material.dispose();
     this.capsuleDebug.material.dispose();

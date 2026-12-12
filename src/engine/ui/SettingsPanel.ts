@@ -25,6 +25,8 @@ interface SceneLibraryActions {
 /** Small inline minus/plus icons for the collapse button. */
 const MINUS_ICON =
   '<svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M2 6h8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>';
+const SUN_CONTROLS = new Set(['sunAzimuth', 'sunElevation', 'sunShadows', 'sunShadowQuality', 'sunShadowStrength',
+  'sunShadowRange', 'sunShadowTrees', 'sunShadowTerrain', 'sunShafts']);
 const PLUS_ICON =
   '<svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M2 6h8M6 2v8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>';
 
@@ -143,6 +145,40 @@ export class SettingsPanel {
       });
       group.appendChild(button);
     }
+    return group;
+  }
+
+  private buildSunControls(): HTMLElement {
+    const group = document.createElement('fieldset');
+    group.className = 'kyzen-presets';
+    const legend = document.createElement('legend');
+    legend.textContent = 'Sun position';
+    group.append(legend);
+    for (const { name, azimuth, elevation } of [
+      { name: 'Sunrise', azimuth: 90, elevation: 7 },
+      { name: 'Midday', azimuth: 180, elevation: 65 },
+      { name: 'Sunset', azimuth: 270, elevation: 7 },
+      { name: 'Dusk', azimuth: 270, elevation: -5 },
+    ]) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'kyzen-preset';
+      button.dataset.sunPreset = name.toLowerCase();
+      button.textContent = name;
+      button.addEventListener('click', () => {
+        this.settings.set('sunAzimuth', azimuth);
+        this.settings.set('sunElevation', elevation);
+        this.refreshSetting('sunAzimuth');
+        this.refreshSetting('sunElevation');
+      });
+      group.append(button);
+    }
+    const controls = document.createElement('div');
+    controls.className = 'kyzen-sun-controls';
+    for (const def of this.settings.defs) {
+      if (SUN_CONTROLS.has(def.key)) controls.append(this.buildControl(def));
+    }
+    group.append(controls);
     return group;
   }
 
@@ -297,8 +333,11 @@ export class SettingsPanel {
       panel.setAttribute('aria-labelledby', tab.id);
       tab.setAttribute('aria-controls', panel.id);
       if (biome >= 0) this.buildBiome(panel, biome);
-      else for (const def of this.settings.defs) {
-        if (def.tab === name && def.biome === undefined) panel.appendChild(this.buildControl(def));
+      else {
+        if (name === 'View') panel.appendChild(this.buildSunControls());
+        for (const def of this.settings.defs) {
+          if (def.tab === name && def.biome === undefined && !SUN_CONTROLS.has(def.key)) panel.appendChild(this.buildControl(def));
+        }
       }
       list.appendChild(tab);
       return { tab, panel };
@@ -498,6 +537,21 @@ export class SettingsPanel {
   private buildControl(def: SettingDef): HTMLElement {
     if (def.toggle) return this.buildSpecialInput(def, 'checkbox');
     if (def.color) return this.buildSpecialInput(def, 'color');
+    if (def.choices) {
+      const row = document.createElement('label');
+      row.className = 'kyzen-settings-row';
+      const name = document.createElement('span');
+      name.textContent = def.label;
+      const input = document.createElement('select');
+      input.name = def.key;
+      def.choices.forEach((choice, i) => input.add(new Option(choice, String(i))));
+      const sync = () => { input.value = String(def.value); };
+      this.syncControls.set(def.key, sync);
+      sync();
+      input.addEventListener('change', () => this.settings.set(def.key, Number(input.value)));
+      row.append(name, input);
+      return row;
+    }
     return this.buildSlider(def);
   }
 

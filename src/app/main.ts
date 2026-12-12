@@ -28,7 +28,7 @@ const surfaceGrain = createSurfaceGrainTexture();
 const terrain = new Terrain(settings, surfaceGrain);
 const surfaceRelief = new FoliagePass(settings, surfaceGrain);
 const forest = new Forest(settings, terrain);
-const renderer = new ThreeRenderer(app, settings, surfaceRelief, forest);
+const renderer = new ThreeRenderer(app, settings, surfaceRelief, forest, terrain);
 renderer.scene.add(terrain.group);
 
 // Free-fly camera drives the renderer's camera.
