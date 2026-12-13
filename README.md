@@ -140,28 +140,38 @@ width, grade, and lake radius reshape the terrain. Beach and river/lake sand hav
 controls for width, color, SSDM relief height, and texture scale. Sand darkens near the
 waterline and replaces grass and tree planting there.
 
-Water uses one depth-tested draw over the terrain, with analytical water depth, sky
-reflection, filtered animated ripples, and shore foam. It does not render the scene
-again for reflections or use fluid simulation. The seeded drainage layout is
-procedural rather than erosion-simulated; collision follows the carved bed, and
-there is no swimming physics.
+**Water → Screen-space reflections** uses the visible terrain, trees, and other opaque
+objects without rendering the scene twice. Adjust **Reflection strength**, **Reflection
+reach** (up to 50 km), and **Reflection steps**. The reach is a ray limit, not a guarantee
+that off-screen or occluded scenery can be reflected. Misses fall back to sky and clouds.
+**Wave displacement** adjusts screen-space surface relief up to 20 m; **Player ripples** sets how
+strongly footsteps and landings disturb shallow water. The seeded drainage is procedural,
+not a fluid simulation. Collision follows the carved bed; there is no swimming physics.
+
+## Clouds
+
+The **Clouds** tab controls the volumetric layer's coverage, density, height, thickness,
+blob size, and march steps. Clouds render at half width and height and are clipped by
+scene depth. They drift with the fallback biome's wind speed and direction; **Wind
+influence** scales that motion without changing the biome wind. Set it to 0 to hold
+the clouds still.
 
 ## Forest and tree profiles
 
 Choose **Scene presets → Jungle overlook** to survey the canopy or **Under the jungle
 canopy** for a ground-level view (**F** to walk). **Terrain → Forest** is the master
-switch. Under each biome’s **Trees** section, set **Forest density**, **Forest treeline**,
+switch. Under each biome’s **Forest** section, set **Forest density**, **Forest treeline**,
 and **Maximum planting slope**. The slope is measured from horizontal across a four-meter
 footprint around each root. Set a biome’s density to zero to leave it treeless.
 Existing meadow presets leave trees off.
 
-Each biome can hold up to six tree profiles. Click **+ Add tree**, then expand the profile
-to edit height, width, branch count, bend, where the branches start, how far they slope,
-and how sharply the crown tapers. Leaf shape, foliage fullness, foliage stretch, bark and
-leaf colors, trunk and branch thickness, and the shape seed use the same controls on every
-tree, including Broadleaf, Pine, and Birch. Individual planted trees still vary in size.
-Use mix weight and elevation limits to control where a profile grows. **Copy tree…** adds
-independent copies to the selected biomes. Profiles are saved with biome presets and named scenes.
+Profiles are edited in the **Trees** tab. Use a profile’s **Spawns in** checklist to
+assign it to one or more biomes; changes to the tree apply in all checked biomes. Each
+biome can hold up to six profiles. A tree with no checked biomes is kept in the library
+and does not spawn. **Duplicate tree** makes an independent, initially unassigned copy.
+Height, crown shape, leaves, branches, color, SSDM relief, and planting controls are
+available on every profile, including Broadleaf, Pine, and Birch. Profile assignments
+and unassigned trees are preserved in named scenes.
 
 The renderer depth-bakes eight sides and an overhead view from each mesh. The impostors
 use the baked surface normals to respond to sunlight the same way the mesh does. The

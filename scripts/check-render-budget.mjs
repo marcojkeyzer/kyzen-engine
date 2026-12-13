@@ -24,7 +24,7 @@ export async function checkRenderBudget(page) {
     };
     try {
       settings.apply({ autoRenderScale: 0, renderScale: 100, distantRenderScale: 100, terrainRange: 0.25, terrainHorizonProxy: 0, terrainHorizonDistance: 16,
-        forestEnabled: 0, sunShadows: 0, sunShafts: 0, airborneParticles: 0, fogDensity: 0,
+        forestEnabled: 0, cloudsEnabled: 0, waterEnabled: 0, sunShadows: 0, sunShafts: 0, airborneParticles: 0, fogDensity: 0,
         biomesEnabled: 0, windSpeed: 0, terrainAmplitude: 0, mountainHeight: 0, snowCoverage: 0,
         grassHeight: 0, fescueAmount: 0, wildflowerAmount: 0, tallGrassAmount: 0,
         grassAmount: 1, grassDensity: 24, grassVariation: 0, snowHeight: 0, dirtHeight: 0, stoneHeight: 0,

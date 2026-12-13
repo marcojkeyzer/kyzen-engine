@@ -106,7 +106,8 @@ const engine = new Engine(
     renderer.updateAtmosphere(delta, elapsed);
     cam.update(delta);
     surfaceRelief.setWalker(cam.isGrounded() ? cam.playerPosition : null, elapsed);
-    renderer.updatePlayer(cam.playerPosition, cam.eyeHeight, cam.capsuleRadius, cam.capsuleHeight, cam.isThirdPerson(), settings.get('playerDebug') > 0);
+    renderer.updatePlayer(cam.playerPosition, cam.eyeHeight, cam.capsuleRadius, cam.capsuleHeight, cam.isThirdPerson(),
+      settings.get('playerDebug') > 0, cam.isGrounded());
     updateMode();
     terrain.update(renderer.camera);
 

@@ -884,7 +884,7 @@ export class FoliagePass {
 
   /** Capture terrain and nearby trees once, then draw the shared SSDM grid. */
   renderToScreen(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.PerspectiveCamera,
-                 windDelta = 0, forest?: Forest, terrain?: Terrain): boolean {
+                 windDelta = 0, forest?: Forest, terrain?: Terrain, output: THREE.WebGLRenderTarget | null = null): boolean {
     const scale = this.settings.get('distantRenderScale', 60) / 100;
     const start = this.settings.get('distantRenderStart', 1000);
     const end = Math.max(start + 200, this.settings.get('distantRenderEnd', 6000));
@@ -964,7 +964,7 @@ export class FoliagePass {
         this.resolveCapture(renderer, camera, this.fbo, near);
         this.drawRelief(renderer, camera, this.fbo, 0, cell);
       }
-      renderer.setRenderTarget(null);
+      renderer.setRenderTarget(output);
       // The fullscreen pass replaces every pixel's color and depth.
       const blit = this.blitMaterial.uniforms;
       blit.uColor.value = near.texture;

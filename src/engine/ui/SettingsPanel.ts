@@ -1,7 +1,9 @@
-import { BIOMES, BIOME_TABS, biomeSettingKey } from '../settings/Biomes';
-import { TREE_RELIEF_FIELDS, TREE_RULE_FIELDS, TREE_SLOTS, treeRuleKey } from '../settings/TreeTypes';
+import { BIOMES, BIOME_TABS } from '../settings/Biomes';
+import { TREE_RELIEF_FIELDS, TREE_RULE_FIELDS, TREE_SLOTS, treeRuleKey, type TreeField } from '../settings/TreeTypes';
 import type { SettingDef, Settings } from '../settings/Settings';
 import { createDialog, dialogActions, openColorEditor } from './ColorEditor';
+
+type ControlWrite = (value: number, persist?: boolean) => void;
 
 interface PresetAction {
   id: string;
@@ -47,6 +49,7 @@ export class SettingsPanel {
   private readonly syncControls = new Map<string, () => void>();
   private readonly tabRoot = document.createElement('div');
   private activeTabId = 'terrain';
+  private treePanel?: HTMLElement;
   private rosterSignature = '';
 
   constructor(private readonly settings: Settings, presets: readonly PresetAction[] = [], custom?: CustomPresetActions,
@@ -305,7 +308,10 @@ export class SettingsPanel {
 
   private syncSettings(): void {
     if (this.rosterSignature !== JSON.stringify(this.settings.biomes)) this.buildTabs();
-    else for (const sync of this.syncControls.values()) sync();
+    else {
+      for (const sync of this.syncControls.values()) sync();
+      this.refreshTreePanel();
+    }
   }
 
   private buildTabs(preferredId = this.activeTabId): void {
@@ -318,6 +324,8 @@ export class SettingsPanel {
     const items = [
       { id: 'terrain', name: 'Terrain', biome: -1 },
       { id: 'water', name: 'Water', biome: -1 },
+      { id: 'clouds', name: 'Clouds', biome: -1 },
+      { id: 'trees', name: 'Trees', biome: -1 },
       ...this.settings.biomes.flatMap(({ active, label }, biome) => active ? [{ id: `biome-${BIOMES[biome].id}`, name: label, biome }] : []),
       { id: 'player', name: 'Player', biome: -1 },
       { id: 'view', name: 'View', biome: -1 },
@@ -336,7 +344,16 @@ export class SettingsPanel {
       panel.setAttribute('aria-labelledby', tab.id);
       tab.setAttribute('aria-controls', panel.id);
       if (biome >= 0) this.buildBiome(panel, biome);
-      else {
+      else if (id === 'trees') {
+        this.treePanel = panel;
+        this.refreshTreePanel();
+      } else {
+        if (id === 'clouds') {
+          const note = document.createElement('p');
+          note.className = 'kyzen-biome-description';
+          note.textContent = `Clouds drift with the prevailing wind from ${this.settings.biomes[this.settings.fallbackBiome].label}.`;
+          panel.append(note);
+        }
         if (name === 'View') panel.appendChild(this.buildSunControls());
         for (const def of this.settings.defs) {
           if (def.tab === name && def.biome === undefined && !SUN_CONTROLS.has(def.key)) panel.appendChild(this.buildControl(def));
@@ -450,15 +467,15 @@ export class SettingsPanel {
       section.dataset.biomeSection = tab;
       section.open = tab === 'Grass';
       const heading = document.createElement('summary');
-      heading.textContent = tab;
+      heading.textContent = tab === 'Trees' ? 'Forest' : tab;
       section.append(heading);
-      const controls = this.settings.defs.filter((def) => def.tab === tab && def.biome === biome);
-      const copySection = this.biomeCopyButton(biome, tab, controls, status, 'Copy section…', tab === 'Trees');
+      const controls = this.settings.defs.filter((def) => def.tab === tab && def.biome === biome &&
+        (tab !== 'Trees' || !TYPE_CONTROLS.has(def.key.replace(/^.*\./, ''))));
+      const copySection = this.biomeCopyButton(biome, heading.textContent, controls, status, 'Copy section…');
       copySection.classList.add('kyzen-copy-section');
       copySection.dataset.copyBiomeSection = tab;
       section.append(copySection);
       for (const def of controls) {
-        if (tab === 'Trees' && TYPE_CONTROLS.has(def.key.replace(/^.*\./, ''))) continue;
         const row = document.createElement('div');
         row.className = 'kyzen-biome-setting';
         const copy = this.biomeCopyButton(biome, def.label, [def], status, 'Copy');
@@ -466,18 +483,17 @@ export class SettingsPanel {
         row.append(this.buildControl(def), copy);
         section.append(row);
       }
-      if (tab === 'Trees') section.append(this.buildTreeTypes(biome));
       panel.append(section);
     }
   }
 
-  private buildTreeTypes(biome: number): HTMLElement {
-    const group = document.createElement('div');
-    group.className = 'kyzen-tree-types';
+  private refreshTreePanel(focusName?: string, focusBiome?: number): void {
+    const panel = this.treePanel;
+    if (!panel) return;
+    const expanded = new Set(Array.from(panel.querySelectorAll<HTMLDetailsElement>('details[data-tree-profile][open]'), row => row.dataset.treeProfile));
     const note = document.createElement('p');
     note.className = 'kyzen-biome-description';
-    note.textContent = `Add up to ${TREE_SLOTS} tree profiles. Mix weights determine which profile is planted, not how many trees grow.`;
-    const key = (type: number, field: typeof TREE_RULE_FIELDS[number]) => biomeSettingKey(biome, treeRuleKey(type, field));
+    note.textContent = `Choose where each tree spawns. A biome supports up to ${TREE_SLOTS} profiles. Unchecked trees are kept in the library.`;
     const button = (text: string) => {
       const el = document.createElement('button');
       el.type = 'button'; el.className = 'kyzen-preset'; el.textContent = text;
@@ -485,84 +501,86 @@ export class SettingsPanel {
     };
     const add = button('+ Add tree');
     add.dataset.addTree = '';
-    const status = document.createElement('span');
-    status.setAttribute('role', 'status');
-    const addRow = document.createElement('div');
-    addRow.className = 'kyzen-tree-actions';
-    addRow.append(add);
-    group.append(note, addRow, status);
-    const rows = Array.from({ length: TREE_SLOTS }, (_, type) => {
-      const item = document.createElement('details');
-      item.className = 'kyzen-biome-section';
-      item.dataset.treeSlot = String(type);
+    add.addEventListener('click', () => {
+      const name = this.settings.addTreeProfile();
+      if (name) this.refreshTreePanel(name);
+    });
+    panel.replaceChildren(note, add);
+    const fieldOrder: TreeField[] = ['HeightScale', 'CrownScale', 'Thickness', 'Branches', 'BranchStart', 'CrownTaper', 'BranchRise', 'Bend',
+      'Leaves', 'FoliageSize', 'FoliageStretch', 'FoliageColor', 'BarkColor', 'Seed', '', 'MinHeight', 'MaxHeight', 'FavorElevation'];
+    for (const profile of this.settings.treeProfiles()) {
+      const row = document.createElement('details');
+      row.className = 'kyzen-biome-section';
+      row.dataset.treeProfile = profile.name;
+      row.open = expanded.has(profile.name) || profile.name === focusName;
       const title = document.createElement('summary');
+      title.textContent = profile.name;
       const name = document.createElement('input');
-      name.maxLength = 40; name.dataset.treeName = '';
+      name.maxLength = 40; name.value = profile.name; name.dataset.treeName = '';
       name.addEventListener('change', () => {
-        this.settings.nameTree(biome, type, name.value);
-        this.syncSettings();
+        name.value = title.textContent = this.settings.nameTreeProfile(profile, name.value);
+        row.dataset.treeProfile = profile.name;
       });
       const nameRow = document.createElement('label');
       nameRow.className = 'kyzen-tree-actions';
       nameRow.append('Name', name);
-      const remove = button('− Remove tree');
-      remove.addEventListener('click', () => {
-        this.settings.set(key(type, 'Enabled'), 0);
-        item.open = false;
-        this.syncSettings();
-        add.focus();
+      const checklist = document.createElement('fieldset');
+      checklist.className = 'kyzen-biome-targets';
+      const legend = document.createElement('legend');
+      legend.textContent = 'Spawns in';
+      checklist.append(legend);
+      let focus: HTMLElement = name;
+      this.settings.biomes.forEach(({ active, label }, biome) => {
+        if (!active) return;
+        const item = document.createElement('label');
+        const check = document.createElement('input');
+        check.type = 'checkbox'; check.dataset.treeBiome = String(biome);
+        check.checked = profile.assignments.some(ref => ref.biome === biome);
+        check.disabled = !check.checked && !this.settings.hasTreeRoom(biome);
+        check.addEventListener('change', () => {
+          this.settings.assignTreeProfile(profile, biome, check.checked);
+          this.refreshTreePanel(profile.name, biome);
+        });
+        if (biome === focusBiome) focus = check;
+        item.append(check, check.disabled ? `${label} (full)` : label);
+        checklist.append(item);
       });
-      const copy = button('Copy tree…');
-      copy.setAttribute('aria-haspopup', 'dialog');
-      copy.addEventListener('click', () => this.openBiomeCopy(biome, this.settings.treeLabels[biome][type], status,
-        (selected) => selected.filter((target) => this.settings.copyTree(biome, target, type)).length,
-        'This adds an independent copy to each target without replacing its trees.',
-        (slot) => !this.settings.hasTreeRoom(slot)));
-      const actions = document.createElement('div');
-      actions.className = 'kyzen-tree-actions';
-      actions.append(copy, remove);
-      item.append(title, nameRow);
-      const controls = (['HeightScale', 'CrownScale', 'Thickness', 'Branches', 'BranchStart', 'CrownTaper', 'BranchRise', 'Bend',
-        'Leaves', 'FoliageSize', 'FoliageStretch', 'FoliageColor', 'BarkColor', 'Seed', '', 'MinHeight', 'MaxHeight', 'FavorElevation'] as const).map((field) => key(type, field));
-      for (const control of controls) {
-        const def = this.settings.defs.find(({ key }) => key === control);
-        if (def) item.append(this.buildControl(def));
-      }
+      row.append(title, nameRow, checklist);
+      const control = (field: TreeField) => {
+        const key = treeRuleKey(0, field);
+        const def = this.settings.defs.find(def => def.key === key)!;
+        const copy = { ...def, value: profile.values[field] };
+        const el = this.buildControl(copy, (value, persist) => { copy.value = this.settings.setTreeProfileField(profile, field, value, persist); });
+        el.dataset.treeField = field;
+        return el;
+      };
+      row.append(...fieldOrder.map(control));
       const relief = document.createElement('details');
       relief.className = 'kyzen-biome-section';
       relief.dataset.treeRelief = '';
       const reliefTitle = document.createElement('summary');
       reliefTitle.textContent = 'SSDM texture';
-      relief.append(reliefTitle);
-      for (const field of TREE_RELIEF_FIELDS) {
-        const def = this.settings.defs.find((control) => control.key === key(type, field));
-        if (def) relief.append(this.buildControl(def));
-      }
-      item.append(relief, actions);
-      group.append(item);
-      return { item, title, name, copy };
-    });
-    const sync = () => {
-      rows.forEach(({ item, title, name, copy }, type) => {
-        item.hidden = this.settings.get(key(type, 'Enabled')) <= 0;
-        name.value = this.settings.treeLabels[biome][type];
-        title.textContent = name.value;
-        copy.disabled = !this.settings.biomes.some((_, i) => i !== biome && this.settings.hasTreeRoom(i));
-        copy.title = copy.disabled ? 'No other biome has a free tree slot' : 'Add an independent copy to the target biome';
+      relief.append(reliefTitle, ...TREE_RELIEF_FIELDS.map(control));
+      const actions = document.createElement('div');
+      actions.className = 'kyzen-tree-actions';
+      const copy = button('Duplicate tree');
+      copy.dataset.duplicateTree = '';
+      copy.addEventListener('click', () => {
+        const newName = this.settings.addTreeProfile(profile);
+        if (newName) this.refreshTreePanel(newName);
       });
-      add.disabled = !this.settings.hasTreeRoom(biome);
-      add.title = add.disabled ? `Maximum of ${TREE_SLOTS} tree profiles per biome` : 'Create a new tree profile';
-    };
-    this.syncControls.set(`tree-types:${biome}`, sync);
-    sync();
-    add.addEventListener('click', () => {
-      const type = this.settings.addTree(biome);
-      if (type === null) return;
-      this.syncSettings();
-      rows[type].item.open = true;
-      rows[type].name.focus();
-    });
-    return group;
+      const remove = button('− Remove tree');
+      remove.dataset.removeTree = '';
+      remove.addEventListener('click', () => {
+        this.settings.removeTreeProfile(profile);
+        this.refreshTreePanel();
+        panel.querySelector<HTMLButtonElement>('[data-add-tree]')?.focus();
+      });
+      actions.append(copy, remove);
+      row.append(relief, actions);
+      panel.append(row);
+      if (profile.name === focusName) focus.focus();
+    }
   }
 
   private biomeCopyButton(source: number, label: string, controls: readonly SettingDef[], status: HTMLElement, text: string, includeTreeProfiles = false): HTMLButtonElement {
@@ -639,9 +657,10 @@ export class SettingsPanel {
     dialog.showModal();
   }
 
-  private buildControl(def: SettingDef): HTMLElement {
-    if (def.toggle) return this.buildSpecialInput(def, 'checkbox');
-    if (def.color) return this.buildSpecialInput(def, 'color');
+  private buildControl(def: SettingDef, localWrite?: ControlWrite): HTMLElement {
+    const write: ControlWrite = localWrite ?? ((value, persist) => this.settings.set(def.key, value, persist));
+    if (def.toggle) return this.buildSpecialInput(def, 'checkbox', write, !localWrite);
+    if (def.color) return this.buildSpecialInput(def, 'color', write, !localWrite);
     if (def.choices) {
       const row = document.createElement('label');
       row.className = 'kyzen-settings-row';
@@ -651,19 +670,16 @@ export class SettingsPanel {
       input.name = def.key;
       def.choices.forEach((choice, i) => input.add(new Option(choice, String(i))));
       const sync = () => { input.value = String(def.value); };
-      this.syncControls.set(def.key, sync);
+      if (!localWrite) this.syncControls.set(def.key, sync);
       sync();
-      input.addEventListener('change', () => {
-        this.settings.set(def.key, Number(input.value));
-        if (def.tab === 'Trees') this.syncSettings();
-      });
+      input.addEventListener('change', () => write(Number(input.value)));
       row.append(name, input);
       return row;
     }
-    return this.buildSlider(def);
+    return this.buildSlider(def, write, !localWrite);
   }
 
-  private buildSpecialInput(def: SettingDef, type: 'checkbox' | 'color'): HTMLElement {
+  private buildSpecialInput(def: SettingDef, type: 'checkbox' | 'color', write: ControlWrite, track: boolean): HTMLElement {
     const row = document.createElement('label');
     row.className = 'kyzen-settings-row';
     const name = document.createElement('span');
@@ -675,23 +691,23 @@ export class SettingsPanel {
       input.setAttribute('aria-haspopup', 'dialog');
       input.addEventListener('click', (event) => {
         event.preventDefault();
-        openColorEditor(input, def.label, (color) => { if (!def.commitOnly) this.settings.set(def.key, color, false); });
+        openColorEditor(input, def.label, (color) => { if (!def.commitOnly) write(color, false); });
       });
     }
     const sync = () => {
       if (type === 'checkbox') input.checked = def.value === 1;
       else input.value = `#${def.value.toString(16).padStart(6, '0')}`;
     };
-    this.syncControls.set(def.key, sync);
+    if (track) this.syncControls.set(def.key, sync);
     sync();
     input.addEventListener(type === 'color' ? 'input' : 'change', () => {
-      this.settings.set(def.key, type === 'checkbox' ? Number(input.checked) : Number.parseInt(input.value.slice(1), 16));
+      write(type === 'checkbox' ? Number(input.checked) : Number.parseInt(input.value.slice(1), 16));
     });
     row.append(name, input);
     return row;
   }
 
-  private buildSlider(def: SettingDef): HTMLElement {
+  private buildSlider(def: SettingDef, write: ControlWrite, track: boolean): HTMLElement {
     const { key, label } = def;
 
     const row = document.createElement('label');
@@ -728,7 +744,7 @@ export class SettingsPanel {
       }
       valueLabel.textContent = text;
     };
-    this.syncControls.set(key, sync);
+    if (track) this.syncControls.set(key, sync);
     sync();
     if (def.commitOnly) input.addEventListener('input', () => { valueLabel.textContent = input.valueAsNumber.toFixed(decimals); });
     input.addEventListener(def.commitOnly ? 'change' : 'input', () => {
@@ -738,7 +754,7 @@ export class SettingsPanel {
         const segment = Math.min(Math.floor(position), stops.length - 2);
         value = Number((stops[segment] + (stops[segment + 1] - stops[segment]) * (position - segment)).toFixed(decimals));
       }
-      this.settings.set(key, value);
+      write(value);
       sync();
     });
     row.appendChild(input);

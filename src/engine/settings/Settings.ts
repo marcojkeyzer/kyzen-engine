@@ -11,7 +11,14 @@ import { cleanTreeLabel, defaultTreeLabels, parseTreeLabels, LEAF_STYLES, STARTE
 
 export type SettingValue = number;
 
-export const SETTING_TABS = ['Terrain', 'Water', ...BIOME_TABS, 'Player', 'View'] as const;
+interface ParkedTree { name: string; values: Record<TreeField, number>; }
+const LOCAL_TREE_RULES = new Set<TreeField>(['', 'MinHeight', 'MaxHeight', 'FavorElevation']);
+export interface TreeProfile extends ParkedTree {
+  assignments: { biome: number; slot: number }[];
+  parked?: ParkedTree;
+}
+
+export const SETTING_TABS = ['Terrain', 'Water', 'Clouds', ...BIOME_TABS, 'Player', 'View'] as const;
 export type SettingTab = typeof SETTING_TABS[number];
 
 export interface SettingDef {
@@ -39,6 +46,7 @@ export class Settings {
   private readonly map = new Map<string, SettingDef>();
   private roster = defaultBiomeRoster();
   private labels = defaultTreeLabels(BIOMES.length);
+  private parkedTrees: ParkedTree[] = [];
   readonly onChange: () => void;
   revision = 0;
 
@@ -56,6 +64,7 @@ export class Settings {
       const parsed = raw ? JSON.parse(raw) : null;
       this.roster = parseBiomeRoster(parsed?.biomeRoster) ?? this.roster;
       this.labels = parseTreeLabels(parsed?.treeLabels, BIOMES.length) ?? this.labels;
+      this.parkedTrees = this.parseParkedTrees(parsed?.parkedTrees);
       const saved = this.parseSnapshot(parsed);
       if (saved) for (const [key, value] of Object.entries(saved)) this.setSilent(key, value);
     } catch {
@@ -65,6 +74,108 @@ export class Settings {
 
   get biomes(): readonly BiomeSlot[] { return this.roster; }
   get treeLabels(): readonly (readonly string[])[] { return this.labels; }
+  get unassignedTrees(): readonly ParkedTree[] { return this.parkedTrees; }
+
+  private parseParkedTrees(raw: unknown): ParkedTree[] {
+    if (!Array.isArray(raw)) return [];
+    return raw.slice(0, BIOMES.length * TREE_SLOTS).flatMap((entry) => {
+      if (!entry?.values || typeof entry.name !== 'string') return [];
+      const values = treeDefaults();
+      for (const field of TREE_RULE_FIELDS) {
+        const value = entry.values[field];
+        if (typeof value === 'number' && Number.isFinite(value)) values[field] = this.limitTreeField(field, value);
+      }
+      values.Enabled = 1;
+      return [{ name: cleanTreeLabel(entry.name, STARTER_TREE_COUNT), values }];
+    });
+  }
+
+  private limitTreeField(field: TreeField, value: number): number {
+    const def = this.map.get(treeRuleKey(0, field));
+    if (!def) return value;
+    return Math.max(def.min, Math.min(def.max, def.color || def.choices || (def.commitOnly && def.step === 1) ? Math.round(value) : value));
+  }
+
+  /** Legacy snapshots encode profiles in biome slots. Group identical trees
+   * across biomes without combining any independently customized profiles. */
+  treeProfiles(): TreeProfile[] {
+    const profiles: TreeProfile[] = [];
+    const groups = new Map<string, TreeProfile[]>();
+    this.roster.forEach(({ active }, biome) => {
+      if (!active) return;
+      for (let slot = 0; slot < TREE_SLOTS; ++slot) {
+        if (!this.treeValue(biome, slot, 'Enabled')) continue;
+        const name = this.labels[biome][slot];
+        const values = Object.fromEntries(TREE_RULE_FIELDS.map(field => [field, this.treeValue(biome, slot, field)])) as ParkedTree['values'];
+        const signature = JSON.stringify([name, ...TREE_RULE_FIELDS.filter(field => !LOCAL_TREE_RULES.has(field)).map(field => values[field])]);
+        const group = groups.get(signature) ?? [];
+        let profile = group.find(tree => !tree.assignments.some(ref => ref.biome === biome));
+        if (!profile) {
+          profile = { name, values, assignments: [] };
+          group.push(profile);
+          groups.set(signature, group);
+          profiles.push(profile);
+        }
+        profile.assignments.push({ biome, slot });
+      }
+    });
+    return [...profiles, ...this.parkedTrees.map(parked => ({ ...parked, assignments: [], parked }))];
+  }
+
+  addTreeProfile(source?: TreeProfile): string | null {
+    if (this.parkedTrees.length >= BIOMES.length * TREE_SLOTS) return null;
+    const names = new Set(this.treeProfiles().map(tree => tree.name));
+    const base = source ? `${source.name.slice(0, 29)} copy` : 'New tree';
+    let name = base;
+    for (let n = 2; names.has(name); ++n) name = `${base} ${n}`;
+    const values = source ? { ...source.values } : { ...treeDefaults(), '': 15 };
+    this.parkedTrees.push({ name, values });
+    this.save();
+    return name;
+  }
+
+  nameTreeProfile(profile: TreeProfile, raw: string): string {
+    const others = this.treeProfiles().filter(other => !(profile.parked ? other.parked === profile.parked :
+      profile.assignments.some(ref => other.assignments.some(next => ref.biome === next.biome && ref.slot === next.slot))));
+    const base = cleanTreeLabel(raw, STARTER_TREE_COUNT);
+    let name = base;
+    for (let n = 2; others.some(other => other.name === name); ++n) name = `${base.slice(0, 34)} ${n}`;
+    profile.name = name;
+    if (profile.parked) profile.parked.name = name;
+    for (const { biome, slot } of profile.assignments) this.labels[biome][slot] = name;
+    this.save();
+    return name;
+  }
+
+  setTreeProfileField(profile: TreeProfile, field: TreeField, raw: number, persist = true): number {
+    const value = this.limitTreeField(field, raw);
+    profile.values[field] = value;
+    for (const { biome, slot } of profile.assignments) this.setSilent(biomeSettingKey(biome, treeRuleKey(slot, field)), value);
+    this.revision++;
+    this.onChange();
+    if (persist) this.save();
+    return value;
+  }
+
+  assignTreeProfile(profile: TreeProfile, biome: number, enabled: boolean): boolean {
+    const existing = profile.assignments.find(ref => ref.biome === biome);
+    if (enabled) {
+      if (existing) return true;
+      const slot = this.freeTreeSlot(biome, profile.assignments[0]?.slot);
+      if (slot < 0) return false;
+      if (profile.parked) this.parkedTrees = this.parkedTrees.filter(tree => tree !== profile.parked);
+      this.writeTree(biome, slot, profile.name, field => field === 'Enabled' ? 1 : profile.values[field]);
+    } else if (existing) {
+      if (profile.assignments.length === 1) this.parkedTrees.push({ name: profile.name, values: { ...profile.values } });
+      this.set(biomeSettingKey(biome, treeRuleKey(existing.slot, 'Enabled')), 0);
+    }
+    return true;
+  }
+
+  removeTreeProfile(profile: TreeProfile): void {
+    if (profile.parked) this.parkedTrees = this.parkedTrees.filter(tree => tree !== profile.parked);
+    this.apply(Object.fromEntries(profile.assignments.map(({ biome, slot }) => [biomeSettingKey(biome, treeRuleKey(slot, 'Enabled')), 0])));
+  }
 
   nameTree(biome: number, type: number, name: string): void {
     if (!this.roster[biome]?.active || !this.treeValue(biome, type, 'Enabled')) return;
@@ -134,7 +245,7 @@ export class Settings {
     if (!source?.active || !this.canAddBiome) return null;
     let slot = this.roster.findIndex(({ active }, i) => i >= BIOME_CLIMATE_COUNT && !active);
     if (slot < 0) slot = this.roster.findIndex(({ active }) => !active);
-    const labels = new Set(['terrain', 'player', 'view', ...this.roster.filter(({ active }) => active).map(({ label }) => label.toLowerCase())]);
+    const labels = new Set(['terrain', 'water', 'clouds', 'trees', 'player', 'view', ...this.roster.filter(({ active }) => active).map(({ label }) => label.toLowerCase())]);
     let label = cleanBiomeLabel(name);
     if (!label) {
       let n = 1;
@@ -156,6 +267,9 @@ export class Settings {
 
   removeBiome(slot: number): boolean {
     if (!this.canRemoveBiome || !this.roster[slot]?.active) return false;
+    for (const tree of this.treeProfiles()) if (tree.assignments.length === 1 && tree.assignments[0].biome === slot) {
+      this.parkedTrees.push({ name: tree.name, values: { ...tree.values } });
+    }
     this.roster[slot] = { ...this.roster[slot], active: false };
     this.apply({});
     return true;
@@ -275,7 +389,7 @@ export class Settings {
 
   private save(): void {
     try {
-      localStorage.setItem(Settings.STORAGE_KEY, JSON.stringify({ ...this.snapshot(), biomeRoster: this.roster, treeLabels: this.labels }));
+      localStorage.setItem(Settings.STORAGE_KEY, JSON.stringify({ ...this.snapshot(), biomeRoster: this.roster, treeLabels: this.labels, parkedTrees: this.parkedTrees }));
     } catch {
       /* storage may be unavailable */
     }
@@ -296,9 +410,10 @@ export class Settings {
   }
 
   /** Apply a group of values with one notification and persistence write. */
-  apply(values: Readonly<Record<string, SettingValue>>, roster?: unknown, treeLabels?: unknown): void {
+  apply(values: Readonly<Record<string, SettingValue>>, roster?: unknown, treeLabels?: unknown, parkedTrees?: unknown): void {
     this.roster = parseBiomeRoster(roster) ?? this.roster;
     this.labels = parseTreeLabels(treeLabels, BIOMES.length) ?? this.labels;
+    if (parkedTrees !== undefined) this.parkedTrees = this.parseParkedTrees(parkedTrees);
     for (const [key, value] of Object.entries(values)) this.setSilent(key, value);
     this.revision++;
     this.onChange();
@@ -365,8 +480,22 @@ const baseSettings = (): SettingDef[] => [
   { key: 'waterInlandColor', tab: 'Water', label: 'River & lake tint', min: 0, max: 0xffffff, step: 1, color: true, value: 0x375e55 },
   { key: 'waterClarity', tab: 'Water', label: 'Clarity', min: 0, max: 1, step: 0.01, value: 0.67 },
   { key: 'waterWaves', tab: 'Water', label: 'Wave strength', min: 0, max: 2, step: 0.02, value: 0.68 },
+  { key: 'waterWaveRelief', tab: 'Water', label: 'Wave displacement (m)', min: 0, max: 20, step: 0.025, sliderStops: [1, 5], value: 0.24 },
+  { key: 'waterWakeStrength', tab: 'Water', label: 'Player ripples (%)', min: 0, max: 200, step: 5, value: 100 },
   { key: 'waterFlow', tab: 'Water', label: 'Flow speed (m/s)', min: 0, max: 6, step: 0.1, value: 1.6 },
   { key: 'waterFoam', tab: 'Water', label: 'Shore foam', min: 0, max: 1, step: 0.02, value: 0.52 },
+  { key: 'waterSsr', tab: 'Water', label: 'Screen-space reflections', min: 0, max: 1, step: 1, toggle: true, value: 1 },
+  { key: 'waterSsrStrength', tab: 'Water', label: 'Reflection strength (%)', min: 0, max: 100, step: 1, value: 85 },
+  { key: 'waterSsrReach', tab: 'Water', label: 'Reflection reach (m)', min: 20, max: 50000, step: 10, sliderStops: [1500, 10000], value: 480 },
+  { key: 'waterSsrSteps', tab: 'Water', label: 'Reflection steps', min: 6, max: 40, step: 1, value: 18 },
+  { key: 'cloudsEnabled', tab: 'Clouds', label: 'Volumetric clouds', min: 0, max: 1, step: 1, toggle: true, value: 1 },
+  { key: 'cloudCoverage', tab: 'Clouds', label: 'Coverage', min: 0, max: 1, step: 0.01, value: 0.52 },
+  { key: 'cloudDensity', tab: 'Clouds', label: 'Density', min: 0, max: 2, step: 0.02, value: 0.94 },
+  { key: 'cloudBase', tab: 'Clouds', label: 'Cloud base (m)', min: 500, max: 6000, step: 25, value: 1675 },
+  { key: 'cloudThickness', tab: 'Clouds', label: 'Thickness (m)', min: 180, max: 3600, step: 20, value: 880 },
+  { key: 'cloudScale', tab: 'Clouds', label: 'Blob size (m)', min: 400, max: 4800, step: 50, value: 1550 },
+  { key: 'cloudWindInfluence', tab: 'Clouds', label: 'Wind influence (%)', min: 0, max: 400, step: 5, value: 100 },
+  { key: 'cloudSteps', tab: 'Clouds', label: 'Volume steps', min: 8, max: 30, step: 1, value: 16 },
   { key: 'alpineRock', tab: 'Terrain', label: 'Force bare rock at high altitude', min: 0, max: 1, step: 1, toggle: true, value: 0 },
   { key: 'forestEnabled', tab: 'Terrain', label: 'Forest', min: 0, max: 1, step: 1, toggle: true, value: 0 },
   { key: 'forestDetailDistance', tab: 'Terrain', label: 'Individual tree reach (m)', min: 800, max: 3500, step: 50, value: 1800 },

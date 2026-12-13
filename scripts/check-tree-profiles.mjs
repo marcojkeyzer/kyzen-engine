@@ -6,6 +6,7 @@ export async function checkTreeProfiles(page) {
     const { settings } = terrain;
     const original = settings.snapshot(), roster = settings.biomes.map((slot) => ({ ...slot }));
     const labels = settings.treeLabels.map((row) => [...row]);
+    const unassigned = settings.unassignedTrees;
     const pose = cam.getPose();
     const frame = () => { terrain.update(renderer.camera); renderer.render(); };
     const checkSizeLod = () => {
@@ -232,18 +233,23 @@ export async function checkTreeProfiles(page) {
       settings.set('sunShadows', 0, false);
       frame();
       const { sizeBasedLod = false, cleanHandoff = false, treeSsdm = false, leafTexture = false, barkTexture = false, anchoredTextures = false, distantTreeMaterial = false, cleanSilhouette = false, texturedImpostor = false, noSubpixelSpecks = false } = checkSizeLod() || {};
-      const group = document.querySelector('[data-add-tree]').parentElement.parentElement;
+      document.querySelector('[data-settings-tab="Trees"]').click();
+      const group = document.querySelector('#kyzen-panel-trees');
       group.querySelector('[data-add-tree]').click();
-      const tree = [...group.querySelectorAll('[data-tree-slot]')].find((row) => row.open && !row.hidden);
-      const slot = Number(tree.dataset.treeSlot);
-      const setControl = (field, value) => {
-        const input = tree.querySelector(`[name$="${field}"]`);
-        input.value = String(value);
-        input.dispatchEvent(new Event(field.endsWith('Scale') ? 'input' : 'change'));
-      };
+      let tree = group.querySelector('[data-tree-profile][open]');
       const name = tree.querySelector('[data-tree-name]');
       name.value = 'Bent fan oak';
       name.dispatchEvent(new Event('change'));
+      const row = (name = 'Bent fan oak') => group.querySelector(`[data-tree-profile="${name}"]`);
+      const assign = (biome, name) => row(name).querySelector(`[data-tree-biome="${biome}"]`).click();
+      assign(0);
+      tree = row();
+      const slot = settings.treeLabels[0].indexOf('Bent fan oak');
+      const setControl = (field, value, name) => {
+        const input = row(name).querySelector(`[data-tree-field="${field}"] input, [data-tree-field="${field}"] select`);
+        input.value = String(value);
+        input.dispatchEvent(new Event(field.endsWith('Scale') ? 'input' : 'change'));
+      };
       const sizes = forest.uniforms.uTreeSize.value;
       const slotCount = sizes.length / settings.biomes.length;
       const layer = (tag) => sizes[tag].z;
@@ -269,10 +275,7 @@ export async function checkTreeProfiles(page) {
       frame();
       const reliefIsLive = forest.atlas === atlasBeforeRelief && forest.reliefUniforms.uTreeRelief.value[slot].x === 0.38;
       const previousTarget = settings.treeShape(1, 0);
-      tree.querySelector('button[aria-haspopup="dialog"]').click();
-      const dialog = document.querySelector('dialog[data-biome-copy][open]');
-      dialog.querySelector('[data-copy-target-biome="1"]').click();
-      dialog.querySelector('button[type="submit"]').click();
+      assign(1);
       frame();
       const copySlot = settings.treeLabels[1].indexOf('Bent fan oak');
       const copyShape = settings.treeShape(1, copySlot);
@@ -282,21 +285,32 @@ export async function checkTreeProfiles(page) {
         JSON.stringify(settings.treeShape(1, 0)) === JSON.stringify(previousTarget);
       const saved = JSON.parse(localStorage.getItem('kyzen.engine.settings.v1'));
       const persisted = saved.treeLabels[1][copySlot] === 'Bent fan oak' && saved['steppe.treeCustom1Branches'] === 11 && saved['steppe.treeCustom1LeafRelief'] === 0.38;
-      tree.querySelector('.kyzen-tree-actions:last-child button:last-child').click();
-      frame();
-      const independent = !settings.treeValue(0, slot, 'Enabled') && settings.treeValue(1, copySlot, 'Enabled') === 1 && tree.hidden;
-      const noInlineBiomeSelector = !tree.querySelector('select[aria-label*="biome"]');
+      row().querySelector('[data-duplicate-tree]').click();
+      const copyName = 'Bent fan oak copy';
+      assign(1, copyName);
+      const duplicate = settings.treeLabels[1].indexOf(copyName);
+      setControl('Branches', 8, copyName);
+      setControl('HeightScale', 1.7);
+      const linked = settings.treeShape(0, slot).branches === 11 && settings.treeShape(1, copySlot).branches === 11 &&
+        settings.treeValue(0, slot, 'HeightScale') === 1.7 && settings.treeValue(1, copySlot, 'HeightScale') === 1.7 &&
+        settings.treeValue(1, duplicate, 'HeightScale') === 1.5 && row().querySelectorAll('[data-tree-biome]:checked').length === 2;
+      assign(0);
+      const independent = !settings.treeValue(0, slot, 'Enabled') && settings.treeValue(1, copySlot, 'Enabled') === 1 &&
+        settings.treeShape(1, duplicate).branches === 8 && settings.treeShape(1, copySlot).branches === 11;
+      assign(1);
+      const parked = JSON.parse(localStorage.getItem('kyzen.engine.settings.v1')).parkedTrees.some(({ name }) => name === 'Bent fan oak');
+      const noInlineBiomeSelector = !document.querySelector('[data-biome-section] [data-tree-biome]');
       const migrated = settings.parseSnapshot({ treeCustom1Template: 1, treeCustom1HeightScale: 1.5, treeCustom1Leaves: 0 });
       const noTemplates = !tree.querySelector('[name$="Template"]') && !group.querySelector('select[aria-label*="template"]') &&
         migrated.treeCustom1HeightScale === 1.5 * 1.18 && migrated.treeCustom1Leaves === 3 && migrated.treeCustom1CrownTaper === 0.88;
-      return { rebaked, dimensions, copied, sharedBake, persisted, independent, noInlineBiomeSelector, noTemplates, sizeBasedLod, cleanHandoff, treeSsdm, leafTexture, barkTexture, anchoredTextures, distantTreeMaterial, cleanSilhouette, texturedImpostor, noSubpixelSpecks, reliefIsLive };
+      return { rebaked, dimensions, copied, sharedBake, persisted, independent, linked, parked, noInlineBiomeSelector, noTemplates, sizeBasedLod, cleanHandoff, treeSsdm, leafTexture, barkTexture, anchoredTextures, distantTreeMaterial, cleanSilhouette, texturedImpostor, noSubpixelSpecks, reliefIsLive };
     } finally {
-      settings.apply(original, roster, labels);
+      settings.apply(original, roster, labels, unassigned);
       cam.setPose(pose);
       frame();
     }
   });
   assert.deepEqual(result, { rebaked: true, dimensions: [1.5, 1.25], copied: true, sharedBake: true,
-    persisted: true, independent: true, noInlineBiomeSelector: true, noTemplates: true, sizeBasedLod: true, cleanHandoff: true, treeSsdm: true, leafTexture: true, barkTexture: true, anchoredTextures: true, distantTreeMaterial: true, cleanSilhouette: true, texturedImpostor: true, noSubpixelSpecks: true, reliefIsLive: true });
+    persisted: true, independent: true, linked: true, parked: true, noInlineBiomeSelector: true, noTemplates: true, sizeBasedLod: true, cleanHandoff: true, treeSsdm: true, leafTexture: true, barkTexture: true, anchoredTextures: true, distantTreeMaterial: true, cleanSilhouette: true, texturedImpostor: true, noSubpixelSpecks: true, reliefIsLive: true });
   return JSON.stringify(result);
 }

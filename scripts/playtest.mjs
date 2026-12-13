@@ -18,6 +18,7 @@ import { checkForest } from './check-forest.mjs';
 import { checkTreeProfiles } from './check-tree-profiles.mjs';
 import { checkRenderBudget } from './check-render-budget.mjs';
 import { checkWater } from './check-water.mjs';
+import { checkWaterAtmosphere } from './check-water-atmosphere.mjs';
 
 const PORT = 4173;
 
@@ -328,6 +329,7 @@ async function run() {
   logs.push(`Tree profile generation, copying, and removal: ${await checkTreeProfiles(page)}`);
   logs.push(`Horizon proxy, relief range, and render scale: ${await checkRenderBudget(page)}`);
   logs.push(`Ocean, river, lake, and sand generation: ${await checkWater(page)}`);
+  logs.push(`Water reflections, displacement, wakes, and wind-driven clouds: ${await checkWaterAtmosphere(page)}`);
 
   const activeTab = () => page.$eval('[role=tab][aria-selected=true]', (tab) => tab.textContent);
   assert.equal(await activeTab(), 'Terrain');
@@ -335,8 +337,10 @@ async function run() {
   await page.keyboard.press('End');
   assert.equal(await page.evaluate(() => window.__kyzen.terrain.settings.get('biomeScale')), 32000);
   await page.focus('[data-settings-tab=Terrain]');
-  await page.keyboard.press('ArrowRight');
-  assert.equal(await activeTab(), 'Meadow');
+  for (const tab of ['Water', 'Clouds', 'Trees', 'Meadow']) {
+    await page.keyboard.press('ArrowRight');
+    assert.equal(await activeTab(), tab);
+  }
   assert.ok(await page.$('[role=tabpanel]:not([hidden]) input[name="grassStiffness"]'));
   for (const [label, prefix] of [['Grass', 'grass'], ['Snow', 'snow'], ['Dirt', 'dirt']]) {
     const section = `[role=tabpanel]:not([hidden]) [data-biome-section="${label}"]`;

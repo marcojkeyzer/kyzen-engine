@@ -8,6 +8,8 @@ import { SunLighting } from './SunLighting';
 import type { Forest } from './Forest';
 import { ViewWindPass } from '../ViewWindPass';
 import { FrameBudget, GpuFrameTimer } from './FrameBudget';
+import { OpaqueReflectionSource } from './OpaqueReflectionSource';
+import { CloudLayer } from './CloudLayer';
 
 /**
  * Three.js-backed renderer (WebGL2 today; Three supports a WebGPU backend
@@ -35,6 +37,8 @@ export class ThreeRenderer implements Renderer {
   private readonly viewport = new THREE.Vector2(1, 1);
   private readonly budget = new FrameBudget();
   private readonly gpuTimer: GpuFrameTimer;
+  private reflections?: OpaqueReflectionSource;
+  private readonly clouds: CloudLayer;
   private appliedScale = 1;
   private scaleLimit = 1;
   private adaptive = false;
@@ -64,6 +68,8 @@ export class ThreeRenderer implements Renderer {
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0xbcd2e6); // clear color behind the sky pass
     this.atmosphere = new Atmosphere(settings);
+    this.clouds = new CloudLayer(settings);
+    terrain?.water.setClouds(this.clouds);
     if (terrain) this.sunlight = new SunLighting(settings, terrain);
     this.viewWind = foliage?.viewWind ?? new ViewWindPass(settings);
     this.scene.add(this.atmosphere.sky);
@@ -102,7 +108,8 @@ export class ThreeRenderer implements Renderer {
     return terrain.sampleGround(this.renderer, this.camera, x, z, radius);
   }
 
-  updatePlayer(eye: THREE.Vector3, eyeHeight: number, radius: number, height: number, thirdPerson: boolean, debug: boolean): void {
+  updatePlayer(eye: THREE.Vector3, eyeHeight: number, radius: number, height: number, thirdPerson: boolean, debug: boolean, grounded = false): void {
+    this.terrain?.water.trackPlayer(eye, eyeHeight, grounded, this.elapsed);
     this.player.visible = thirdPerson || debug;
     this.capsule.visible = thirdPerson;
     this.capsuleDebug.visible = debug;
@@ -121,6 +128,7 @@ export class ThreeRenderer implements Renderer {
     this.windDelta = delta;
     this.elapsed = elapsed;
     this.atmosphere.update(elapsed);
+    this.clouds.update(delta);
   }
 
   /** @inheritdoc */
@@ -157,11 +165,21 @@ export class ThreeRenderer implements Renderer {
     this.forest?.prepare(this.camera, this.viewport.y, this.drawSize.y, atmosphereTime);
     this.forest?.update(this.renderer, this.camera);
     this.sunlight?.update(this.renderer, this.camera, this.forest);
+    const water = this.terrain?.water;
+    const reflectWater = water?.needsReflection;
+    this.clouds.update();
+    const opaque = reflectWater || this.clouds.enabled
+      ? (this.reflections ??= new OpaqueReflectionSource()).acquire(this.drawSize.x, this.drawSize.y)
+      : undefined;
+    if (!opaque) this.reflections?.release();
+    if (!this.clouds.enabled) this.clouds.release();
     let split = false;
     if (this.foliage) {
-      split = this.foliage.renderToScreen(this.renderer, this.scene, this.camera, this.windDelta, this.forest, this.terrain);
+      split = this.foliage.renderToScreen(this.renderer, this.scene, this.camera, this.windDelta, this.forest, this.terrain, opaque);
+      if (opaque) this.renderer.setRenderTarget(opaque);
     } else {
       this.viewWind.update(this.renderer, this.camera, this.windDelta);
+      if (opaque) this.renderer.setRenderTarget(opaque);
       this.renderer.render(this.scene, this.camera);
     }
     this.windDelta = 0;
@@ -175,7 +193,9 @@ export class ThreeRenderer implements Renderer {
       try { this.renderer.render(this.player, this.camera); }
       finally { this.renderer.autoClear = autoClear; }
     }
-    this.terrain?.water.render(this.renderer, this.camera, atmosphereTime);
+    if (opaque) this.reflections!.present(this.renderer, this.camera, opaque);
+    water?.render(this.renderer, this.camera, this.elapsed, reflectWater ? opaque : undefined);
+    if (opaque) this.clouds.render(this.renderer, this.camera, opaque);
     this.sunlight?.renderShafts(this.renderer, this.camera);
     this.atmosphere.renderParticles(this.renderer, this.camera, this.drawSize.y, this.viewWind.texture);
   }
@@ -196,6 +216,8 @@ export class ThreeRenderer implements Renderer {
     if (this.frameFence) this.gl.deleteSync(this.frameFence);
     this.frameFence = null;
     this.gpuTimer.dispose();
+    this.reflections?.dispose();
+    this.clouds.dispose();
     if (this.foliage) this.foliage.dispose();
     else this.viewWind.dispose();
     this.forest?.dispose();
