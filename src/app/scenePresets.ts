@@ -160,6 +160,17 @@ const SCENE_OVERRIDES: readonly ScenePreset[] = [
     settings: JUNGLE_SETTINGS,
   },
   {
+    id: 'waterways',
+    label: 'Waterways',
+    view: { position: [6480, 1130, 2680], target: [2930, 35, 4190], speed: 115 },
+    settings: {
+      terrainSeed: 3, waterEnabled: 1, waterRiverWidth: 190, waterLakeRadius: 510,
+      terrainRange: 0.5, terrainHorizonDistance: 18, mountainHeight: 335, mountainDensity: 0.59,
+      forestEnabled: 1, forestDensity: 0.62, fogDensity: 0.000095, horizonHaze: 70,
+      sunAzimuth: 299, sunElevation: 35,
+    },
+  },
+  {
     id: 'mountain-overlook',
     label: 'Mountain overlook',
     view: { position: [-215, 145, 255], target: [0, 110, -470], speed: 32 },

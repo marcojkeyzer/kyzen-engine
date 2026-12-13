@@ -175,6 +175,7 @@ export class ThreeRenderer implements Renderer {
       try { this.renderer.render(this.player, this.camera); }
       finally { this.renderer.autoClear = autoClear; }
     }
+    this.terrain?.water.render(this.renderer, this.camera, atmosphereTime);
     this.sunlight?.renderShafts(this.renderer, this.camera);
     this.atmosphere.renderParticles(this.renderer, this.camera, this.drawSize.y, this.viewWind.texture);
   }

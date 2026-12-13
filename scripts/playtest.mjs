@@ -17,6 +17,7 @@ import { checkLargeWorldSsdm, checkSsdm, checkTerrainTiling } from './check-ssdm
 import { checkForest } from './check-forest.mjs';
 import { checkTreeProfiles } from './check-tree-profiles.mjs';
 import { checkRenderBudget } from './check-render-budget.mjs';
+import { checkWater } from './check-water.mjs';
 
 const PORT = 4173;
 
@@ -326,6 +327,7 @@ async function run() {
   logs.push(`Forest streaming, high-altitude biomes, and sun shadows: ${await checkForest(page)}`);
   logs.push(`Tree profile generation, copying, and removal: ${await checkTreeProfiles(page)}`);
   logs.push(`Horizon proxy, relief range, and render scale: ${await checkRenderBudget(page)}`);
+  logs.push(`Ocean, river, lake, and sand generation: ${await checkWater(page)}`);
 
   const activeTab = () => page.$eval('[role=tab][aria-selected=true]', (tab) => tab.textContent);
   assert.equal(await activeTab(), 'Terrain');

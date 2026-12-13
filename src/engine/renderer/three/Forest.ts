@@ -511,6 +511,7 @@ export class Forest {
     const profiles = ['uForestProfiles', 'uBiomeSnow', 'uBiomeSurface', 'uTreeRules'].flatMap((key) =>
       u[key].value.flatMap((profile: THREE.Vector2 | THREE.Vector3 | THREE.Vector4) => profile.toArray()));
     const key = [elevationKey(u), u.uHorizonTerrain.value, u.uAlpineRock.value, u.uBiomeScale.value, u.uFallbackBiome.value,
+      ...(u.uWaterLayout.value.x > 0 ? u.uSandWidths.value.toArray() : []),
       ...u.uBiomeClimateMasks.value, ...u.uForestFloor.value, ...profiles].join(':');
     this.cacheDirty ||= key !== this.plantingKey;
     this.plantingKey = key;

@@ -10,6 +10,9 @@ import { BIOMES, biomeSettingKey } from '../settings/Biomes';
 import { BIOME_GLSL, biomeUniforms, updateBiomeUniforms } from './BiomeField';
 import { MOUNTAIN_FIELD_GLSL } from './MountainField';
 import { GroundProbe } from './GroundProbe';
+import { updateWaterUniforms, WATER_FIELD_GLSL, waterElevationKeys, waterUniforms } from './WaterField';
+import { WaterSurface } from './WaterSurface';
+import { SAND_RELIEF_GLSL, sandReliefProfile } from '../renderer/ssdm/SandRelief';
 import { CANOPY_FIELD_GLSL, FOREST_FIELD_GLSL, GROVE_PATCH_SPAN, GROVE_VARIANTS, TREE_HEIGHT_GROVE, TREE_HEIGHT_RANDOM, TREE_MIN_HEIGHT, forestUniforms, updateForestUniforms } from './ForestField';
 import { RELIEF_APPEARANCE_GLSL, TERRAIN_RELIEF_IMPOSTOR_GLSL } from '../renderer/ssdm/ReliefAppearance';
 
@@ -30,7 +33,7 @@ import { RELIEF_APPEARANCE_GLSL, TERRAIN_RELIEF_IMPOSTOR_GLSL } from '../rendere
 export const TERRAIN_RADIUS = 8192;
 
 const ELEVATION_UNIFORMS = ['uAmplitude', 'uFeatureScale', 'uDetailAmount', 'uSeedOffset', 'uMountainHeight',
-  'uMountainScale', 'uMountainDensity', 'uRidgeSharpness', 'uTerrainWarp', 'uValleyDepth', 'uCragStrength'] as const;
+  'uMountainScale', 'uMountainDensity', 'uRidgeSharpness', 'uTerrainWarp', 'uValleyDepth', 'uCragStrength', ...waterElevationKeys] as const;
 
 /** Changes to lighting or UI must not invalidate cached terrain geometry. */
 export function elevationKey(uniforms: Readonly<Record<string, THREE.IUniform>>): string {
@@ -51,8 +54,9 @@ export const HORIZON_STITCH_FACTOR = HORIZON_LOD.spacing / 64;
 const horizonRange = (range: number, km: number) => Math.max(km * 1000, TERRAIN_RADIUS * range + 4096);
 export const terrainFogRange = (range: number, proxy: boolean, km = 10) => proxy ? horizonRange(range, km) : TERRAIN_RADIUS * range;
 
-/** The forest horizon needs ground under it, even when the standalone terrain proxy is off. */
-export const usesTerrainProxy = (settings: Settings) => settings.get('forestEnabled') > 0 || settings.get('terrainHorizonProxy') > 0;
+/** Forest and waterways need ground beyond the detailed rings. */
+export const usesTerrainProxy = (settings: Settings) => settings.get('forestEnabled') > 0 || settings.get('terrainHorizonProxy') > 0 ||
+  (settings.get('waterEnabled') > 0 && (settings.get('waterOcean') + settings.get('waterRivers') + settings.get('waterLakes') > 0));
 
 export function terrainReliefRange(settings: Settings, layerEnd?: number): number {
   const range = settings.get('ssdmRange', 700);
@@ -106,14 +110,20 @@ export const TERRAIN_FIELD_GLSL = /* glsl */ `
 
   ${NOISE_GLSL}
   ${MOUNTAIN_FIELD_GLSL}
+  ${WATER_FIELD_GLSL}
 
   float elevation(vec2 xz){
+    vec4 water = vec4(1e6);
+    if (uWaterLayout.x > 0.0) {
+      water = waterField(xz);
+      if (uWaterTypes.x > 0.0 && water.x <= 0.0) return carveWater(water, 0.0);
+    }
     float y = height(xz + uSeedOffset) * uAmplitude;
     if (uMountainHeight > 0.0) {
       vec3 mountain = mountainProfile(xz);
       if (mountain.x > 0.0) y += uMountainHeight * mountain.x * mountainCrags(xz).x;
     }
-    return y;
+    return uWaterLayout.x > 0.0 ? carveWater(water, y) : y;
   }
 `;
 
@@ -122,12 +132,13 @@ export const TERRAIN_MATERIAL_GLSL = /* glsl */ `
   uniform vec2 uBiomeSurface[${BIOMES.length}]; // stone slope cosine, dirt exposure
   uniform bool uAlpineRock;
 
-  const int MATERIAL_GRASS = 0, MATERIAL_SNOW = 1, MATERIAL_ROCK = 2, MATERIAL_DIRT = 3;
+  const int MATERIAL_GRASS = 0, MATERIAL_SNOW = 1, MATERIAL_ROCK = 2, MATERIAL_DIRT = 3, MATERIAL_SAND = 4;
 
   vec3 terrainNormal(vec2 gradient){ return normalize(vec3(-gradient.x, 1.0, -gradient.y)); }
 
   // World-space thresholds give irregular but hard material boundaries.
-  int terrainMaterial(vec2 xz, float slope, float biomeY, float alpine, float grassAmount, int biome){
+  int terrainMaterialAtShore(vec2 xz, float slope, float biomeY, float alpine, float grassAmount, int biome, vec3 shore){
+    if (shore.x < 150.0 && sandyBank(shore, noise(xz * 0.043))) return MATERIAL_SAND;
     vec4 snow = uBiomeSnow[biome];
     vec2 surface = uBiomeSurface[biome];
     float breakup = noise(xz * 0.12 + vec2(11.0, 73.0));
@@ -143,6 +154,14 @@ export const TERRAIN_MATERIAL_GLSL = /* glsl */ `
     float soilNoise = noise(xz * 0.30 + vec2(42.0, 19.0));
     bool exposed = surface.y >= 1.0 || soilNoise > mix(1.0, 0.0, surface.y);
     return !exposed && patchNoise > mix(1.0, -0.12, grassAmount) ? MATERIAL_GRASS : MATERIAL_DIRT;
+  }
+
+  vec3 terrainShore(vec2 p){
+    return uWaterLayout.x > 0.0 ? shoreSurface(waterField(p)) : vec3(1e6, 0.0, 0.0);
+  }
+
+  int terrainMaterial(vec2 xz, float slope, float biomeY, float alpine, float grassAmount, int biome){
+    return terrainMaterialAtShore(xz, slope, biomeY, alpine, grassAmount, biome, terrainShore(xz - uSeedOffset));
   }
 `;
 
@@ -164,7 +183,8 @@ export const PLANTING_SURFACE_GLSL = /* glsl */ `
         alpine = smoothstep(175.0, 350.0, mountain.x);
       }
     }
-    return vec3(terrainNormal(field.yz).y, field.x, alpine);
+    vec4 water = uWaterLayout.x > 0.0 ? waterField(worldXZ) : vec4(1e6);
+    return vec3(terrainNormal(field.yz).y, uWaterLayout.x > 0.0 ? carveWater(water, field.x) : field.x, alpine);
   }
 `;
 
@@ -283,6 +303,7 @@ const FRAGMENT_GLSL = /* glsl */ `
   ${SURFACE_DETAIL_GLSL}
   ${SURFACE_GRAIN_GLSL}
   ${RELIEF_APPEARANCE_GLSL}
+  ${SAND_RELIEF_GLSL}
   ${TERRAIN_RELIEF_IMPOSTOR_GLSL}
   ${DISTANCE_LAYER_GLSL}
 
@@ -328,9 +349,19 @@ const FRAGMENT_GLSL = /* glsl */ `
     vec3 ray = vTile - uTileEye;
     vec2 detailXZ = surfaceDetailXZ(ray.xz);
     vec2 sx = dFdx(vTile.xz), sy = dFdy(vTile.xz);
+    vec3 bedNormal = uWaterLayout.x > 0.0 ? cross(dFdy(vTile), dFdx(vTile)) : vec3(0.0, 1.0, 0.0);
     float footprint = max(length(sx), length(sy));
 
     if (skipTerrainLayer(1.0 / gl_FragCoord.w)) discard;
+    vec3 shore = terrainShore(worldXZ);
+    if (shore.y > 0.99 && shore.x < -150.0 && cameraPosition.y > uWaterLayout.y + 0.5) {
+      // Deep sea is covered by the opaque water pass: keep terrain depth,
+      // but skip mountain normals, biomes, forest shadows and SSDM there.
+      #include <logdepthbuf_fragment>
+      outColor = linearToOutputTexel(vec4(uBeachSand * 0.24, 1.0));
+      outMasks = outBiome = vec4(0.0);
+      return;
+    }
 
     // Lighting samples the continuous height field, not the rasterized face.
     // Drop unresolved octaves from its normal, but keep biome slope based on
@@ -387,11 +418,17 @@ const FRAGMENT_GLSL = /* glsl */ `
     int biome = overlappingBiome(zone, worldXZ);
     vec3 grass = uBiomeGrass[biome];
     float terrainUp = terrainNormal(biomeGradient).y;
-    int material = terrainMaterial(xz, terrainUp, elevationForBiome, alpine, grass.x, biome);
+    int material = terrainMaterialAtShore(xz, terrainUp, elevationForBiome, alpine, grass.x, biome, shore);
     vec3 n = terrainNormal(gradient);
     vec3 base;
     vec4 materialMask;
-    if (material == MATERIAL_SNOW) {
+    if (material == MATERIAL_SAND) {
+      float grain = 0.66 * textureBand(detailXZ, 0.47, footprint) + 0.34 * textureBand(detailXZ, 4.3, footprint);
+      base = wetSandColor(shore.y, 1.0 - smoothstep(-1.0, 0.37 * sandLimit(shore.y) + 0.5, shore.x), grain);
+      n = normalize(bedNormal * sign(bedNormal.y) + vec3(0.0, 1e-8, 0.0));
+      shadeSand(shore.y > 0.5 ? 1 : 2, detailXZ, footprint, ssdmRangeWeight(length(ray), uSsdmRange), base, n);
+      materialMask = sandMask(shore.y);
+    } else if (material == MATERIAL_SNOW) {
       base = vec3(0.78, 0.82, 0.86) * mix(0.87, 1.03, textureBand(detailXZ, 0.85, footprint));
       materialMask = vec4(0.0, 1.0, 0.0, 0.0);
     } else if (material == MATERIAL_ROCK) {
@@ -427,7 +464,9 @@ const FRAGMENT_GLSL = /* glsl */ `
       materialMask = vec4(0.0, 0.0, 0.0, 1.0);
     }
 
-    shadeTerrainRelief(material, biome, detailXZ, xz, sx, sy, 1.0 - ssdmRangeWeight(length(ray), uSsdmRange), base, n);
+    if (material != MATERIAL_SAND) {
+      shadeTerrainRelief(material, biome, detailXZ, xz, sx, sy, 1.0 - ssdmRangeWeight(length(ray), uSsdmRange), base, n);
+    }
 
     // A cool open sky, softer earth bounce and warm direct sun. Keep the
     // grass in a restrained range before converting linear RGB for display.
@@ -441,7 +480,7 @@ const FRAGMENT_GLSL = /* glsl */ `
 
     #include <logdepthbuf_fragment>
     outColor = linearToOutputTexel(vec4(color, 1.0));
-    // Second capture attachment: one-hot grass/snow/stone/dirt.
+    // Second capture attachment: one-hot land materials; sand uses two spare codes.
     outMasks = materialMask;
     outBiome = vec4(float(biome) / 255.0, zone.overlap, float(zone.secondary) / 255.0, 1.0);
   }
@@ -617,6 +656,7 @@ const HORIZON_FRAGMENT_GLSL = /* glsl */ `
   ${SURFACE_DETAIL_GLSL}
   ${SURFACE_GRAIN_GLSL}
   ${RELIEF_APPEARANCE_GLSL}
+  ${SAND_RELIEF_GLSL}
   ${TERRAIN_RELIEF_IMPOSTOR_GLSL}
   ${DISTANCE_LAYER_GLSL}
   ${FOREST_FIELD_GLSL}
@@ -699,10 +739,17 @@ const HORIZON_FRAGMENT_GLSL = /* glsl */ `
     vec3 dx = dFdx(vTile), dy = dFdy(vTile);
     if (skipTerrainLayer(1.0 / gl_FragCoord.w)) discard;
     vec3 n = normalize(cross(dx, dy));
+    vec3 shore = terrainShore(xz);
+    if (shore.y > 0.99 && shore.x < -150.0 && cameraPosition.y > uWaterLayout.y + 0.5) {
+      #include <logdepthbuf_fragment>
+      outColor = linearToOutputTexel(vec4(uBeachSand * 0.24, 1.0));
+      outMasks = outBiome = vec4(0.0);
+      return;
+    }
     if (n.y < 0.0) n = -n;
     BiomeZone zone = worldBiomeZone(xz);
     int biome = overlappingBiome(zone, xz);
-    int material = terrainMaterial(xz + uSeedOffset, n.y, vTile.y, smoothstep(175.0, 350.0, vTile.y), uBiomeGrass[biome].x, biome);
+    int material = terrainMaterialAtShore(xz + uSeedOffset, n.y, vTile.y, smoothstep(175.0, 350.0, vTile.y), uBiomeGrass[biome].x, biome, shore);
     vec3 grass = mix(uGrassColor2, uGrassColor, 0.42) * mix(uBiomeGrassTint[zone.primary], uBiomeGrassTint[zone.secondary], zone.overlap);
     vec3 base = material == MATERIAL_SNOW ? vec3(0.74, 0.78, 0.82)
       : material == MATERIAL_ROCK ? uRockColor : material == MATERIAL_DIRT ? uDirtColor : grass;
@@ -710,7 +757,14 @@ const HORIZON_FRAGMENT_GLSL = /* glsl */ `
     if (uForestEnabled && (material == MATERIAL_GRASS || material == MATERIAL_DIRT)) {
       forest = horizonForest(xz, biome, vTile.y, n.y, dx.xz, dy.xz);
     }
-    shadeTerrainRelief(material, biome, surfaceDetailXZ(ray.xz), xz + uSeedOffset, dx.xz, dy.xz, 1.0 - forest.a, base, n);
+    vec4 surfaceMask = vec4(material == MATERIAL_GRASS, material == MATERIAL_SNOW, material == MATERIAL_ROCK, material == MATERIAL_DIRT);
+    if (material == MATERIAL_SAND) {
+      base = wetSandColor(shore.y, 1.0 - smoothstep(-1.0, 0.37 * sandLimit(shore.y) + 0.5, shore.x), 0.5);
+      shadeSand(shore.y > 0.5 ? 1 : 2, surfaceDetailXZ(ray.xz), max(length(dx.xz), length(dy.xz)), 1.0, base, n);
+      surfaceMask = sandMask(shore.y);
+    } else {
+      shadeTerrainRelief(material, biome, surfaceDetailXZ(ray.xz), xz + uSeedOffset, dx.xz, dy.xz, 1.0 - forest.a, base, n);
+    }
     vec3 ambient = mix(vec3(0.36, 0.32, 0.27), vec3(0.62, 0.68, 0.74), 0.5 + 0.5*n.y);
     float shadow = sunVisibility(vec3(xz.x, vTile.y + 0.5, xz.y));
     vec3 color = base * (ambient * sunAmbient(shadow) * mix(0.22, 1.0, sunDaylight(uLightDir))
@@ -722,9 +776,7 @@ const HORIZON_FRAGMENT_GLSL = /* glsl */ `
     color = mix(skyRadiance(normalize(ray), uLightDir), color, hazeVisibility(ray, cameraPosition.y));
     #include <logdepthbuf_fragment>
     outColor = linearToOutputTexel(vec4(color, 1.0));
-    outMasks = uSsdmRange == 0.0
-      ? vec4(material == MATERIAL_GRASS, material == MATERIAL_SNOW, material == MATERIAL_ROCK, material == MATERIAL_DIRT) * (1.0 - forest.a)
-      : vec4(0.0);
+    outMasks = uSsdmRange == 0.0 ? surfaceMask * (1.0 - forest.a) : vec4(0.0);
     outBiome = vec4(float(biome) / 255.0, zone.overlap, float(zone.secondary) / 255.0, 1.0);
   }
 `;
@@ -752,6 +804,8 @@ export class Terrain {
   readonly group = new THREE.Group();
   /** Elevated far canopy, drawn after the SSDM pass by the forest renderer. */
   readonly canopy = new THREE.Group();
+  readonly water: WaterSurface;
+  private readonly waterField = waterUniforms();
   /** World-space extents for passes that plant objects on the rendered LOD. */
   readonly elevationRings = LODS.map(() => new THREE.Vector4());
 
@@ -782,6 +836,7 @@ export class Terrain {
 
   constructor(private readonly settings: Settings, surfaceGrain: THREE.Texture) {
     this.material = this.buildMaterial(surfaceGrain);
+    this.water = new WaterSurface(settings, this.material.uniforms, this.waterField);
     this.canopyMaterial = this.buildCanopyMaterial();
     this.canopy.visible = false;
     const tile = new THREE.PlaneGeometry(1, 1, TILE_CELLS, TILE_CELLS);
@@ -931,6 +986,7 @@ export class Terrain {
     }
 
     this.updateProfiles();
+    this.water.update(this.cam, terrainFogRange(this.range, this.horizonEnabled, this.horizonKm));
     this.updateVisibility(camera);
   }
 
@@ -939,6 +995,10 @@ export class Terrain {
     if (this.profileRevision === s.revision) return;
     this.profileRevision = s.revision;
     const u = this.material.uniforms;
+    const beforeWater = waterElevationKeys.map(key => this.waterField[key].value.toArray().join(':')).join('/');
+    updateWaterUniforms(s, this.waterField);
+    sandReliefProfile(s, u.uSandRelief.value);
+    this.cullDirty ||= beforeWater !== waterElevationKeys.map(key => this.waterField[key].value.toArray().join(':')).join('/');
     const amplitude = s.get('terrainAmplitude', 7), detail = s.get('detailAmount', 0.9);
     const mountain = s.get('mountainHeight', 420), density = s.get('mountainDensity', 0.58);
     const crags = s.get('cragStrength', 0.18);
@@ -1029,6 +1089,8 @@ export class Terrain {
         uAlpineRock: { value: false },
         uFeatureScale: { value: 1.6 },
         uDetailAmount: { value: 0.9 },
+        ...this.waterField,
+        uSandRelief: { value: new THREE.Vector4() },
         ...biomeUniforms(),
         ...forestUniforms(),
         ...sunlightUniforms(),
@@ -1129,8 +1191,13 @@ export class Terrain {
     // and mountains only add height. Tighten the upper bound in the starter basin.
     const u = this.material.uniforms;
     const canopyLift = u.uForestEnabled.value ? MAX_CANOPY_LIFT : 0;
-    const baseMin = -0.5 * u.uAmplitude.value;
-    const baseMax = (1 + (31 / 32) * (1.5 + 0.5 * u.uDetailAmount.value)) * 0.5 * u.uAmplitude.value;
+    let baseMin = -0.5 * u.uAmplitude.value;
+    let baseMax = (1 + (31 / 32) * (1.5 + 0.5 * u.uDetailAmount.value)) * 0.5 * u.uAmplitude.value;
+    const water = this.waterField.uWaterLayout.value;
+    if (water.x > 0) {
+      baseMin = Math.min(baseMin, water.y - 100);
+      baseMax = Math.max(baseMax + 36, water.y + water.z * this.waterField.uWaterShape.value.z + 55);
+    }
     const mountainMax = u.uMountainDensity.value > 0 ? u.uMountainHeight.value * (1 + 0.5 * u.uCragStrength.value) : 0;
     const box = this.tileBounds;
     const pad = 0.05; // allow for GPU rounding and edge vertices
@@ -1214,7 +1281,7 @@ export class Terrain {
   /** Shared live inputs for terrain-anchored geometry and atmospheric haze. */
   surfaceUniforms(): Record<string, THREE.IUniform> {
     const u = this.material.uniforms;
-    const keys = [...ELEVATION_UNIFORMS, 'uLightDir', 'uFogDensity', 'uFogRange', 'uHorizonHaze', 'uDistanceLayer', 'uDistanceSplit', 'uSurfaceGrain',
+    const keys = [...ELEVATION_UNIFORMS, 'uSandWidths', 'uLightDir', 'uFogDensity', 'uFogRange', 'uHorizonHaze', 'uDistanceLayer', 'uDistanceSplit', 'uSurfaceGrain',
       'uBiomeScale', 'uBiomeSeed', 'uFallbackBiome', 'uBiomeClimateMasks', 'uBiomeSnow', 'uBiomeSurface', 'uBiomeGrass', 'uAlpineRock', 'uHorizonTerrain',
       'uForestEnabled', 'uForestProfiles', 'uForestHorizon', 'uCanopyPixelFactor', 'uCanopyRasterFactor',
       'uTreeRules', 'uTreeSize', 'uTreeCrown', 'uTreeCanopy', 'uForestFloor', 'uForestCastShadows', 'uCanopyScale',
@@ -1233,6 +1300,7 @@ export class Terrain {
 
   dispose(): void {
     this.probe?.dispose();
+    this.water.dispose();
     for (const lm of this.lodMeshes) {
       this.group.remove(lm.mesh);
       lm.mesh.geometry.dispose();

@@ -127,6 +127,25 @@ share an opaque, mipmapped grain texture baked once at startup. Terrain height, 
 displacement, and SSDM depth and material IDs aren't mipmapped. Run `npm run test:mipmaps`
 (Node 22+) for the texture fixtures.
 
+## Waterways and shores
+
+Load **Waterways** to see an archipelago with winding rivers, tributaries, and
+lakes. In the **Water** tab, **Generate water & shorelines** enables it without
+changing existing dry presets. Ocean, rivers, and lakes can each be switched off.
+**Island scale** changes the distance between island groups as well as their size;
+**Island fullness** changes how much of that space is land. Above 100% the islands
+can grow together, and at 300% the ocean closes completely while rivers and lakes stay.
+The world seed changes island shapes, orientation, and drainage. Sea level, channel
+width, grade, and lake radius reshape the terrain. Beach and river/lake sand have separate
+controls for width, color, SSDM relief height, and texture scale. Sand darkens near the
+waterline and replaces grass and tree planting there.
+
+Water uses one depth-tested draw over the terrain, with analytical water depth, sky
+reflection, filtered animated ripples, and shore foam. It does not render the scene
+again for reflections or use fluid simulation. The seeded drainage layout is
+procedural rather than erosion-simulated; collision follows the carved bed, and
+there is no swimming physics.
+
 ## Forest and tree profiles
 
 Choose **Scene presets → Jungle overlook** to survey the canopy or **Under the jungle

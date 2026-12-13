@@ -96,7 +96,7 @@ const FRAGMENT = /* glsl */ `
     // Reject unplantable material before evaluating the triangle's three
     // expensive mountain samples.
     int material = terrainMaterial(root + uSeedOffset, up, surface.y, surface.z, uBiomeGrass[biome].x, biome);
-    if (material == MATERIAL_ROCK || material == MATERIAL_SNOW) return;
+    if (material != MATERIAL_GRASS && material != MATERIAL_DIRT) return;
     float floorY = groundAtRoot(root, level);
     if (floorY >= profile.z) return;
     float n = floor(clamp((floorY + 8192.0) * 1024.0, 0.0, 16777215.0));

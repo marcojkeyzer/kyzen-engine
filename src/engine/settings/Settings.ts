@@ -11,7 +11,7 @@ import { cleanTreeLabel, defaultTreeLabels, parseTreeLabels, LEAF_STYLES, STARTE
 
 export type SettingValue = number;
 
-export const SETTING_TABS = ['Terrain', ...BIOME_TABS, 'Player', 'View'] as const;
+export const SETTING_TABS = ['Terrain', 'Water', ...BIOME_TABS, 'Player', 'View'] as const;
 export type SettingTab = typeof SETTING_TABS[number];
 
 export interface SettingDef {
@@ -343,6 +343,30 @@ const baseSettings = (): SettingDef[] => [
   { key: 'terrainRange', tab: 'Terrain', label: 'Render range', min: 0.25, max: MAX_TERRAIN_RANGE, step: 0.25, value: 1 },
   { key: 'terrainHorizonProxy', tab: 'Terrain', label: 'Distant terrain without forest', min: 0, max: 1, step: 1, toggle: true, value: 0 },
   { key: 'terrainHorizonDistance', tab: 'Terrain', label: 'Terrain & forest horizon (km)', min: 10, max: 96, step: 2, value: 10 },
+  { key: 'waterEnabled', tab: 'Water', label: 'Generate water & shorelines', min: 0, max: 1, step: 1, toggle: true, value: 0 },
+  { key: 'waterOcean', tab: 'Water', label: 'Ocean', min: 0, max: 1, step: 1, toggle: true, value: 1 },
+  { key: 'waterRivers', tab: 'Water', label: 'Rivers', min: 0, max: 1, step: 1, toggle: true, value: 1 },
+  { key: 'waterLakes', tab: 'Water', label: 'Lakes', min: 0, max: 1, step: 1, toggle: true, value: 1 },
+  { key: 'waterLevel', tab: 'Water', label: 'Sea level (m)', min: -80, max: 160, step: 1, value: 12 },
+  { key: 'waterIslandSpacing', tab: 'Water', label: 'Island scale (km)', min: 3.5, max: 14, step: 0.1, value: 7.2 },
+  { key: 'waterLandScale', tab: 'Water', label: 'Island fullness (%)', min: 45, max: 300, step: 1, value: 94 },
+  { key: 'waterRiverWidth', tab: 'Water', label: 'River width (m)', min: 30, max: 340, step: 5, value: 130 },
+  { key: 'waterLakeRadius', tab: 'Water', label: 'Lake width radius (m)', min: 100, max: 850, step: 10, value: 360 },
+  { key: 'waterGrade', tab: 'Water', label: 'River grade (%)', min: 0, max: 1, step: 0.05, value: 0.4 },
+  { key: 'waterBeachWidth', tab: 'Water', label: 'Beach sand width (m)', min: 0, max: 100, step: 1, value: 30 },
+  { key: 'waterBankWidth', tab: 'Water', label: 'River sand width (m)', min: 0, max: 60, step: 1, value: 12 },
+  { key: 'waterBeachSand', tab: 'Water', label: 'Beach sand color', min: 0, max: 0xffffff, step: 1, color: true, value: 0xcbbb94 },
+  { key: 'waterRiverSand', tab: 'Water', label: 'River sand color', min: 0, max: 0xffffff, step: 1, color: true, value: 0xa9987c },
+  { key: 'waterBeachRelief', tab: 'Water', label: 'Beach sand relief (m)', min: 0, max: 0.25, step: 0.005, value: 0.074 },
+  { key: 'waterBeachGrain', tab: 'Water', label: 'Beach sand texture scale', min: 0.25, max: 5, step: 0.05, value: 1.0 },
+  { key: 'waterRiverRelief', tab: 'Water', label: 'River sand relief (m)', min: 0, max: 0.25, step: 0.005, value: 0.045 },
+  { key: 'waterRiverGrain', tab: 'Water', label: 'River sand texture scale', min: 0.25, max: 5, step: 0.05, value: 1.45 },
+  { key: 'waterOceanColor', tab: 'Water', label: 'Ocean tint', min: 0, max: 0xffffff, step: 1, color: true, value: 0x206276 },
+  { key: 'waterInlandColor', tab: 'Water', label: 'River & lake tint', min: 0, max: 0xffffff, step: 1, color: true, value: 0x375e55 },
+  { key: 'waterClarity', tab: 'Water', label: 'Clarity', min: 0, max: 1, step: 0.01, value: 0.67 },
+  { key: 'waterWaves', tab: 'Water', label: 'Wave strength', min: 0, max: 2, step: 0.02, value: 0.68 },
+  { key: 'waterFlow', tab: 'Water', label: 'Flow speed (m/s)', min: 0, max: 6, step: 0.1, value: 1.6 },
+  { key: 'waterFoam', tab: 'Water', label: 'Shore foam', min: 0, max: 1, step: 0.02, value: 0.52 },
   { key: 'alpineRock', tab: 'Terrain', label: 'Force bare rock at high altitude', min: 0, max: 1, step: 1, toggle: true, value: 0 },
   { key: 'forestEnabled', tab: 'Terrain', label: 'Forest', min: 0, max: 1, step: 1, toggle: true, value: 0 },
   { key: 'forestDetailDistance', tab: 'Terrain', label: 'Individual tree reach (m)', min: 800, max: 3500, step: 50, value: 1800 },

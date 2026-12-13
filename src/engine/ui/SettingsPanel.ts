@@ -317,6 +317,7 @@ export class SettingsPanel {
     list.setAttribute('aria-label', 'Settings categories');
     const items = [
       { id: 'terrain', name: 'Terrain', biome: -1 },
+      { id: 'water', name: 'Water', biome: -1 },
       ...this.settings.biomes.flatMap(({ active, label }, biome) => active ? [{ id: `biome-${BIOMES[biome].id}`, name: label, biome }] : []),
       { id: 'player', name: 'Player', biome: -1 },
       { id: 'view', name: 'View', biome: -1 },

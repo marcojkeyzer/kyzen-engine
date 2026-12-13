@@ -10,6 +10,7 @@ import { createTreeReliefTextures } from '../three/TreeReliefTextures';
 import type { Forest } from '../three/Forest';
 import { TREE_CAPTURE_GLSL, TREE_RELIEF_GLSL, treeReliefUniforms } from './TreeRelief';
 import { RELIEF_APPEARANCE_GLSL } from './ReliefAppearance';
+import { SAND_RELIEF_GLSL, sandReliefProfile } from './SandRelief';
 import { VIEW_WIND_SAMPLE_GLSL, ViewWindPass } from '../ViewWindPass';
 import { BLOSSOM_GLSL, MEADOW_GLSL, MEADOW_SPECIES } from './MeadowField';
 import { WIND_GLSL } from './WindField';
@@ -119,6 +120,7 @@ const VERTEX_GLSL = /* glsl */ `
   varying vec3 vBaseN;
   varying vec3 vDisplacedRel;
   varying vec4 vMaterial;
+  varying vec2 vSand;
   varying vec2 vBiome;
   varying vec3 vMeadowType;
   varying vec3 vBlossom; // xy: local petal coordinate; z: seed/palette
@@ -142,6 +144,7 @@ const VERTEX_GLSL = /* glsl */ `
   ${TREE_CAPTURE_GLSL}
   ${TREE_RELIEF_GLSL}
   ${RELIEF_APPEARANCE_GLSL}
+  ${SAND_RELIEF_GLSL}
 
   vec3 ray(vec2 uv){
     vec3 p = (uInvProjection * vec4(uv * 2.0 - 1.0, 1.0, 1.0)).xyz;
@@ -202,6 +205,7 @@ const VERTEX_GLSL = /* glsl */ `
 
   void main(){
     vBiome = vec2(0.0);
+    vSand = vec2(0.0);
     vMeadowType = vec3(0.0);
     vBlossom = vec3(0.0);
     vWindSheen = 0.0;
@@ -299,10 +303,16 @@ const VERTEX_GLSL = /* glsl */ `
       return;
     }
     int biome = uBiomesEnabled ? capturedBiome(capture.r) : uFallbackBiome;
+    int sand = sandKind(vMaterial);
+    if (sand > 0) {
+      vMaterial = vec4(0.0);
+      vSand[sand - 1] = 1.0;
+    }
     vec4 heights = vMaterial * uLayerHeight[biome];
+    vec2 sediment = sand > 0 ? sandProfile(sand) : vec2(0.0);
     vBiome = vec2(float(biome), float(biome * biome));
     bool plants = vMaterial.x > 0.5 && uPlantAmount[biome].x > 0.0;
-    if (dot(heights, vec4(1.0)) > 0.002 || (plants && (uMeadowEnabled || uPlantHeight[biome].x > 0.002))) {
+    if (sediment.x > 0.002 || dot(heights, vec4(1.0)) > 0.002 || (plants && (uMeadowEnabled || uPlantHeight[biome].x > 0.002))) {
       ivec2 l = max(px - ivec2(1, 0), ivec2(0)), r = min(px + ivec2(1, 0), last);
       ivec2 d = max(px - ivec2(0, 1), ivec2(0)), u = min(px + ivec2(0, 1), last);
       float zl = depthAt(l), zr = depthAt(r), zd = depthAt(d), zu = depthAt(u);
@@ -418,6 +428,10 @@ const VERTEX_GLSL = /* glsl */ `
         float shelf = heights.z * mix(0.59, textureHeight, detail);
         displacedRel += shelf * N;
         h += shelf;
+      } else if (sand > 0) {
+        h = sediment.x * sandField(xz, sand, sediment.y, cellWidth).x;
+        displacedRel += h * N;
+        gain = 0.0; // short sediment ripples should not inflate at distance
       } else if (heights.w > 0.002) {
         vec2 q = xz * uLayerDensity[biome].w;
         float textureHeight = detail > 0.0 ? 0.15 + 0.72 * pow(noise(q), 3.0) + 0.13 * noise(q * 3.3) : 0.33;
@@ -459,6 +473,7 @@ const FRAGMENT_GLSL = /* glsl */ `
   varying vec3 vBaseN;
   varying vec3 vDisplacedRel;
   varying vec4 vMaterial;
+  varying vec2 vSand;
   varying vec2 vBiome;
   varying vec3 vMeadowType;
   varying vec3 vBlossom;
@@ -481,6 +496,7 @@ const FRAGMENT_GLSL = /* glsl */ `
   ${TREE_CAPTURE_GLSL}
   ${TREE_RELIEF_GLSL}
   ${RELIEF_APPEARANCE_GLSL}
+  ${SAND_RELIEF_GLSL}
 
   vec3 capturedColor(vec2 uv){
     ivec2 size = textureSize(uColor, 0);
@@ -533,8 +549,10 @@ const FRAGMENT_GLSL = /* glsl */ `
     // Interpolated mean squared difference is zero only when the contributing
     // vertices agree with the captured ID. Works for custom slots as well.
     float b = float(biome);
-    if (dot(mask, vMaterial) < 0.999 || vBiome.y - b * (2.0 * vBiome.x - b) > 0.001) discard;
-    if (mask.x < 0.5 && dot(mask, uLayerHeight[biome]) <= 0.002) discard;
+    int sand = sandKind(mask);
+    float matchMaterial = sand > 0 ? vSand[sand - 1] : dot(mask, vMaterial);
+    if (matchMaterial < 0.999 || vBiome.y - b * (2.0 * vBiome.x - b) > 0.001) discard;
+    if (sand == 0 && mask.x < 0.5 && dot(mask, uLayerHeight[biome]) <= 0.002) discard;
     vec3 ground = capturedColor(vUv);
 
     vec3 macroN = normalize(vBaseN);
@@ -560,6 +578,10 @@ const FRAGMENT_GLSL = /* glsl */ `
         bladeTint = mix(bladeTint * vec3(0.95, 1.15, 0.87), vec3(2.4, 1.9, 0.92), seedHead);
       }
       tint = bladeTint * (1.0 + 0.28*lighting + 0.32*fiber + vWindSheen);
+    } else if (sand > 0) {
+      float frequency = sandProfile(sand).y * (sand == 1 ? 15.0 : 19.0);
+      float grit = filteredGrain(detailXZ * frequency, dpdx.xz * frequency, dpdy.xz * frequency);
+      tint = vec3(1.0 + 0.66 * lighting + 0.23 * grit);
     } else {
       float frequency = max(1.0, dot(mask.yzw, uLayerDensity[biome].yzw)) * 2.4;
       float grit = filteredGrain(detailXZ * frequency, dpdx.xz * frequency, dpdy.xz * frequency);
@@ -591,7 +613,7 @@ export class FoliagePass {
   readonly viewWind: ViewWindPass;
   private readonly contacts = new ContactTrail();
   private readonly fbo = new THREE.WebGLRenderTarget(1, 1, {
-    count: 3, // lit color, one-hot material ID, and regional biome ID
+    count: 3, // lit color, material IDs, and regional biome ID
     minFilter: THREE.NearestFilter,
     magFilter: THREE.NearestFilter,
     depthTexture: new THREE.DepthTexture(1, 1, THREE.UnsignedIntType),
@@ -692,6 +714,7 @@ export class FoliagePass {
         uLayerHeight: rows4(),
         uLayerDensity: rows4(),
         uStaticContrast: rows3(),
+        uSandRelief: { value: new THREE.Vector4() },
         uWindTime: { value: 0 },
         uWindDirection: { value: BIOMES.map(() => new THREE.Vector2()) },
         uWind: rows4(),
@@ -798,7 +821,10 @@ export class FoliagePass {
     const s = this.settings, u = this.material.uniforms;
     if (this.profileRevision === s.revision) return this.hasRelief;
     this.profileRevision = s.revision;
-    this.hasRelief = false;
+    sandReliefProfile(s, u.uSandRelief.value);
+    const { x: beach, z: inland } = u.uSandRelief.value;
+    this.hasRelief = s.get('waterEnabled') > 0 && ((beach > 0.002 && s.get('waterOcean') > 0) ||
+      (inland > 0.002 && s.get('waterRivers') + s.get('waterLakes') > 0));
     let meadow = false;
     const enabled = s.get('biomesEnabled', 1) > 0, fallback = s.fallbackBiome;
     u.uBiomesEnabled.value = enabled;
