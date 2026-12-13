@@ -8,7 +8,7 @@ import { Settings, DEFAULT_SETTINGS } from '../engine/settings/Settings';
 import { SettingsPanel } from '../engine/ui/SettingsPanel';
 import { initShortcutGuard } from '../engine/ui/ShortcutGuard';
 import { Terrain } from '../engine/world/Terrain';
-import { createCustomPreset, createSceneLibrary, SCENE_PRESETS } from './scenePresets';
+import { createBuiltInSceneActions, createCustomPreset, createSceneLibrary } from './scenePresets';
 import './style.css';
 
 const app = document.getElementById('app');
@@ -40,14 +40,7 @@ if (settings.get('flySpeed') !== cam.getPose().speed) settings.set('flySpeed', c
 syncPlayer();
 
 // Tweakable settings UI (D5) — reads the same store terrain/shader use.
-const sceneActions = SCENE_PRESETS.map(({ id, label, view, settings: values }) => ({
-  id,
-  label,
-  apply: () => {
-    settings.apply({ ...values, ...settings.savedBiomePresets() }, undefined, settings.savedTreeLabels());
-    cam.setView(view);
-  },
-}));
+const sceneActions = createBuiltInSceneActions(settings, cam);
 const panel = settingsPanel = new SettingsPanel(settings, sceneActions, createCustomPreset(settings, cam), createSceneLibrary(settings, cam));
 app.appendChild(panel.el);
 

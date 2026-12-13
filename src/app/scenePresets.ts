@@ -1,6 +1,8 @@
 import type { CameraPose, CameraView, FreeCamera } from '../engine/camera/FreeCamera';
-import { parseBiomeRoster } from '../engine/settings/Biomes';
+import { BIOMES, defaultBiomeRoster, parseBiomeRoster } from '../engine/settings/Biomes';
 import { DEFAULT_SETTINGS, type Settings } from '../engine/settings/Settings';
+import { defaultTreeLabels } from '../engine/settings/TreeTypes';
+import { TREES3_PRESET } from './trees3Preset';
 
 interface ScenePreset {
   id: string;
@@ -148,8 +150,8 @@ const SCENE_OVERRIDES: readonly ScenePreset[] = [
   {
     id: 'jungle-overlook',
     label: 'Jungle overlook',
-    view: { position: [-102, 125, 92], target: [-40, 70, -680], speed: 28 },
-    settings: JUNGLE_SETTINGS,
+    view: { position: [-102, 560, 92], target: [-40, 320, -2400], speed: 28 },
+    settings: { ...JUNGLE_SETTINGS, terrainRange: 0.25, terrainHorizonDistance: 10, fogDensity: 0.00008, horizonHaze: 20 },
   },
   {
     id: 'jungle-ground',
@@ -169,7 +171,23 @@ const SCENE_OVERRIDES: readonly ScenePreset[] = [
   },
 ];
 
-export const SCENE_PRESETS: readonly ScenePreset[] = SCENE_OVERRIDES.map((scene) => ({
-  ...scene,
-  settings: { ...PRESET_DEFAULTS, flySpeed: scene.view.speed ?? 16, ...scene.settings },
-}));
+const SCENE_PRESETS = [...SCENE_OVERRIDES, TREES3_PRESET];
+
+export function createBuiltInSceneActions(settings: Settings, camera: FreeCamera) {
+  return SCENE_PRESETS.map((scene) => ({
+    id: scene.id,
+    label: scene.label,
+    apply: () => {
+      if ('camera' in scene) {
+        // This preset came from a complete snapshot with the default
+        // roster and labels. Don't replace its profiles with local defaults.
+        settings.apply({ ...PRESET_DEFAULTS, ...scene.settings }, defaultBiomeRoster(), defaultTreeLabels(BIOMES.length));
+        camera.setPose(scene.camera);
+      } else {
+        settings.apply({ ...PRESET_DEFAULTS, flySpeed: scene.view.speed ?? 16, ...scene.settings,
+          ...settings.savedBiomePresets() }, undefined, settings.savedTreeLabels());
+        camera.setView(scene.view);
+      }
+    },
+  }));
+}

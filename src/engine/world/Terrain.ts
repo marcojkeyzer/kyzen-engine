@@ -10,7 +10,7 @@ import { BIOMES, biomeSettingKey } from '../settings/Biomes';
 import { BIOME_GLSL, biomeUniforms, updateBiomeUniforms } from './BiomeField';
 import { MOUNTAIN_FIELD_GLSL } from './MountainField';
 import { GroundProbe } from './GroundProbe';
-import { CANOPY_FIELD_GLSL, FOREST_FIELD_GLSL, TREE_HEIGHT_GROVE, TREE_HEIGHT_RANDOM, TREE_MIN_HEIGHT, forestUniforms, updateForestUniforms } from './ForestField';
+import { CANOPY_FIELD_GLSL, FOREST_FIELD_GLSL, GROVE_PATCH_SPAN, GROVE_VARIANTS, TREE_HEIGHT_GROVE, TREE_HEIGHT_RANDOM, TREE_MIN_HEIGHT, forestUniforms, updateForestUniforms } from './ForestField';
 import { RELIEF_APPEARANCE_GLSL, TERRAIN_RELIEF_IMPOSTOR_GLSL } from '../renderer/ssdm/ReliefAppearance';
 
 /**
@@ -48,15 +48,18 @@ const HORIZON_LOD = { spacing: 256, edge: 1024, radius: 16384 };
 const OUTER_HORIZON_LOD = { spacing: 1024, edge: 4096, radius: 24576 };
 const MAX_HORIZON_KM = 96;
 export const HORIZON_STITCH_FACTOR = HORIZON_LOD.spacing / 64;
-const horizonRange = (range: number, km: number) => Math.max(HORIZON_LOD.radius, km * 1000, TERRAIN_RADIUS * range + 4096);
-export const terrainFogRange = (range: number, proxy: boolean, km = 16) => proxy ? horizonRange(range, km) : TERRAIN_RADIUS * range;
+const horizonRange = (range: number, km: number) => Math.max(km * 1000, TERRAIN_RADIUS * range + 4096);
+export const terrainFogRange = (range: number, proxy: boolean, km = 10) => proxy ? horizonRange(range, km) : TERRAIN_RADIUS * range;
+
+/** The forest horizon needs ground under it, even when the standalone terrain proxy is off. */
+export const usesTerrainProxy = (settings: Settings) => settings.get('forestEnabled') > 0 || settings.get('terrainHorizonProxy') > 0;
 
 export function terrainReliefRange(settings: Settings, layerEnd?: number): number {
   const range = settings.get('ssdmRange', 700);
   if (range === 0) return 0; // the full capture includes proxy material IDs in this mode
   // In budgeted mode finish the displacement fade before the first surface
   // that is shaded but doesn't participate in the displacement capture.
-  const detailEnd = settings.get('terrainHorizonProxy') > 0 ? TERRAIN_RADIUS * settings.get('terrainRange', 1) : undefined;
+  const detailEnd = usesTerrainProxy(settings) ? TERRAIN_RADIUS * settings.get('terrainRange', 1) : undefined;
   return limitReliefRange(limitReliefRange(range, detailEnd), layerEnd);
 }
 /** World distance where the raised canopy shell begins. */
@@ -452,8 +455,11 @@ const CANOPY_FRAGMENT_GLSL = /* glsl */ `
   uniform vec3 uTileEye;
   uniform vec3 uLightDir;
   uniform vec3 uBiomeGrass[${BIOMES.length}];
-  uniform highp sampler2DArray uTreeAtlas;
-  uniform float uTreeCardsReady, uCanopyPixelFactor;
+  uniform highp sampler2DArray uTreeAtlas, uGroveAlbedo, uGroveNormals;
+  uniform int uGroveLayer[${BIOMES.length}];
+  uniform vec2 uGroveHandoff;
+  uniform vec4 uGroveStats[${BIOMES.length * GROVE_VARIANTS}];
+  uniform float uTreeCardsReady, uCanopyPixelFactor, uCanopyRasterFactor;
   varying vec3 vTile;
   out vec4 outColor;
   #include <logdepthbuf_pars_fragment>
@@ -475,15 +481,34 @@ const CANOPY_FRAGMENT_GLSL = /* glsl */ `
     return w > 0.0 ? mix(0.5, mipSurfaceGrain(p * frequency, cells).x, w) : 0.5;
   }
 
+  void groveSample(int layer, vec2 p, mat2 turn, float lod, float expected, vec3 average,
+                   out vec3 color, out vec3 normal, out float alpha){
+    vec2 uv = (turn * p) * vec2(1.0, -1.0) / ${GROVE_PATCH_SPAN}.0 + 0.5;
+    vec4 snapshot = textureLod(uGroveAlbedo, vec3(uv, float(layer)), lod);
+    vec4 stats = uGroveStats[layer];
+    // Preserve the local planting field's density, not the reference stand's
+    // density. At the coarsest mip the patches converge to exactly that field.
+    float mean = clamp(stats.a, 0.005, 0.995);
+    float gain = min(expected / mean, (1.0 - expected) / (1.0 - mean));
+    alpha = clamp(expected + (snapshot.a - mean) * gain, 0.0, 1.0);
+    color = mix(average, snapshot.rgb * clamp(average / max(stats.rgb, vec3(0.025)), 0.40, 2.5),
+      smoothstep(0.02, 0.25, snapshot.a));
+    vec3 n = textureLod(uGroveNormals, vec3(uv, float(layer)), lod).rgb * 2.0 - 1.0;
+    vec2 xz = transpose(turn) * n.xz;
+    normal = normalize(vec3(xz.x, max(0.08, n.y), xz.y));
+  }
+
   void main(){
     vec2 worldXZ = uRingOrigin + vTile.xz;
     vec3 ray = vTile - uTileEye;
+    float groundFootprint = max(length(dFdx(vTile.xz)), length(dFdy(vTile.xz)));
     float depth = 1.0 / gl_FragCoord.w;
     if (skipTerrainLayer(depth)) discard;
     // Estimate footprint from the ray, not from screen derivatives of the
     // terrain LOD position. Derivatives jump at ring seams and made the shell's
     // crown/texture blend change in visible rectangular bands.
     float footprint = max(length(ray) * uCanopyPixelFactor, 0.0001);
+    float rasterFootprint = max(footprint, length(ray) * uCanopyRasterFactor);
     // At flight height, horizontally nearby crowns can still be far below
     // the camera. Allow the elevated shell to fill their genuine LOD gaps.
     float canopyDistance = length(vec3(ray.x, min(0.0, ray.y) * 0.75, ray.z));
@@ -494,25 +519,24 @@ const CANOPY_FRAGMENT_GLSL = /* glsl */ `
     int material = terrainMaterial(worldXZ + uSeedOffset, surface.x, surface.y, surface.z, uBiomeGrass[biome].x, biome);
     if (material != MATERIAL_GRASS && material != MATERIAL_DIRT) discard;
 
-    float coverage, dome, variation, mottle, detail;
+    int groveLayer = uGroveLayer[biome];
+    float groveBlend = groveLayer < 0 ? 0.0 : max(smoothstep(3.4, 5.8, footprint),
+      smoothstep(uGroveHandoff.x, uGroveHandoff.y, length(ray.xz)));
+    float coverage, expected, dome, variation, mottle, detail;
     vec2 radial, crownUv;
     int species;
     vec3 average;
     float wooded = distantCanopy(worldXZ, canopyDistance, biome, surface.y, surface.x, uint(uBiomeSeed), footprint,
-      coverage, dome, variation, radial, crownUv, mottle, detail, species, average);
+      groveBlend, coverage, expected, dome, variation, radial, crownUv, mottle, detail, species, average);
     if (wooded <= 0.0) discard;
     // Alpha blend the shell's inner edge and grove fringe. Dithering here
     // exposed the ground as a visible screen-door lattice.
     float shellFade = smoothstep(uForestHorizon.x, uForestHorizon.y, canopyDistance);
-    // Occupancy already accounts for grove edge, slope and the weighted
-    // crown footprints. An opaque fill here hides clearings and sparse trees.
-    float shellAlpha = shellFade * coverage * nearLayerCoverage(depth);
-
-    float grain = canopyBand(worldXZ, 0.42, footprint);
+    float grain = canopyBand(worldXZ, 0.42, rasterFootprint);
     vec3 canopy = average;
     if (species >= 0) {
       float layer = float(species * ${TREE_CARD_LAYERS} + ${TREE_CARD_VIEWS});
-      float crownLod = clamp(log2(max(1.0, footprint * 6.0)), 0.0, 3.5);
+      float crownLod = clamp(log2(max(1.0, rasterFootprint * 6.0)), 0.0, 3.5);
       vec4 crown = textureLod(uTreeAtlas, vec3(crownUv, layer), crownLod);
       canopy = mix(average, crown.rgb, detail * smoothstep(0.04, 0.35, crown.a));
     }
@@ -532,8 +556,38 @@ const CANOPY_FRAGMENT_GLSL = /* glsl */ `
     diff *= 1.0 - 0.70 * clumpShade;
     float crownLight = mix(0.34, 0.69, 0.5 + 0.5 * crownNormal.y) + 0.48 * diff;
     float aggregateLight = 0.61 + 0.28 * max(0.0, uLightDir.y);
+    vec3 litCanopy = canopy * mix(aggregateLight * (1.0 - 0.20 * clumpShade), crownLight, detail);
+    if (groveBlend > 0.0) {
+      // At glancing angles use a broader mip without letting the ground
+      // derivative erase the silhouette texture right at the horizon.
+      float sampleSpan = clamp(groundFootprint, rasterFootprint, rasterFootprint * 2.5);
+      float lod = clamp(log2(max(1.0, sampleSpan * 2.0)), 0.0, 7.0);
+      float choice = smoothstep(0.42, 0.58, groveNoise(worldXZ, shadeSeed + 151u, 141.0));
+      vec3 baked = vec3(0.0), n = vec3(0.0, 1.0, 0.0);
+      float alpha = 0.0;
+      if (choice < 1.0) groveSample(groveLayer, worldXZ, mat2(1.0), lod, expected, average, baked, n, alpha);
+      if (choice > 0.0) {
+        vec3 second, secondNormal;
+        float secondAlpha;
+        groveSample(groveLayer + 1, worldXZ + vec2(19.0, 11.0), mat2(0.0, 1.0, -1.0, 0.0),
+          lod, expected, average, second, secondNormal, secondAlpha);
+        float totalAlpha = mix(alpha, secondAlpha, choice);
+        float w = choice * secondAlpha / max(totalAlpha, 0.00001);
+        baked = mix(baked, second, w);
+        n = normalize(mix(n, secondNormal, w));
+        alpha = totalAlpha;
+      }
+      float normalLight = mix(0.34, 0.69, 0.5 + 0.5 * n.y) + 0.48 * max(dot(n, uLightDir), 0.0);
+      float macro = mix(0.92, 1.08, mottle) * (1.0 - 0.17 * clumpShade);
+      float snapshotDetail = 1.0 - smoothstep(5.0, 7.0, lod);
+      litCanopy = mix(litCanopy, baked * macro * mix(aggregateLight, normalLight, snapshotDetail), groveBlend);
+      coverage = mix(coverage, alpha, groveBlend);
+    }
+    // Coverage remains translucent; openings in the stand reveal terrain.
+    float shellAlpha = shellFade * coverage * nearLayerCoverage(depth);
+    if (shellAlpha <= 0.0) discard;
     float shadow = sunVisibility(vec3(worldXZ.x, vTile.y, worldXZ.y) + uLightDir * 0.8);
-    vec3 color = canopy * mix(aggregateLight * (1.0 - 0.20 * clumpShade), crownLight, detail) *
+    vec3 color = litCanopy *
       (mix(0.19, 0.62, sunDaylight(uLightDir)) * sunAmbient(shadow) + sunDirect(uLightDir) * (0.42 * shadow));
     color = mix(skyRadiance(normalize(ray), uLightDir), color, hazeVisibility(ray, cameraPosition.y));
     #include <logdepthbuf_fragment>
@@ -541,8 +595,9 @@ const CANOPY_FRAGMENT_GLSL = /* glsl */ `
   }
 `;
 
-// At horizon distances the coarse mesh supplies depth and normals. Keep the
-// filtered relief material and write SSDM masks only in unlimited mode.
+// Shade distant stands on the proxy itself. A separate raised shell can
+// miss steep proxy hillsides or appear detached when the two resolutions
+// disagree about the ground height.
 const HORIZON_FRAGMENT_GLSL = /* glsl */ `
   uniform vec2 uRingOrigin;
   uniform vec3 uTileEye, uLightDir;
@@ -564,6 +619,79 @@ const HORIZON_FRAGMENT_GLSL = /* glsl */ `
   ${RELIEF_APPEARANCE_GLSL}
   ${TERRAIN_RELIEF_IMPOSTOR_GLSL}
   ${DISTANCE_LAYER_GLSL}
+  ${FOREST_FIELD_GLSL}
+  #ifndef OUTER_HORIZON
+    uniform highp sampler2DArray uGroveAlbedo, uGroveNormals;
+    uniform int uGroveLayer[${BIOMES.length}];
+    uniform vec4 uGroveStats[${BIOMES.length * GROVE_VARIANTS}];
+    uniform vec4 uForestDetailBounds;
+
+    vec4 proxyGrove(int layer, vec2 p, vec2 dx, vec2 dy, mat2 turn, vec3 average, float cover){
+      // Read groups of crowns at long distances, not single points. A
+      // wider repeat also survives the reduced-resolution distance layers.
+      mat2 uvTransform = mat2(1.0, 0.0, 0.0, -1.0) * turn / (${GROVE_PATCH_SPAN}.0 * 1.8);
+      vec3 uv = vec3(0.5 + uvTransform * p, float(layer));
+      // Let anisotropic filtering integrate the long axis of a grazing
+      // pixel without washing out crowns across the slope.
+      vec2 gx = uvTransform * dx, gy = uvTransform * dy;
+      vec4 baked = textureGrad(uGroveAlbedo, uv, gx, gy);
+      vec4 stats = uGroveStats[layer];
+      float mean = clamp(stats.a, 0.005, 0.995);
+      float gain = min(cover / mean, (1.0 - cover) / (1.0 - mean));
+      float alpha = clamp(cover + (baked.a - mean) * gain, 0.0, 1.0);
+      vec3 tint = baked.rgb * clamp(average / max(stats.rgb, vec3(0.025)), 0.4, 2.5);
+      vec3 n = textureGrad(uGroveNormals, uv, gx, gy).rgb * 2.0 - 1.0;
+      vec2 xz = transpose(turn) * n.xz;
+      float light = dot(normalize(vec3(xz.x, max(0.08, n.y), xz.y)), uLightDir);
+      return vec4(mix(average, tint * (0.58 + 0.56 * max(light, 0.0)), smoothstep(0.02, 0.4, baked.a)), alpha);
+    }
+  #endif
+
+    vec4 horizonForest(vec2 xz, int biome, float height, float up, vec2 dx, vec2 dy){
+      vec3 profile = uForestProfiles[biome];
+      if (profile.x <= 0.0 || height >= profile.z) return vec4(0.0);
+      float weights[TREE_SLOTS];
+      float total = treeWeights(biome, height, weights);
+      if (total <= 0.0) return vec4(0.0);
+      uint seed = uint(uBiomeSeed);
+      float clump = groveField(xz, seed).x;
+      float edge = groveEdge(groveThreshold(profile.x), clump);
+      if (edge <= 0.0) return vec4(0.0);
+      float area = 0.0;
+      vec3 average = vec3(0.0);
+      for (int slot = 0; slot < TREE_SLOTS; slot++) {
+        if (weights[slot] <= 0.0) continue;
+        vec4 size = uTreeSize[biome * TREE_SLOTS + slot];
+        float covered = weights[slot] * treeCrownArea(size);
+        area += covered;
+        average += covered * uTreeCanopy[int(size.z)].rgb;
+      }
+      float cover = canopyOccupancy(treeSiteProbability(profile.x), edge,
+        treeSlopeChance(profile.y, up), area / total, clump);
+      if (cover <= 0.0) return vec4(0.0);
+      average /= max(area, 0.00001);
+      // Keep larger, contiguous wooded patches legible after individual
+      // crowns are smaller than a pixel. Do not add isolated noise dots.
+      float relief = 0.70 + 0.32 * groveNoise(xz, seed + 727u, 144.0) + 0.20 * groveNoise(xz, seed + 863u, 312.0);
+      vec4 stand = vec4(average, cover);
+      #ifndef OUTER_HORIZON
+        int layer = uGroveLayer[biome];
+        if (layer >= 0) {
+          float choice = smoothstep(0.42, 0.58, groveNoise(xz, seed + 2292u, 141.0));
+          if (choice < 1.0) stand = proxyGrove(layer, xz, dx, dy, mat2(1.0), average, cover);
+          if (choice > 0.0) {
+            vec4 second = proxyGrove(layer + 1, xz + vec2(19.0, 11.0), dx, dy, mat2(0.0, 1.0, -1.0, 0.0), average, cover);
+            stand = mix(stand, second, choice);
+          }
+        }
+        vec2 outside = max(uForestDetailBounds.xy - xz, xz - uForestDetailBounds.zw);
+        float join = smoothstep(0.0, 420.0, max(outside.x, outside.y));
+        // Keep a soft transfer from the detailed rings' raised crowns to
+        // the proxy's surface shading instead of a dark outline at the join.
+        stand.a *= mix(0.55, 1.0, join);
+      #endif
+      return vec4(stand.rgb * relief, stand.a);
+    }
 
   void main(){
     vec3 ray = vTile - uTileEye;
@@ -578,16 +706,24 @@ const HORIZON_FRAGMENT_GLSL = /* glsl */ `
     vec3 grass = mix(uGrassColor2, uGrassColor, 0.42) * mix(uBiomeGrassTint[zone.primary], uBiomeGrassTint[zone.secondary], zone.overlap);
     vec3 base = material == MATERIAL_SNOW ? vec3(0.74, 0.78, 0.82)
       : material == MATERIAL_ROCK ? uRockColor : material == MATERIAL_DIRT ? uDirtColor : grass;
-    shadeTerrainRelief(material, biome, surfaceDetailXZ(ray.xz), xz + uSeedOffset, dx.xz, dy.xz, 1.0, base, n);
+    vec4 forest = vec4(0.0);
+    if (uForestEnabled && (material == MATERIAL_GRASS || material == MATERIAL_DIRT)) {
+      forest = horizonForest(xz, biome, vTile.y, n.y, dx.xz, dy.xz);
+    }
+    shadeTerrainRelief(material, biome, surfaceDetailXZ(ray.xz), xz + uSeedOffset, dx.xz, dy.xz, 1.0 - forest.a, base, n);
     vec3 ambient = mix(vec3(0.36, 0.32, 0.27), vec3(0.62, 0.68, 0.74), 0.5 + 0.5*n.y);
     float shadow = sunVisibility(vec3(xz.x, vTile.y + 0.5, xz.y));
     vec3 color = base * (ambient * sunAmbient(shadow) * mix(0.22, 1.0, sunDaylight(uLightDir))
       + 0.67 * sunDirect(uLightDir) * max(dot(n, uLightDir), 0.0) * shadow);
+    float forestLight = 0.61 + 0.28 * max(0.0, uLightDir.y);
+    vec3 lit = forest.rgb * forestLight * (mix(0.19, 0.62, sunDaylight(uLightDir)) * sunAmbient(shadow)
+      + sunDirect(uLightDir) * (0.42 * shadow));
+    color = mix(color, lit, forest.a);
     color = mix(skyRadiance(normalize(ray), uLightDir), color, hazeVisibility(ray, cameraPosition.y));
     #include <logdepthbuf_fragment>
     outColor = linearToOutputTexel(vec4(color, 1.0));
     outMasks = uSsdmRange == 0.0
-      ? vec4(material == MATERIAL_GRASS, material == MATERIAL_SNOW, material == MATERIAL_ROCK, material == MATERIAL_DIRT)
+      ? vec4(material == MATERIAL_GRASS, material == MATERIAL_SNOW, material == MATERIAL_ROCK, material == MATERIAL_DIRT) * (1.0 - forest.a)
       : vec4(0.0);
     outBiome = vec4(float(biome) / 255.0, zone.overlap, float(zone.secondary) / 255.0, 1.0);
   }
@@ -623,10 +759,9 @@ export class Terrain {
   private readonly horizon: LodMesh;
   private readonly outerHorizon: LodMesh;
   private horizonEnabled = false;
-  private horizonKm = 16;
+  private horizonKm = 10;
   private readonly material: THREE.ShaderMaterial;
   private readonly canopyMaterial: THREE.ShaderMaterial;
-  private readonly proxyCanopyMaterial: THREE.ShaderMaterial;
   private probe?: GroundProbe;
   private readonly cam = new THREE.Vector3();
   private readonly frustum = new THREE.Frustum();
@@ -647,8 +782,7 @@ export class Terrain {
 
   constructor(private readonly settings: Settings, surfaceGrain: THREE.Texture) {
     this.material = this.buildMaterial(surfaceGrain);
-    this.canopyMaterial = this.buildCanopyMaterial(false);
-    this.proxyCanopyMaterial = this.buildCanopyMaterial(true);
+    this.canopyMaterial = this.buildCanopyMaterial();
     this.canopy.visible = false;
     const tile = new THREE.PlaneGeometry(1, 1, TILE_CELLS, TILE_CELLS);
     LODS.forEach((lod, i) => {
@@ -702,7 +836,8 @@ export class Terrain {
     geometry.instanceCount = 0;
     const material = new THREE.ShaderMaterial({
       vertexShader: VERTEX_GLSL, fragmentShader: HORIZON_FRAGMENT_GLSL, glslVersion: THREE.GLSL3,
-      side: THREE.DoubleSide, defines: { HORIZON_PROXY: 1 }, uniforms: this.material.uniforms,
+      side: THREE.DoubleSide, defines: lod === OUTER_HORIZON_LOD ? { HORIZON_PROXY: 1, OUTER_HORIZON: 1 } : { HORIZON_PROXY: 1 },
+      uniforms: this.material.uniforms,
     });
     const mesh = new THREE.Mesh(geometry, material);
     mesh.frustumCulled = false;
@@ -720,7 +855,6 @@ export class Terrain {
       material.uniformsNeedUpdate = true;
     };
     this.group.add(mesh);
-    this.attachCanopy(ring, this.proxyCanopyMaterial, () => ring.stitchFactor ?? 1);
     return ring;
   }
 
@@ -741,11 +875,11 @@ export class Terrain {
     this.canopy.add(canopy);
   }
 
-  private buildCanopyMaterial(proxy: boolean): THREE.ShaderMaterial {
+  private buildCanopyMaterial(): THREE.ShaderMaterial {
     return new THREE.ShaderMaterial({
       vertexShader: VERTEX_GLSL, fragmentShader: CANOPY_FRAGMENT_GLSL, glslVersion: THREE.GLSL3,
-      side: THREE.DoubleSide, defines: proxy ? { CANOPY_SHELL: 1, HORIZON_PROXY: 1 } : { CANOPY_SHELL: 1 },
-      transparent: true, depthWrite: false,
+      side: THREE.DoubleSide, defines: { CANOPY_SHELL: 1 },
+      transparent: true, depthWrite: false, forceSinglePass: true,
       // Share live terrain uniforms so lighting, biomes and planting rules
       // never drift between the ground and the raised canopy.
       uniforms: this.material.uniforms,
@@ -760,13 +894,14 @@ export class Terrain {
     const split: THREE.Vector3 = u.uDistanceSplit.value;
     const min = layer === 2 ? split.x : layer === 3 ? split.y : -Infinity;
     const max = layer === 1 ? split.y : layer === 2 ? split.z : Infinity;
-    for (const ring of this.lodMeshes) ring.mesh.visible = layer === 0 ||
-      (ring.depthBounds.x <= max && ring.depthBounds.y >= min);
+    for (const ring of this.lodMeshes) {
+      ring.mesh.visible = layer === 0 || (ring.depthBounds.x <= max && ring.depthBounds.y >= min);
+      if (ring.canopy) ring.canopy.visible = ring.lod.radius * this.range > CANOPY_START_DISTANCE && (layer === 0 ||
+        (ring.depthBounds.x - MAX_CANOPY_LIFT <= max && ring.depthBounds.y + MAX_CANOPY_LIFT >= min));
+    }
     for (const ring of [this.horizon, this.outerHorizon]) {
       const active = this.horizonEnabled && ring.grid.x > 0;
       ring.mesh.visible = active && (layer === 0 || (ring.depthBounds.x <= max && ring.depthBounds.y >= min));
-      if (ring.canopy) ring.canopy.visible = active && (layer === 0 ||
-        (ring.depthBounds.x - MAX_CANOPY_LIFT <= max && ring.depthBounds.y + MAX_CANOPY_LIFT >= min));
     }
   }
 
@@ -781,8 +916,8 @@ export class Terrain {
     const sx = Math.round(this.cam.x / snap) * snap;
     const sz = Math.round(this.cam.z / snap) * snap;
     const range = this.settings.get('terrainRange', 1);
-    const horizon = this.settings.get('terrainHorizonProxy') > 0;
-    const horizonKm = this.settings.get('terrainHorizonDistance', 16);
+    const horizon = usesTerrainProxy(this.settings);
+    const horizonKm = this.settings.get('terrainHorizonDistance', 10);
     if (sx !== this.snapX || sz !== this.snapZ || range !== this.range || this.horizonEnabled !== horizon || this.horizonKm !== horizonKm) {
       this.horizonEnabled = horizon;
       this.horizonKm = horizonKm;
@@ -844,6 +979,7 @@ export class Terrain {
     });
     u.uSsdmRange.value = terrainReliefRange(s);
     u.uFogDensity.value = s.get('fogDensity', DEFAULT_FOG_DENSITY);
+    u.uHorizonHaze.value = s.get('horizonHaze', 100) / 100;
     u.uFogRange.value = terrainFogRange(this.range, this.horizonEnabled, this.horizonKm);
 
     // Sun direction is a live setting (azimuth/elevation in degrees).
@@ -899,6 +1035,7 @@ export class Terrain {
         uBiomeGrassTint: { value: BIOMES.map(() => new THREE.Color()) },
         uBiomeGrass: { value: BIOMES.map(() => new THREE.Vector3(0.85, 24, 1.1)) },
         uFogDensity: { value: DEFAULT_FOG_DENSITY },
+        uHorizonHaze: { value: 1 },
         uFogRange: { value: TERRAIN_RADIUS },
         uGrassColor: { value: new THREE.Color(0x758657) },
         uGrassColor2: { value: new THREE.Color(0x44583c) },
@@ -911,6 +1048,8 @@ export class Terrain {
         uTreeNormals: { value: null },
         uTreeNormalsDiagonal: { value: null },
         uTreeCardsReady: { value: 0 },
+        uForestDetailBounds: { value: this.elevationRings[LODS.length - 1] },
+        uGroveAlbedo: { value: null }, uGroveNormals: { value: null },
       },
     });
   }
@@ -945,9 +1084,7 @@ export class Terrain {
       inner = outer;
     });
     this.horizon.mesh.visible = this.horizonEnabled;
-    this.horizon.canopy!.visible = this.horizonEnabled;
     this.outerHorizon.mesh.visible = false;
-    this.outerHorizon.canopy!.visible = false;
     this.outerHorizon.grid.x = 0;
     this.outerHorizon.mesh.geometry.instanceCount = 0;
     if (!this.horizonEnabled || !inner) return;
@@ -962,7 +1099,6 @@ export class Terrain {
     if (useOuter) {
       this.layoutProxy(this.outerHorizon, camX, camZ, reach, OUTER_HORIZON_LOD.edge, join);
       this.outerHorizon.mesh.visible = true;
-      this.outerHorizon.canopy!.visible = true;
     }
   }
 
@@ -1078,11 +1214,12 @@ export class Terrain {
   /** Shared live inputs for terrain-anchored geometry and atmospheric haze. */
   surfaceUniforms(): Record<string, THREE.IUniform> {
     const u = this.material.uniforms;
-    const keys = [...ELEVATION_UNIFORMS, 'uLightDir', 'uFogDensity', 'uFogRange', 'uDistanceLayer', 'uDistanceSplit', 'uSurfaceGrain',
+    const keys = [...ELEVATION_UNIFORMS, 'uLightDir', 'uFogDensity', 'uFogRange', 'uHorizonHaze', 'uDistanceLayer', 'uDistanceSplit', 'uSurfaceGrain',
       'uBiomeScale', 'uBiomeSeed', 'uFallbackBiome', 'uBiomeClimateMasks', 'uBiomeSnow', 'uBiomeSurface', 'uBiomeGrass', 'uAlpineRock', 'uHorizonTerrain',
-      'uForestEnabled', 'uForestProfiles', 'uForestHorizon', 'uCanopyPixelFactor',
+      'uForestEnabled', 'uForestProfiles', 'uForestHorizon', 'uCanopyPixelFactor', 'uCanopyRasterFactor',
       'uTreeRules', 'uTreeSize', 'uTreeCrown', 'uTreeCanopy', 'uForestFloor', 'uForestCastShadows', 'uCanopyScale',
       'uTreeAtlas', 'uTreeAtlasDiagonal', 'uTreeNormals', 'uTreeNormalsDiagonal', 'uTreeCardsReady',
+      'uGroveAlbedo', 'uGroveNormals', 'uGroveHandoff', 'uGroveLayer', 'uGroveStats',
       'uShadowsReady', 'uSunNearDepth', 'uSunFarDepth', 'uSunNearMatrix', 'uSunFarMatrix', 'uSunNearCenter', 'uSunNearReach',
       'uShadowFarEnabled', 'uShadowFiltered', 'uShadowStrength'];
     return Object.fromEntries(keys.map((key) => [key, u[key]]));
@@ -1108,6 +1245,5 @@ export class Terrain {
     this.material.dispose();
     this.canopy.clear();
     this.canopyMaterial.dispose();
-    this.proxyCanopyMaterial.dispose();
   }
 }

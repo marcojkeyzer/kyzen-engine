@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { BIOMES, biomeSettingKey } from '../../settings/Biomes';
 import { TREE_SLOTS } from '../../settings/TreeTypes';
 import { DEFAULT_FOG_DENSITY, type Settings } from '../../settings/Settings';
-import { TERRAIN_RADIUS, terrainFogRange, terrainReliefRange, type Terrain } from '../../world/Terrain';
+import { TERRAIN_RADIUS, terrainFogRange, terrainReliefRange, usesTerrainProxy, type Terrain } from '../../world/Terrain';
 import { HAZE_GLSL, SKY_GLSL } from '../AtmosphereGLSL';
 import { setSurfaceDetailPhase, SURFACE_DETAIL_GLSL } from '../SurfaceDetail';
 import { SURFACE_GRAIN_GLSL } from '../three/SurfaceGrainTexture';
@@ -697,6 +697,7 @@ export class FoliagePass {
         uWind: rows4(),
         uWindResponse: rows3(),
         uFogDensity: { value: DEFAULT_FOG_DENSITY },
+        uHorizonHaze: { value: 1 },
         uFogRange: { value: TERRAIN_RADIUS },
         uLightDir: { value: this.lightDir },
       },
@@ -779,7 +780,8 @@ export class FoliagePass {
     u.uSsdmCutoffDepth.value = reliefRange > 0 ? Math.min(1, Math.log2(1 + reliefRange) / u.uLogDepthRange.value) : 1;
     u.uWindTime.value = this.windElapsed;
     u.uFogDensity.value = s.get('fogDensity', DEFAULT_FOG_DENSITY);
-    u.uFogRange.value = terrainFogRange(s.get('terrainRange', 1), s.get('terrainHorizonProxy') > 0, s.get('terrainHorizonDistance', 16));
+    u.uHorizonHaze.value = s.get('horizonHaze', 100) / 100;
+    u.uFogRange.value = terrainFogRange(s.get('terrainRange', 1), usesTerrainProxy(s), s.get('terrainHorizonDistance', 10));
 
     // Same live sun angles as the terrain, for differential lighting.
     const az = this.settings.get('sunAzimuth', 35), el = this.settings.get('sunElevation', 55);

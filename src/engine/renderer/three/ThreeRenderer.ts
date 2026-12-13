@@ -154,7 +154,7 @@ export class ThreeRenderer implements Renderer {
 
   private drawFrame(): void {
     const atmosphereTime = this.foliage?.windElapsed ?? this.elapsed;
-    this.forest?.prepare(this.camera, this.drawSize.y, atmosphereTime);
+    this.forest?.prepare(this.camera, this.viewport.y, this.drawSize.y, atmosphereTime);
     this.forest?.update(this.renderer, this.camera);
     this.sunlight?.update(this.renderer, this.camera, this.forest);
     let split = false;

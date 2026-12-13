@@ -138,7 +138,7 @@ function finishLevel(raw: MipLevel, scale: number): MipLevel {
 /** Build a full RGBA mip chain from straight-alpha sRGB pixels. Use the same
  * cutoff here and in the material's alphaTest. Intended for standalone cards,
  * not an atlas: an atlas would need independently filtered, padded tiles. */
-export function buildCutoutMipmaps(image: RgbaImage, cutoff = FOLIAGE_ALPHA_CUTOFF): MipLevel[] {
+export function buildCutoutMipmaps(image: RgbaImage, cutoff = FOLIAGE_ALPHA_CUTOFF, preserveCutout = true): MipLevel[] {
   if (!Number.isInteger(image.width) || !Number.isInteger(image.height) || image.width < 1 || image.height < 1 ||
       image.data.length !== image.width * image.height * 4) throw new RangeError('Expected a nonempty RGBA image');
   if (!(cutoff > 0 && cutoff <= 1)) throw new RangeError('Alpha cutoff must be in (0, 1]');
@@ -150,15 +150,15 @@ export function buildCutoutMipmaps(image: RgbaImage, cutoff = FOLIAGE_ALPHA_CUTO
   while (raw.width > 1 || raw.height > 1) {
     // Always resample the uncorrected alpha, so gain doesn't compound per mip.
     raw = downsample(raw);
-    levels.push(finishLevel(raw, alphaScale(raw.data, threshold, coverage * raw.width * raw.height)));
+    levels.push(finishLevel(raw, preserveCutout ? alphaScale(raw.data, threshold, coverage * raw.width * raw.height) : 1));
   }
   return levels;
 }
 
 /** Create once per source image; share the texture and alpha-tested material
  * across all card instances. Source rows start at the top (e.g. ImageData). */
-export function createCutoutTexture(image: RgbaImage, cutoff = FOLIAGE_ALPHA_CUTOFF) {
-  const levels = buildCutoutMipmaps(image, cutoff);
+export function createCutoutTexture(image: RgbaImage, cutoff = FOLIAGE_ALPHA_CUTOFF, preserveCutout = true) {
+  const levels = buildCutoutMipmaps(image, cutoff, preserveCutout);
   const { data, width, height } = levels[0];
   const texture = Object.assign(new THREE.DataTexture(data, width, height), { mipmaps: levels });
   texture.flipY = true;

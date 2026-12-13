@@ -28,6 +28,7 @@ export const SKY_GLSL = /* glsl */ `
 export const HAZE_GLSL = /* glsl */ `
   uniform float uFogDensity;
   uniform float uFogRange;
+  uniform float uHorizonHaze;
 
   float hazeVisibility(vec3 ray, float eyeHeight){
     if (uFogDensity <= 0.0) return 1.0;
@@ -37,7 +38,12 @@ export const HAZE_GLSL = /* glsl */ `
     float b = max(eyeHeight + ray.y, 0.0) / 85.0;
     float dh = abs(b - a);
     float lowAir = dh < 0.01 ? exp(-0.5 * (a + b)) : exp(-min(a, b)) * (1.0 - exp(-dh)) / dh;
-    float opticalDepth = uFogDensity * max(length(ray) - 25.0, 0.0) * (0.52 + 0.72 * lowAir);
+    // Change only the additional haze beyond the first kilometre. The
+    // nearby scene keeps its atmosphere and the distant view never gets
+    // clearer with distance just because the horizon slider is turned down.
+    float travel = max(length(ray) - 25.0, 0.0);
+    float fogTravel = min(travel, 1000.0) + uHorizonHaze * max(travel - 1000.0, 0.0);
+    float opticalDepth = uFogDensity * fogTravel * (0.52 + 0.72 * lowAir);
     // Feather the edge of the square LOD grid only as much as the chosen
     // haze allows. Very clear air leaves the edge visible at short ranges.
     float edge = smoothstep(0.74, 0.99, max(abs(ray.x), abs(ray.z)) / uFogRange);

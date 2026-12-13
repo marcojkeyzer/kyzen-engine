@@ -341,10 +341,11 @@ const baseSettings = (): SettingDef[] => [
   { key: 'valleyDepth', tab: 'Terrain', label: 'Valley incision', min: 0, max: 1, step: 0.05, value: 0.45 },
   { key: 'cragStrength', tab: 'Terrain', label: 'Crag roughness', min: 0, max: 0.6, step: 0.01, value: 0.18 },
   { key: 'terrainRange', tab: 'Terrain', label: 'Render range', min: 0.25, max: MAX_TERRAIN_RANGE, step: 0.25, value: 1 },
-  { key: 'terrainHorizonProxy', tab: 'Terrain', label: 'Distant terrain proxy', min: 0, max: 1, step: 1, toggle: true, value: 0 },
-  { key: 'terrainHorizonDistance', tab: 'Terrain', label: 'Proxy reach (km)', min: 16, max: 96, step: 2, value: 16 },
+  { key: 'terrainHorizonProxy', tab: 'Terrain', label: 'Distant terrain without forest', min: 0, max: 1, step: 1, toggle: true, value: 0 },
+  { key: 'terrainHorizonDistance', tab: 'Terrain', label: 'Terrain & forest horizon (km)', min: 10, max: 96, step: 2, value: 10 },
   { key: 'alpineRock', tab: 'Terrain', label: 'Force bare rock at high altitude', min: 0, max: 1, step: 1, toggle: true, value: 0 },
   { key: 'forestEnabled', tab: 'Terrain', label: 'Forest', min: 0, max: 1, step: 1, toggle: true, value: 0 },
+  { key: 'forestDetailDistance', tab: 'Terrain', label: 'Individual tree reach (m)', min: 800, max: 3500, step: 50, value: 1800 },
   { key: 'forestDensity', tab: 'Trees', label: 'Forest density', min: 0, max: 1, step: 0.01, value: 0.88 },
   ...Array.from({ length: TREE_SLOTS }, (_, slot) => {
     const defaults = treeDefaults(slot < STARTER_TREE_COUNT ? slot : 0);
@@ -435,6 +436,7 @@ const baseSettings = (): SettingDef[] => [
   { key: 'windFlutter', tab: 'Wind', label: 'Blade flutter', min: 0, max: 1, step: 0.05, value: 0.45 },
   { key: 'fogDensity', tab: 'View', label: 'Atmospheric haze', min: 0, max: 0.02, step: 0.000001,
     sliderStops: [0.0002, 0.002], value: DEFAULT_FOG_DENSITY },
+  { key: 'horizonHaze', tab: 'View', label: 'Horizon haze (%)', min: 0, max: 100, step: 1, value: 100 },
   { key: 'distantRenderScale', tab: 'View', label: 'Farthest render scale (%)', min: 25, max: 100, step: 5, value: 60 },
   { key: 'distantRenderStart', tab: 'View', label: 'Downscaling starts at (m)', min: 200, max: 12000, step: 50, value: 1000 },
   { key: 'distantRenderEnd', tab: 'View', label: 'Farthest scale reached at (m)', min: 500, max: 32000, step: 100, value: 6000 },

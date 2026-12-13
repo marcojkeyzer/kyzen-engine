@@ -76,16 +76,18 @@ Presentation is still controlled by the browser and monitor.
 
 The sun has its own coarse, depth-only terrain pass, so mountains outside the camera’s
 render range can still block sunlight. **Distant terrain shadows** controls the wide pass.
-Enable **Terrain → Distant terrain proxy** for a lightweight 256 m heightfield ring beyond
-the normal range. It stitches into the last detailed ring, has real depth and parallax, and
-uses simplified shading without additional forest placement.
+The forest automatically extends the ground with a lightweight 256 m heightfield ring
+beyond the normal range. Use **Terrain → Distant terrain without forest** to keep that
+ring when the forest is disabled. It stitches into the last detailed ring, has real depth
+and parallax, and uses simplified shading.
 At **Render range = 0.25**, use the proxy to keep coarse, world-aligned grass, snow, rock,
 and soil relief textures beyond the detailed terrain. The proxy also participates in
 geometric SSDM when **SSDM range = 0**.
-**Terrain → Proxy reach (km)** extends the horizon out to 96 km without increasing nearby
-geometry density. Long views switch to a stitched outer ring with 1,024 m vertex spacing,
-so the farthest terrain uses 1/16 as many tiles per square kilometre. For visible long-range
-terrain, turn down fog density.
+**Terrain → Terrain & forest horizon (km)** extends the horizon out to 96 km without
+increasing nearby geometry density. Long views switch to a stitched outer ring with
+1,024 m vertex spacing, so the farthest terrain uses 1/16 as many tiles per square kilometre.
+Reduce **View → Horizon haze (%)** to reveal distant ridges without changing the haze
+in the first kilometre.
 **Farthest render scale (%)** is the minimum resolution for terrain and trees. The renderer
 crossfades from full resolution through an intermediate resolution, beginning at
 **Downscaling starts at (m)** and reaching the minimum at **Farthest scale reached at (m)**.
@@ -148,15 +150,23 @@ handoff scales with each planted tree's height and width, so larger trees keep t
 visible farther out. Each tree switches as a whole at a staggered distance, avoiding
 speckled gaps between mesh and card silhouettes. Cards at least about 48 rendered pixels
 across can blend adjacent baked views; smaller cards still select from the full set of
-angles but only sample the nearest one. Six impostor bands and filtered lighting make
-the distant handoffs less abrupt. Offscreen card tiles are skipped by the camera draw;
-planting and shadow casters are not clipped to the camera. The far canopy uses the current
-trees’ baked crown shapes, colors, and heights; where individual crowns are too small to
-resolve, it blends their colors by projected crown area. With **Terrain → Distant terrain
-proxy** enabled, the canopy follows **Proxy reach (km)** (up to 96 km) independently of
-**Render range**. Camera movement only replants new root
-slots or roots whose terrain triangle changed. Distant bands draw fewer cards where the
-canopy already represents the grove. Nearby tree shadows
+angles but only sample the nearest one. Four world-distance impostor bands feed into
+stand snapshots farther out. **Terrain → Individual tree reach (m)** adjusts how far
+meshes and cards are drawn; lowering it leaves the distant forest in place. Reducing
+render resolution favors cheaper cards without changing planting or the density bands.
+Offscreen card tiles are skipped by the camera draw;
+planting and shadow casters are not clipped to the camera. For the far canopy, each
+biome gets two depth-baked overhead snapshots of 64 m stands built from its current
+meshes. Their crown gaps, colors, and normals are filtered over distance and spread
+through the existing planting field. The two snapshots are rotated and mixed in world
+space to break up repetition. The near proxy shades those snapshots directly on
+its slopes, with anisotropic filtering to keep crown detail visible across grazing
+angles. The outermost ring uses aggregate grove coverage and canopy color. Tiny cards
+fade into the groves rather than leaving dark specks. The forest follows **Terrain & forest horizon (km)**
+independently of **Render range**. **Jungle overlook** shows this with a 10 km reach,
+0.25 render range, and light atmospheric haze.
+Camera movement only replants new root slots or roots whose terrain triangle changed.
+Nearby tree shadows
 fade into a softer projected approximation at distance, and both use terrain shadows.
 Open **SSDM texture** inside any tree profile to adjust leaf relief, bark relief, texture
 density, and relief shading. Bark uses fractured plates and lengthwise fibers; foliage uses

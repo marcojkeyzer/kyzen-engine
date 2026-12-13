@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 
 export async function checkRenderBudget(page) {
   const result = await page.evaluate(() => {
-    const { renderer, terrain, cam } = window.__kyzen;
+    const { renderer, terrain, cam, forest } = window.__kyzen;
     const { settings } = terrain;
     const saved = settings.snapshot(), pose = cam.getPose();
     const width = renderer.viewport.x, height = renderer.viewport.y;
@@ -106,15 +106,90 @@ export async function checkRenderBudget(page) {
         return [];
       }));
       const forestOff = shot();
-      settings.apply({ ...treeFixture(0x36a339), forestEnabled: 1 });
+      settings.apply({ ...treeFixture(0x36a339), forestEnabled: 1, terrainHorizonProxy: 0 });
       const greenCanopy = shot();
+      const automaticForestProxy = outer.mesh.visible && outer.mesh.material.defines.OUTER_HORIZON === 1 && !outer.canopy &&
+        terrain.material.uniforms.uFogRange.value === 96000 && renderer.foliage.material.uniforms.uFogRange.value === 96000;
       const outerCanopyPixels = changed(center(forestOff), center(greenCanopy));
       settings.apply(treeFixture(0xdb2d26));
       const redCanopy = shot();
       const liveCanopyColor = changed(center(greenCanopy), center(redCanopy));
-      settings.apply({ terrainRange: 0.5 });
+      settings.apply({ terrainRange: 0.5, forestDetailDistance: 3500 });
       const canopyRangeStable = changed(center(redCanopy), center(shot())) === 0;
-      settings.apply({ forestEnabled: 0, terrainRange: 0.25 });
+      settings.apply({ fogDensity: 0.0003, horizonHaze: 100 });
+      const hazedCanopy = shot();
+      settings.set('horizonHaze', 5, false);
+      const clearerCanopy = changed(center(hazedCanopy), center(shot()));
+      settings.apply({ fogDensity: 0, horizonHaze: 100, distantRenderScale: 100, ...treeFixture(0x36a339) });
+      cam.setView({ position: [0, 1100, 0], target: [0, 0, -4400] });
+      const snapshotCanopy = shot();
+      const groves = terrain.material.uniforms.uGroveLayer.value;
+      const biome = settings.fallbackBiome, layer = groves[biome];
+      const { data, width: patchWidth, height: patchHeight } = forest.groveAtlases[0].mipmaps[0];
+      const patchBytes = patchWidth * patchHeight * 4;
+      const patch = data.subarray(layer * patchBytes, (layer + 1) * patchBytes);
+      const distinctGroveBakes = layer >= 0 && patch.some((v, i) => v !== data[(layer + 1) * patchBytes + i]) &&
+        patch.some((v, i) => i % 4 === 3 && v < 32) && patch.some((v, i) => i % 4 === 3 && v > 240);
+      groves[biome] = -1;
+      const snapshotCanopyPixels = changed(center(snapshotCanopy), center(shot()));
+      groves[biome] = layer;
+      // Look at a flat proxy surface just inside the requested 10 km limit.
+      // Compare baked grove sampling against the aggregate forest color, not
+      // just forest on/off: the latter could pass with smooth green terrain.
+      settings.apply({ terrainRange: 0.25, terrainHorizonDistance: 10, distantRenderScale: 100 });
+      renderer.resize(640, 400);
+      cam.setView({ position: [0, 2400, 0], target: [0, 0, -9650] });
+      const farGroveBand = (pixels) => pixels.subarray(197 * 640 * 4, 203 * 640 * 4);
+      const tenKmGroves = shot();
+      const tenKmPinned = !proxy.canopy && !outer.mesh.visible && terrain.material.uniforms.uFogRange.value === 10000;
+      groves[biome] = -1;
+      const tenKmCrownPixels = changed(farGroveBand(tenKmGroves), farGroveBand(shot()));
+      groves[biome] = layer;
+      renderer.resize(384, 240);
+      settings.apply({ terrainRange: 0.5, terrainHorizonDistance: 96, distantRenderScale: 40 });
+      frame();
+      const cardReach = () => {
+        const { count, trees } = forest.batches[1];
+        let farthest = 0;
+        for (let i = 0; i < count; i++) farthest = Math.max(farthest, Math.hypot(
+          trees.array[4 * i] + forest.origin.x - forest.lodEye.x, trees.array[4 * i + 1] + forest.origin.y - forest.lodEye.y));
+        return farthest;
+      };
+      const farthestCard = cardReach();
+      settings.apply({ forestDetailDistance: 1200 });
+      frame();
+      const shortenedCards = cardReach();
+      // Use a viewport tall enough that the previous internal-pixel LOD
+      // crossed a density band when renderScale was reduced.
+      cam.setView({ position: [0, 100, 0], target: [0, 0, -720] });
+      renderer.resize(640, 720);
+      settings.apply({ renderScale: 100, distantRenderScale: 100 });
+      frame();
+      const forestState = () => {
+        const [meshes, cards] = forest.batches;
+        return {
+          roots: forest.layoutKey, meshes: meshes.count, cards: cards.count,
+          visible: forest.visibleCards(renderer.camera)?.instanceCount ?? cards.count,
+          meshScale: forest.uniforms.uTreeLodScale.value, canopyFactor: forest.uniforms.uCanopyPixelFactor.value,
+          refreshes: forest.cache.fullRefreshes + forest.cache.incrementalRefreshes,
+          slots: cards.fade.array.slice(0, 3 * cards.count),
+        };
+      };
+      const stableForest = forestState();
+      const heightBeforeResize = gl.drawingBufferHeight;
+      const rasterBeforeResize = forest.uniforms.uCanopyRasterFactor.value;
+      settings.apply({ renderScale: 50, distantRenderScale: 40 });
+      frame();
+      const scaledForest = forestState();
+      const stableTreeResolution = stableForest.meshes > 0 && stableForest.cards > 1000 &&
+        heightBeforeResize === 720 && gl.drawingBufferHeight === 360 &&
+        forest.uniforms.uCanopyRasterFactor.value > rasterBeforeResize &&
+        scaledForest.meshes < stableForest.meshes && scaledForest.meshScale < stableForest.meshScale &&
+        Object.keys(stableForest).filter(key => key !== 'meshes' && key !== 'meshScale').every(key => key === 'slots'
+          ? stableForest.slots.length === scaledForest.slots.length && stableForest.slots.every((v, i) => i % 3 === 1 || v === scaledForest.slots[i])
+          : stableForest[key] === scaledForest[key]);
+      renderer.resize(384, 240);
+      settings.apply({ forestEnabled: 0, terrainHorizonProxy: 1, terrainRange: 0.25, renderScale: 100 });
 
       cam.setView({ position: [0, 800, 0], target: [0, 0, -4000] });
       settings.apply({ grassHeight: 1.5, ssdmRange: 0 });
@@ -199,7 +274,7 @@ export async function checkRenderBudget(page) {
       for (let i = 0; i < 60; i++) renderer.budget.sample(40);
       renderer.render({});
       const adaptive = [gl.drawingBufferWidth, gl.drawingBufferHeight, renderer.foliage.fbo.width, renderer.foliage.fbo.height];
-      return { sameBoundary, distinctTiles, proxyPixels, extendedHorizon, stitchedOuter, proxyTiles, oldTiles, cullMatches, longHorizonPixels, outerReliefPixels, outerCanopyPixels, liveCanopyColor, canopyRangeStable, proxyReliefRange, noFade, reliefPastDetail, farLayerRelief, noFadeScaleChange, noFadeResized, unlimitedRelief, cutRelief, distantTexture, noSoftnessSettings, stillHaze, unchangedNear, reducedSize, middleSize, intermediateSize, renderedMiddlePixels, renderedDistantPixels, laterTransition, downscaledPixels, fullResolution,
+      return { sameBoundary, distinctTiles, proxyPixels, extendedHorizon, stitchedOuter, proxyTiles, oldTiles, cullMatches, longHorizonPixels, outerReliefPixels, outerCanopyPixels, liveCanopyColor, canopyRangeStable, automaticForestProxy, clearerCanopy, distinctGroveBakes, snapshotCanopyPixels, tenKmPinned, tenKmCrownPixels, farthestCard, shortenedCards, stableTreeResolution, proxyReliefRange, noFade, reliefPastDetail, farLayerRelief, noFadeScaleChange, noFadeResized, unlimitedRelief, cutRelief, distantTexture, noSoftnessSettings, stillHaze, unchangedNear, reducedSize, middleSize, intermediateSize, renderedMiddlePixels, renderedDistantPixels, laterTransition, downscaledPixels, fullResolution,
         particles, scaled, sameAspect, adaptive };
     } finally {
       settings.apply(saved);
@@ -218,8 +293,12 @@ export async function checkRenderBudget(page) {
     `Expected nested coarser terrain and equivalent frustum culling: ${report}`);
   assert.ok(result.outerReliefPixels > 200 && result.proxyReliefRange === 2048,
     `Expected SSDM material at ~60 km with budgeted displacement confined to the 0.25 detail range: ${report}`);
-  assert.ok(result.outerCanopyPixels > 200 && result.liveCanopyColor > 200 && result.canopyRangeStable,
+  assert.ok(result.outerCanopyPixels > 200 && result.liveCanopyColor > 200 && result.canopyRangeStable && result.automaticForestProxy && result.clearerCanopy > 200,
     `Expected the live tree canopy at ~60 km, independent of detail range: ${report}`);
+  assert.ok(result.distinctGroveBakes && result.snapshotCanopyPixels > 200 && result.farthestCard > 2000 && result.farthestCard <= 3500.01 && result.shortenedCards > 1000 && result.shortenedCards <= 1200.01,
+    `Expected contrasting whole-stand bakes on the canopy after retiring the outer tree-card bands: ${report}`);
+  assert.ok(result.tenKmPinned && result.tenKmCrownPixels > 60, `Expected recognizable baked grove detail near 10 km on the low-range proxy: ${report}`);
+  assert.ok(result.stableTreeResolution, `Changing render resolution must reduce mesh work without changing forest roots or canopy coverage: ${report}`);
   assert.ok(result.noFade && result.reliefPastDetail > 200 && result.farLayerRelief > 200 && result.noFadeScaleChange > 200 && result.noFadeResized,
     `Expected unlimited geometric SSDM to draw at reduced resolution on the terrain proxy and respond to scale changes: ${report}`);
   assert.ok(result.unlimitedRelief > 100 && result.cutRelief === 0 && result.distantTexture > 100,

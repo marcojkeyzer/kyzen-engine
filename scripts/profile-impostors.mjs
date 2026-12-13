@@ -142,7 +142,7 @@ try {
           diagnostic.blending = 2; // THREE.AdditiveBlending; alpha=1 gives one count per red channel step
           const shaded = 'outColor = linearToOutputTexel(vec4(hazed, 1.0));';
           if (!diagnostic.fragmentShader.includes(shaded)) throw new Error('Card shader changed; update overlap hook');
-          const cut = /if \(card\.a < ([\d.]+)\) discard;/;
+          const cut = /if \(card\.a < (cutoff)\) discard;/;
           if (!cut.test(diagnostic.fragmentShader)) throw new Error('Card cutoff changed; update overlap hook');
           diagnostic.fragmentShader = diagnostic.fragmentShader
             .replace(cut, 'if (card.a < $1) { outColor = vec4(0.0, 1.0 / 255.0, 0.0, 1.0); return; }')

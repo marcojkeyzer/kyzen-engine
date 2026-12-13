@@ -6,9 +6,11 @@ import { LEAF_STYLES, TREE_SLOTS } from '../settings/TreeTypes';
 const PROFILE_COUNT = BIOMES.length * TREE_SLOTS;
 
 export const TREE_SITE_SPACING = 8;
-// The last tier of side impostors fades away into the elevated canopy.
-export const GROVE_IMPOSTOR_FAR = 7800;
-export const GROVE_IMPOSTOR_FADE = 1600;
+// Shared by the card handoff and the raised grove snapshot pass.
+export const GROVE_PATCH_SPAN = 64;
+export const GROVE_VARIANTS = 2;
+export const GROVE_CARD_START = 2830;
+export const GROVE_CARD_END = 3510;
 // Shared with the canopy shader so CPU and GPU plant the same crown sizes.
 export const TREE_MIN_HEIGHT = 12;
 export const TREE_HEIGHT_RANDOM = 13;
@@ -29,6 +31,7 @@ export function forestUniforms() {
     uForestProfiles: { value: BIOMES.map(() => new Vector3()) }, // density, minimum up-facing cosine, treeline
     uForestHorizon: { value: new Vector2(1042, 1262) },
     uCanopyPixelFactor: { value: 0.0016 },
+    uCanopyRasterFactor: { value: 0.0016 },
     uTreeRules: { value: Array.from({ length: PROFILE_COUNT }, () => new Vector4()) },
     uTreeSize: { value: Array.from({ length: PROFILE_COUNT }, () => new Vector4(1, 1, 0, 1)) },
     uTreeCrown: { value: Array.from({ length: PROFILE_COUNT }, () => new Vector2()) },
@@ -36,6 +39,9 @@ export function forestUniforms() {
     uForestFloor: { value: BIOMES.map(() => -100) },
     uForestCastShadows: { value: true },
     uCanopyScale: { value: BIOMES.map(() => 1) },
+    uGroveHandoff: { value: new Vector2(GROVE_CARD_START, GROVE_CARD_END) },
+    uGroveLayer: { value: BIOMES.map(() => -1) },
+    uGroveStats: { value: Array.from({ length: BIOMES.length * GROVE_VARIANTS }, () => new Vector4()) },
   };
 }
 
@@ -207,7 +213,7 @@ export const CANOPY_FIELD_GLSL = (cardWidth: number, views: number, layers: numb
   }
 
   float canopyCrown(vec2 xz, uint seed, float threshold, float probability, int biome,
-                    float weights[TREE_SLOTS], float total, float footprint, vec2 crown, float expected,
+                    float weights[TREE_SLOTS], float total, float footprint, vec2 crown, float expected, float groveBlend,
                     out float dome, out float variation, out vec2 radial, out vec2 crownUv, out float detail, out int species,
                     out vec3 average){
     ivec2 cell = ivec2(floor(xz / ${TREE_SITE_SPACING}.0));
@@ -217,7 +223,7 @@ export const CANOPY_FIELD_GLSL = (cardWidth: number, views: number, layers: numb
     bool found = false;
     int base = biome * TREE_SLOTS;
     float fine = 0.0;
-    float resolved = (1.0 - smoothstep(0.32, 0.92, footprint / ${TREE_SITE_SPACING}.0)) *
+    float resolved = (1.0 - groveBlend) * (1.0 - smoothstep(0.32, 0.92, footprint / ${TREE_SITE_SPACING}.0)) *
       (1.0 - smoothstep(16.0, 24.0, crown.y * 29.0));
     detail = resolved;
     // Weight the colors by visible crown area, not just planting frequency:
@@ -286,11 +292,12 @@ export const CANOPY_FIELD_GLSL = (cardWidth: number, views: number, layers: numb
   }
 
   float distantCanopy(vec2 xz, float distanceToCanopy, int biome, float altitude, float up, uint seed, float footprint,
-                      out float coverage, out float dome, out float variation, out vec2 radial, out vec2 crownUv,
+                      float groveBlend, out float coverage, out float expected, out float dome, out float variation,
+                      out vec2 radial, out vec2 crownUv,
                       out float mottle, out float detail, out int species, out vec3 average){
     species = -1;
     average = vec3(0.0);
-    coverage = 0.0; dome = 0.0; variation = 0.5; radial = vec2(0.0); crownUv = vec2(0.5); mottle = 0.5; detail = 1.0;
+    coverage = 0.0; expected = 0.0; dome = 0.0; variation = 0.5; radial = vec2(0.0); crownUv = vec2(0.5); mottle = 0.5; detail = 1.0;
     if (!uForestEnabled || distanceToCanopy <= uForestHorizon.x) return 0.0;
     vec3 profile = uForestProfiles[biome];
     if (profile.x <= 0.0 || altitude >= profile.z) return 0.0;
@@ -304,9 +311,9 @@ export const CANOPY_FIELD_GLSL = (cardWidth: number, views: number, layers: numb
     float threshold = groveThreshold(profile.x);
     float clump = groveField(xz, seed).x;
     float probability = treeSiteProbability(profile.x);
-    float expected = canopyOccupancy(probability, groveEdge(threshold, clump), slopeCoverage, crown.x, clump);
+    expected = canopyOccupancy(probability, groveEdge(threshold, clump), slopeCoverage, crown.x, clump);
     coverage = canopyCrown(xz, seed, threshold, probability, biome, weights, total, footprint, crown,
-      expected, dome, variation, radial, crownUv, detail, species, average);
+      expected, groveBlend, dome, variation, radial, crownUv, detail, species, average);
     mottle = 0.35 * filteredCanopyNoise(xz, seed + 613u, 8.0, footprint)
       + 0.25 * filteredCanopyNoise(xz, seed + 727u, 23.0, footprint)
       + 0.20 * filteredCanopyNoise(xz, seed + 811u, 71.0, footprint)

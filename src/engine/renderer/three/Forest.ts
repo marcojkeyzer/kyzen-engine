@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import type { Settings } from '../../settings/Settings';
 import { BIOMES, biomeSettingKey } from '../../settings/Biomes';
 import { CANOPY_START_DISTANCE, elevationKey, TERRAIN_RADIUS, type Terrain } from '../../world/Terrain';
-import { FOREST_FIELD_GLSL, GROVE_IMPOSTOR_FADE, GROVE_IMPOSTOR_FAR, groveNoise as groves, TREE_HEIGHT_GROVE, TREE_HEIGHT_RANDOM, TREE_MIN_HEIGHT, TREE_SITE_SPACING, TREE_WIDTH_BASE, TREE_WIDTH_GROVE, TREE_WIDTH_RANDOM, treeRandom as random, treeSiteProbability } from '../../world/ForestField';
+import { FOREST_FIELD_GLSL, GROVE_CARD_START, GROVE_CARD_END, GROVE_VARIANTS, groveNoise as groves, TREE_HEIGHT_GROVE, TREE_HEIGHT_RANDOM, TREE_MIN_HEIGHT, TREE_SITE_SPACING, TREE_WIDTH_BASE, TREE_WIDTH_GROVE, TREE_WIDTH_RANDOM, treeRandom as random, treeSiteProbability } from '../../world/ForestField';
 import { HAZE_GLSL, SKY_GLSL } from '../AtmosphereGLSL';
 import { DISTANCE_LAYER_GLSL } from '../DistanceLayers';
 import { SUN_SHADOW_GLSL } from '../SunlightGLSL';
@@ -12,24 +12,25 @@ import { SURFACE_DETAIL_GLSL } from '../SurfaceDetail';
 import type { createTreeReliefTextures } from './TreeReliefTextures';
 import { TREE_SLOTS, type TreeShape } from '../../settings/TreeTypes';
 import { bakeTreeCard, buildTreeCard, buildTreeMesh, packTreeCards, TREE_CARD_BOTTOM, TREE_CARD_LAYERS, TREE_CARD_TOP, TREE_CARD_VIEWS, TREE_CARD_WIDTH } from './TreeAssets';
+import { bakeGrove, type GroveTree } from './GroveSnapshots';
 import { FOREST_GROUND_LOOKUP, FOREST_ROOT_BLOCK as ROOT_BLOCK, ForestGroundCache } from './ForestGroundCache';
 
 // The elevated shell fills in the crown mass. Progressively sampled groups
 // of actual tree sites supply side silhouettes, including along ridgelines.
 const BANDS = [
-  { step: TREE_SITE_SPACING, radius: 640, blend: 300 },
+  { step: TREE_SITE_SPACING, radius: CANOPY_START_DISTANCE + 80, blend: 160 },
   // Intermediate strides smooth density steps. Their bands start earlier
   // than the old four-band setup to keep the total card budget comparable.
   { step: 16, radius: 1180, blend: 330 },
   { step: 24, radius: 1800, blend: 470 },
-  // The canopy carries interior density here. Keep silhouettes without
-  // spending the same card budget where crowns are only a handful of pixels.
-  { step: 40, radius: 2830, blend: 680 },
-  { step: 56, radius: 4070, blend: 900 },
-  { step: 80, radius: GROVE_IMPOSTOR_FAR - GROVE_IMPOSTOR_FADE, blend: GROVE_IMPOSTOR_FADE },
+  // The last sparse cards hand off to depth-baked whole stands.
+  { step: 40, radius: GROVE_CARD_START, blend: GROVE_CARD_END - GROVE_CARD_START },
 ];
 const ORIGIN_STEP = 64;
-const SCALE_MAX = 1.4;
+const SCALE_MAX = 1.15;
+const groveFadeStart = (reach: number) => Math.min(GROVE_CARD_START, reach * 0.80);
+const individualReach = (settings: Settings) => Math.min(GROVE_CARD_END,
+  settings.get('forestDetailDistance', 1800), TERRAIN_RADIUS * settings.get('terrainRange', 1));
 // Stagger whole-tree mesh/card switches over a broad, size-relative band.
 // Sharing the same threshold preserves silhouettes without a forest-wide pop.
 const MESH_FADE_START = 30;
@@ -38,17 +39,12 @@ const MESH_REFERENCE_SIZE = 22; // metres; keep the existing handoff for a typic
 const LOD_PACK_STEP = 32;
 const LOD_PACK_PADDING = Math.hypot(LOD_PACK_STEP / 2, LOD_PACK_STEP / 2);
 const capacity = (radius: number, step: number) => (2 * Math.ceil(radius / step) + 2) ** 2;
-const TREE_CAPACITY = BANDS.reduce((total, { step, radius, blend }, band) =>
-  total + capacity((radius + blend) * (band === 0 ? SCALE_MAX : 1), step), 0);
+const TREE_CAPACITY = BANDS.reduce((total, { step, radius, blend }) =>
+  total + capacity(radius + blend, step), 0);
+const BAND_ENDS = BANDS.map(({ radius, blend }) => radius + blend);
 
-function bandEnd(band: number, scale: number): number {
-  const { radius, blend } = BANDS[band];
-  return band === 0 ? Math.max((radius + blend) * scale, CANOPY_START_DISTANCE + 120) : radius + blend;
-}
-
-function bandFade(d: number, band: number, end: number): number {
-  const start = band === 0 ? Math.max(end - 380, CANOPY_START_DISTANCE + 80) : BANDS[band].radius;
-  return THREE.MathUtils.smoothstep(d, start, end);
+function bandFade(d: number, band: number): number {
+  return THREE.MathUtils.smoothstep(d, BANDS[band].radius, BAND_ENDS[band]);
 }
 
 const VERTEX = /* glsl */ `
@@ -67,6 +63,7 @@ const VERTEX = /* glsl */ `
     flat varying int vCardAsset;
     #ifndef FOREST_SHADOW
       flat varying vec3 vTreeTransform; // yaw axis, width-to-height normal scale
+      flat varying float vCardLayerRoll;
     #endif
   #endif
   #ifndef FOREST_SHADOW
@@ -151,6 +148,7 @@ const VERTEX = /* glsl */ `
       vCardAsset = type;
       #ifndef FOREST_SHADOW
         vTreeTransform = vec3(turn[0], treeWidth / treeHeight);
+        vCardLayerRoll = fract(aFade.x * 163.79 + 0.37);
       #endif
       #ifdef FOREST_SHADOW
         vec3 toEye = uLightDir;
@@ -246,6 +244,7 @@ const FRAGMENT = /* glsl */ `
     #ifndef FOREST_SHADOW
       uniform highp sampler2DArray uTreeNormals, uTreeNormalsDiagonal;
       flat varying vec3 vTreeTransform;
+      flat varying float vCardLayerRoll;
     #endif
   #endif
   #ifndef FOREST_SHADOW
@@ -328,7 +327,13 @@ const FRAGMENT = /* glsl */ `
       float depth = 1.0 / gl_FragCoord.w;
       if (skipTerrainLayer(depth)) discard;
       float layerCoverage = nearLayerCoverage(depth);
-      if (layerCoverage < 1.0 && layerDither(gl_FragCoord.xy + vec2(13, 79)) >= layerCoverage) discard;
+      #ifdef FOREST_CARD
+        // Keep a coherent tree silhouette throughout a resolution-layer
+        // handoff. Pixel dithering leaves little dark holes in small cards.
+        if (vCardLayerRoll >= layerCoverage || cardFootprint >= 0.36) discard;
+      #else
+        if (layerCoverage < 1.0 && layerDither(gl_FragCoord.xy + vec2(13, 79)) >= layerCoverage) discard;
+      #endif
     #endif
     #include <logdepthbuf_fragment>
     #ifdef FOREST_CARD
@@ -356,7 +361,11 @@ const FRAGMENT = /* glsl */ `
           normalMix = angularBlend * next.a / max(coverage, 0.0001);
           card = vec4(mix(card.rgb, next.rgb, normalMix), coverage);
         }
-        if (card.a < ${FOLIAGE_ALPHA_CUTOFF.toFixed(3)}) discard;
+        // Coverage-preserving mips are useful while a crown is resolved.
+        // When it is only a couple of pixels wide, let that cutout dissolve
+        // into the grove instead of leaving an isolated opaque dot.
+        float cutoff = mix(${FOLIAGE_ALPHA_CUTOFF.toFixed(3)}, 1.0, smoothstep(0.16, 0.36, cardFootprint));
+        if (card.a < cutoff) discard;
         float lodLighting = 0.61 + 0.28 * max(0.0, uLightDir.y);
         float normalDetail = 1.0 - smoothstep(0.085, 0.19, cardFootprint);
         if (normalDetail > 0.0) {
@@ -455,6 +464,9 @@ export class Forest {
   private batches?: [Batch, Batch];
   private atlas?: THREE.CompressedArrayTexture;
   private extraAtlases: THREE.CompressedArrayTexture[] = [];
+  private readonly groveBakes = new Map<number, { key: string; patches: ReturnType<typeof bakeGrove>[] }>();
+  private groveAtlases: THREE.CompressedArrayTexture[] = [];
+  private groveRevision = -1;
   private nearBatches: Batch[] = [];
   private treeAssets = new Map<string, ReturnType<typeof this.bakeAsset>>();
   private assetKey = '';
@@ -609,7 +621,7 @@ export class Forest {
     // Share near root buffers; the vertex shader rejects other profiles via
     // the cached biome/slot tag and the current slot-to-asset mapping.
     for (const { tree } of assets.values()) {
-      this.nearBatches.push(this.batch(tree, capacity(bandEnd(0, SCALE_MAX), BANDS[0].step), 'FOREST_MESH', this.nearBatches.length, this.nearBatches[0]));
+      this.nearBatches.push(this.batch(tree, capacity(BAND_ENDS[0], BANDS[0].step), 'FOREST_MESH', this.nearBatches.length, this.nearBatches[0]));
     }
     const cards = this.batches?.[1] ?? this.batch(buildTreeCard(), TREE_CAPACITY, 'FOREST_CARD');
     this.batches = [this.nearBatches[0], cards];
@@ -618,6 +630,58 @@ export class Forest {
       this.cache = new ForestGroundCache(this.uniforms);
       this.uniforms.uForestGround.value = this.cache.target.texture;
     }
+  }
+
+  private syncGroves(): void {
+    if (this.groveRevision === this.settings.revision) return;
+    this.groveRevision = this.settings.revision;
+    const assets = [...this.treeAssets.entries()];
+    const sizes: THREE.Vector4[] = this.uniforms.uTreeSize.value;
+    const rules: THREE.Vector4[] = this.uniforms.uTreeRules.value;
+    let dirty = false;
+    this.settings.biomes.forEach(({ active }, biome) => {
+      const trees: (GroveTree & { id: string })[] = [];
+      if (active) for (let slot = 0; slot < TREE_SLOTS; slot++) {
+        const i = biome * TREE_SLOTS + slot, size = sizes[i], rule = rules[i];
+        if (rule.x <= 0 || size.w <= 0 || !assets[size.z]) continue;
+        const [id, asset] = assets[size.z];
+        trees.push({ id, tree: asset.tree, radius: asset.diameter * 0.5,
+          heightScale: size.x, widthScale: size.y, weight: rule.x });
+      }
+      const key = JSON.stringify(trees.map(t => [t.id, t.heightScale, t.widthScale, t.weight / trees[0].weight]));
+      const old = this.groveBakes.get(biome);
+      if (old?.key === key || (!old && trees.length === 0)) return;
+      dirty = true;
+      if (old) this.disposeGroves(old.patches);
+      if (!trees.length) this.groveBakes.delete(biome);
+      else this.groveBakes.set(biome, { key, patches: Array.from({ length: GROVE_VARIANTS }, (_, i) =>
+        bakeGrove(trees, 4141 + biome * 101 + i * 601)) });
+    });
+    if (!dirty) return;
+    const layers: number[] = this.uniforms.uGroveLayer.value;
+    const stats: THREE.Vector4[] = this.uniforms.uGroveStats.value;
+    layers.fill(-1);
+    const patches: ReturnType<typeof bakeGrove>[] = [];
+    for (const [biome, entry] of this.groveBakes) {
+      layers[biome] = patches.length;
+      for (const patch of entry.patches) {
+        stats[patches.length].set(patch.mean.r, patch.mean.g, patch.mean.b, patch.coverage);
+        patches.push(patch);
+      }
+    }
+    this.groveAtlases.forEach(atlas => atlas.dispose());
+    this.groveAtlases = patches.length ? [packTreeCards(patches.map(p => p.albedo)), packTreeCards(patches.map(p => p.normal))] : [];
+    for (const atlas of this.groveAtlases) {
+      atlas.wrapS = atlas.wrapT = THREE.RepeatWrapping;
+      atlas.anisotropy = 4;
+      atlas.needsUpdate = true;
+    }
+    this.uniforms.uGroveAlbedo.value = this.groveAtlases[0] ?? null;
+    this.uniforms.uGroveNormals.value = this.groveAtlases[1] ?? null;
+  }
+
+  private disposeGroves(patches: ReturnType<typeof bakeGrove>[]): void {
+    for (const { albedo, normal } of patches) { albedo.dispose(); normal.dispose(); }
   }
 
   private batch(base: THREE.BufferGeometry, capacity: number, mode: string, type = 0, shared?: Batch): Batch {
@@ -656,12 +720,12 @@ export class Forest {
     return { mesh, caster, capture, trees, fade, count: 0, dirty: false };
   }
 
-  private layout(x: number, z: number, scale: number, density: number, range: number, seed: number): void {
+  private layout(x: number, z: number, density: number, range: number, seed: number): void {
     this.origin.set(x, z);
     this.group.position.set(x, 0, z);
     this.casters.position.copy(this.group.position);
     this.captureGroup.position.copy(this.group.position);
-    const params = `${scale}:${density}:${range}:${seed}`;
+    const params = `${density}:${range}:${seed}`;
     if (params !== this.layoutParams) {
       this.layoutParams = params;
       this.tileCache.clear();
@@ -672,10 +736,9 @@ export class Forest {
     const required = new Set<string>();
     const updatedBlocks: number[] = [];
     for (const [band, { step }] of BANDS.entries()) {
-      const previousEnd = band > 0 ? bandEnd(band - 1, scale) : 0;
-      const inner = band === 0 ? 0 : (band === 1 ? Math.max(previousEnd - 380, CANOPY_START_DISTANCE + 80) : BANDS[band - 1].radius);
+      const inner = band === 0 ? 0 : BANDS[band - 1].radius;
       if (range <= inner) break;
-      const packOuter = Math.min(range, bandEnd(band, scale)) + ORIGIN_STEP;
+      const packOuter = Math.min(range, BAND_ENDS[band]) + ORIGIN_STEP;
       const edge = 4 * step;
       const stride = step / TREE_SITE_SPACING;
       const innerPad = Math.max(0, inner - ORIGIN_STEP);
@@ -768,7 +831,8 @@ export class Forest {
   private populate(batches: [Batch, Batch], scale: number, heightFactor: number, widthFactor: number, altitude: number, seed: number, range: number): void {
     for (const b of batches) { b.count = 0; b.dirty = false; }
     const { x: eyeX, y: eyeZ } = this.lodEye;
-    const ends = BANDS.map((_, band) => bandEnd(band, scale));
+    const shortenHandoff = range < GROVE_CARD_END;
+    const groveStart = groveFadeStart(range);
     const meshRange = MESH_FADE_END * scale / MESH_REFERENCE_SIZE;
     this.localCardCount = 0;
     let cardSpanCount = 0;
@@ -776,7 +840,7 @@ export class Forest {
     for (const tile of this.tiles) {
       const cardStart = batches[1].count;
       const { trees, band } = tile;
-      const cardCut = Math.min(range, ends[band]);
+      const cardCut = Math.min(range, BAND_ENDS[band]);
       for (let i = 0; i < trees.length; i += 4) {
         const wx = trees[i], wz = trees[i + 1];
         const dx = wx - eyeX, dz = wz - eyeZ;
@@ -790,8 +854,12 @@ export class Forest {
         const stable = random(Math.floor(wx / TREE_SITE_SPACING), Math.floor(wz / TREE_SITE_SPACING), seed + 5209);
         // Use the same roll on both sides of a handoff. Even if two tiers
         // pick the same world site it is never drawn twice at the seam.
-        if (stable < bandFade(d, band, ends[band])) continue;
-        if (band > 0 && stable >= bandFade(d, band - 1, ends[band - 1])) continue;
+        if (stable < bandFade(d, band)) continue;
+        if (band > 0 && stable >= bandFade(d, band - 1)) continue;
+        // Low terrain ranges truncate one of the intermediate bands. Roll
+        // independently of the band handoff so the joined density fades once.
+        if (shortenHandoff && d > groveStart && random(Math.floor(wx / TREE_SITE_SPACING),
+          Math.floor(wz / TREE_SITE_SPACING), seed + 5309) < THREE.MathUtils.smoothstep(d, groveStart, range)) continue;
         const height = trees[i + 2], width = trees[i + 3];
         // The CPU only knows a root's base size, not its planted profile.
         // Submit potential meshes conservatively; the ground tag and real
@@ -840,23 +908,32 @@ export class Forest {
     }
   }
 
-  prepare(camera: THREE.PerspectiveCamera, drawHeight: number, windTime = 0): void {
-    const pixelsPerRadian = drawHeight * camera.projectionMatrix.elements[5];
-    this.scale = THREE.MathUtils.clamp(Math.round(pixelsPerRadian / (720 * Math.sqrt(3)) * 10) / 10, 0.7, SCALE_MAX);
-    // Use analytic canopy coverage sooner at lower resolutions. Keep the
-    // maximum resolved radius bounded even at very high display resolutions.
-    this.uniforms.uCanopyPixelFactor.value = Math.max(0.0016, 2 / Math.max(1, pixelsPerRadian));
+  prepare(camera: THREE.PerspectiveCamera, viewportHeight: number, drawHeight: number, windTime = 0): void {
+    const projectionScale = camera.projectionMatrix.elements[5];
+    const displayPixelsPerRadian = viewportHeight * projectionScale;
+    const rasterPixelsPerRadian = drawHeight * projectionScale;
+    // Adapt triangle cost, not planting density: every mesh candidate has a
+    // card at the same root. The fixed world bands never see this scale.
+    this.scale = THREE.MathUtils.clamp(Math.round(rasterPixelsPerRadian / (720 * Math.sqrt(3)) * 10) / 10, 0.5, SCALE_MAX);
+    // Keep canopy coverage stable under internal scaling; filter only the
+    // baked material at its raster footprint.
+    this.uniforms.uCanopyPixelFactor.value = Math.max(0.0016, 2 / Math.max(1, displayPixelsPerRadian));
+    this.uniforms.uCanopyRasterFactor.value = 2 / Math.max(1, rasterPixelsPerRadian);
     this.uniforms.uTreeLodScale.value = this.scale / MESH_REFERENCE_SIZE;
     // Bake the cards before the terrain pass so the raised canopy can sample
     // the same tree textures on its very first frame.
     if (this.settings.get('forestEnabled') > 0) {
       this.syncAssets();
+      this.syncGroves();
       this.syncRelief();
       this.syncWind(windTime);
     }
     // The shell starts at a fixed world distance, independent of render range;
     // fade it in away from that inner edge.
     this.uniforms.uForestHorizon.value.set(CANOPY_START_DISTANCE, CANOPY_START_DISTANCE + 80);
+    // Fade per-site crown queries into the inexpensive grove bake well
+    // before the last sparse cards disappear from the silhouette.
+    this.uniforms.uGroveHandoff.value.set(CANOPY_START_DISTANCE + 80, Math.min(1050, individualReach(this.settings)));
   }
 
   update(renderer: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera): void {
@@ -901,7 +978,7 @@ export class Forest {
     this.eye.setFromMatrixPosition(camera.matrixWorld);
     const x = Math.round(this.eye.x / ORIGIN_STEP) * ORIGIN_STEP;
     const z = Math.round(this.eye.z / ORIGIN_STEP) * ORIGIN_STEP;
-    const range = TERRAIN_RADIUS * this.settings.get('terrainRange', 1);
+    const range = individualReach(this.settings);
     const seed = this.settings.get('terrainSeed');
     const baseHeight = TREE_MIN_HEIGHT + TREE_HEIGHT_RANDOM + TREE_HEIGHT_GROVE;
     const baseWidth = baseHeight * (TREE_WIDTH_BASE + TREE_WIDTH_GROVE * 1.04 + TREE_WIDTH_RANDOM);
@@ -917,12 +994,12 @@ export class Forest {
     const tallestCenter = treeline + 0.5 * baseHeight * heightFactor;
     const altitude = Math.max(0, Math.floor(this.eye.y / LOD_PACK_STEP) * LOD_PACK_STEP - tallestCenter);
     const scale = this.scale;
-    const key = `${x}:${z}:${scale}:${density}:${range}:${seed}`;
+    const key = `${x}:${z}:${density}:${range}:${seed}`;
     const moved = key !== this.layoutKey;
-    if (moved) { this.layoutKey = key; this.layout(x, z, scale, density, range, seed); }
+    if (moved) { this.layoutKey = key; this.layout(x, z, density, range, seed); }
     const lx = Math.round(this.eye.x / LOD_PACK_STEP) * LOD_PACK_STEP;
     const lz = Math.round(this.eye.z / LOD_PACK_STEP) * LOD_PACK_STEP;
-    const packingKey = `${lx}:${lz}:${heightFactor}:${widthFactor}:${altitude}`;
+    const packingKey = `${lx}:${lz}:${heightFactor}:${widthFactor}:${altitude}:${scale}`;
     if (moved || reenabled || packingKey !== this.meshPackingKey || !this.populated) {
       this.meshPackingKey = packingKey;
       this.lodEye.set(lx, lz);
@@ -1063,6 +1140,9 @@ export class Forest {
     for (const asset of this.treeAssets.values()) this.disposeAsset(asset);
     this.atlas?.dispose();
     this.extraAtlases.forEach((atlas) => atlas.dispose());
+    this.groveAtlases.forEach(atlas => atlas.dispose());
+    for (const { patches } of this.groveBakes.values()) this.disposeGroves(patches);
+    this.groveBakes.clear();
     this.cache?.dispose();
   }
 }

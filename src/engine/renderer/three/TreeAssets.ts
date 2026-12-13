@@ -185,7 +185,8 @@ export function buildTreeCard(): THREE.BufferGeometry {
 
 /** Orthographic, depth-tested bake of mesh albedo and object-space normals.
  * Four samples per pixel preserve thin silhouettes without stroking branches. */
-export function bakeTreeCard(tree: THREE.BufferGeometry, angle: number, overhead = false) {
+export function bakeTreeCard(tree: THREE.BufferGeometry, angle: number, overhead = false,
+                             span = TREE_CARD_WIDTH, grove = false) {
   const width = 128, size = 2 * width;
   const position = tree.getAttribute('position'), normals = tree.getAttribute('normal'), colors = tree.getAttribute('color');
   const foliage = tree.getAttribute('aFoliage');
@@ -194,8 +195,8 @@ export function bakeTreeCard(tree: THREE.BufferGeometry, angle: number, overhead
   const x = new Float32Array(position.count), y = new Float32Array(position.count), z = new Float32Array(position.count);
   for (let i = 0; i < x.length; i++) {
     const px = position.getX(i), py = position.getY(i), pz = position.getZ(i);
-    x[i] = size * (0.5 + (overhead ? px : px * cos - pz * sin) / TREE_CARD_WIDTH);
-    y[i] = size * (overhead ? 0.5 + pz / TREE_CARD_WIDTH : (TREE_CARD_TOP - py) / (TREE_CARD_TOP - TREE_CARD_BOTTOM));
+    x[i] = size * (0.5 + (overhead ? px : px * cos - pz * sin) / span);
+    y[i] = size * (overhead ? 0.5 + pz / span : (TREE_CARD_TOP - py) / (TREE_CARD_TOP - TREE_CARD_BOTTOM));
     z[i] = overhead ? py : px * sin + pz * cos;
   }
   const depth = new Float32Array(size * size).fill(-Infinity);
@@ -224,7 +225,7 @@ export function bakeTreeCard(tree: THREE.BufferGeometry, angle: number, overhead
     }
   }
   const albedo = new Uint8ClampedArray(width * width * 4), normal = new Uint8ClampedArray(albedo.length);
-  let leafWeight = new Float32Array(width * width), coverageWeight = new Float32Array(width * width);
+  let leafWeight = new Float32Array(grove ? 0 : width * width), coverageWeight = new Float32Array(leafWeight.length);
   const encode = (v: number) => 255 * (v <= 0.0031308 ? 12.92 * v : 1.055 * v ** (1 / 2.4) - 0.055);
   let area = 0, radius = 0;
   for (let row = 0; row < width; row++) for (let col = 0; col < width; col++) {
@@ -242,18 +243,20 @@ export function bakeTreeCard(tree: THREE.BufferGeometry, angle: number, overhead
     const len = Math.hypot(nx, ny, nz) || 1;
     normal[p] = encode(0.5 + 0.5 * nx / len); normal[p+1] = encode(0.5 + 0.5 * ny / len); normal[p+2] = encode(0.5 + 0.5 * nz / len);
     albedo[p+3] = normal[p+3] = 255 * count * 0.25;
-    leafWeight[p / 4] = leaves;
-    coverageWeight[p / 4] = count;
+    if (!grove) {
+      leafWeight[p / 4] = leaves;
+      coverageWeight[p / 4] = count;
+    }
     if (overhead && count >= 2) {
       area++;
       radius = Math.max(radius, Math.hypot(col + 0.5 - width / 2, row + 0.5 - width / 2));
     }
   }
-  const surface = createCutoutTexture({ width, height: width, data: normal });
+  const surface = createCutoutTexture({ width, height: width, data: normal }, undefined, !grove);
   // RGB normals have already been filtered using silhouette coverage. Only
   // albedo needs cutout alpha at render time; reuse normal alpha for the
   // fraction of visible samples that are leaves, rather than bark.
-  for (const mip of surface.mipmaps) {
+  for (const mip of grove ? [] : surface.mipmaps) {
     for (let i = 0; i < coverageWeight.length; i++) {
       mip.data[4 * i + 3] = coverageWeight[i] > 0 ? Math.round(255 * leafWeight[i] / coverageWeight[i]) : 128;
     }
@@ -268,6 +271,6 @@ export function bakeTreeCard(tree: THREE.BufferGeometry, angle: number, overhead
     leafWeight = nextLeaves;
     coverageWeight = nextCoverage;
   }
-  return { albedo: createCutoutTexture({ width, height: width, data: albedo }), normal: surface,
-    area: area * (TREE_CARD_WIDTH / width) ** 2, radius: (radius + 1) * TREE_CARD_WIDTH / width };
+  return { albedo: createCutoutTexture({ width, height: width, data: albedo }, undefined, !grove), normal: surface,
+    area: area * (span / width) ** 2, radius: (radius + 1) * span / width };
 }

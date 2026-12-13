@@ -186,7 +186,9 @@ export async function checkTreeProfiles(page) {
         camera.position.set(worldX + medium, floor + height * 0.55, worldZ);
         camera.lookAt(worldX, floor + height * 0.52, worldZ);
         camera.updateMatrixWorld(true);
-        forest.eye.copy(camera.position);
+        // Keep the mesh selected while probing its material. Low raster
+        // scales can legitimately make this tree a card at the test distance.
+        forest.eye.set(worldX, camera.position.y, worldZ);
         foliage.grid.visible = false;
         profile.set(0.65, 0.2, 7, 0);
         const remotePlain = shot();
@@ -204,10 +206,15 @@ export async function checkTreeProfiles(page) {
         const barkCard = drawPixels(card);
         const texturedImpostor = changed(plainCard, leafCard) > 20 && changed(plainCard, barkCard) > 5 &&
           plainCard.every((value, i) => i % 4 !== 3 || (value === leafCard[i] && value === barkCard[i]));
+        camera.position.set(worldX + height * 350, floor + height * 0.55, worldZ);
+        camera.lookAt(worldX, floor + height * 0.5, worldZ);
+        camera.updateMatrixWorld(true);
+        forest.eye.copy(camera.position);
+        const noSubpixelSpecks = !draw(card);
         return { sizeBasedLod: small && tall && wide, cleanHandoff: beforeSwitch && afterSwitch,
           treeSsdm: changed(flat, leafGeometryOnly) > 30, leafTexture: changed(leaf, leafGeometryOnly) > 30,
           barkTexture: changed(bark, barkGeometryOnly) > 30, anchoredTextures: slid > 100 && stable < slid * 0.25,
-          distantTreeMaterial: changed(remotePlain, remoteTextured) > 40, cleanSilhouette, texturedImpostor };
+          distantTreeMaterial: changed(remotePlain, remoteTextured) > 40, cleanSilhouette, texturedImpostor, noSubpixelSpecks };
       } finally {
         size.copy(originalSize);
         forest.eye.copy(eye);
@@ -224,7 +231,7 @@ export async function checkTreeProfiles(page) {
       settings.set('forestEnabled', 1, false);
       settings.set('sunShadows', 0, false);
       frame();
-      const { sizeBasedLod = false, cleanHandoff = false, treeSsdm = false, leafTexture = false, barkTexture = false, anchoredTextures = false, distantTreeMaterial = false, cleanSilhouette = false, texturedImpostor = false } = checkSizeLod() || {};
+      const { sizeBasedLod = false, cleanHandoff = false, treeSsdm = false, leafTexture = false, barkTexture = false, anchoredTextures = false, distantTreeMaterial = false, cleanSilhouette = false, texturedImpostor = false, noSubpixelSpecks = false } = checkSizeLod() || {};
       const group = document.querySelector('[data-add-tree]').parentElement.parentElement;
       group.querySelector('[data-add-tree]').click();
       const tree = [...group.querySelectorAll('[data-tree-slot]')].find((row) => row.open && !row.hidden);
@@ -282,7 +289,7 @@ export async function checkTreeProfiles(page) {
       const migrated = settings.parseSnapshot({ treeCustom1Template: 1, treeCustom1HeightScale: 1.5, treeCustom1Leaves: 0 });
       const noTemplates = !tree.querySelector('[name$="Template"]') && !group.querySelector('select[aria-label*="template"]') &&
         migrated.treeCustom1HeightScale === 1.5 * 1.18 && migrated.treeCustom1Leaves === 3 && migrated.treeCustom1CrownTaper === 0.88;
-      return { rebaked, dimensions, copied, sharedBake, persisted, independent, noInlineBiomeSelector, noTemplates, sizeBasedLod, cleanHandoff, treeSsdm, leafTexture, barkTexture, anchoredTextures, distantTreeMaterial, cleanSilhouette, texturedImpostor, reliefIsLive };
+      return { rebaked, dimensions, copied, sharedBake, persisted, independent, noInlineBiomeSelector, noTemplates, sizeBasedLod, cleanHandoff, treeSsdm, leafTexture, barkTexture, anchoredTextures, distantTreeMaterial, cleanSilhouette, texturedImpostor, noSubpixelSpecks, reliefIsLive };
     } finally {
       settings.apply(original, roster, labels);
       cam.setPose(pose);
@@ -290,6 +297,6 @@ export async function checkTreeProfiles(page) {
     }
   });
   assert.deepEqual(result, { rebaked: true, dimensions: [1.5, 1.25], copied: true, sharedBake: true,
-    persisted: true, independent: true, noInlineBiomeSelector: true, noTemplates: true, sizeBasedLod: true, cleanHandoff: true, treeSsdm: true, leafTexture: true, barkTexture: true, anchoredTextures: true, distantTreeMaterial: true, cleanSilhouette: true, texturedImpostor: true, reliefIsLive: true });
+    persisted: true, independent: true, noInlineBiomeSelector: true, noTemplates: true, sizeBasedLod: true, cleanHandoff: true, treeSsdm: true, leafTexture: true, barkTexture: true, anchoredTextures: true, distantTreeMaterial: true, cleanSilhouette: true, texturedImpostor: true, noSubpixelSpecks: true, reliefIsLive: true });
   return JSON.stringify(result);
 }
