@@ -108,16 +108,19 @@ mesh LOD — you can have thick foliage *and* low triangle counts, which is exac
 "D3 + D1" combination the product needs.
 
 **How it works (implemented), our design:**
-1. **Capture:** render terrain to a WebGL2 multiple-render-target buffer at drawing-buffer
-   resolution. Attachment 0 holds lit linear RGB; attachment 1 holds one-hot RGBA material
-   IDs for grass, snow, stone, and dirt. Attachment 2 carries the biome ID, which selects
-   local foliage and surface relief. Sky has no material or depth. Biome-colored
-   airborne particles draw after relief, depth testing against the final surface.
+1. **Capture:** render terrain and nearby tree meshes to one WebGL2 multiple-render-target
+   buffer at drawing-buffer resolution. Attachment 0 holds lit linear RGB. For terrain,
+   attachment 1 holds one-hot material IDs and attachment 2 selects the biome's relief.
+   Tree pixels use those channels for a surface normal, a tree profile and root ID, and a
+   leaf/bark code instead. Sky has no material or depth. Distant tree impostors and airborne
+   particles draw after relief, depth testing against the final surface.
 2. **Blit:** copy every pixel's color (converted to output color space) and depth
    (`gl_FragDepth`, `AlwaysDepth`). The depth test must be enabled even for an unconditional
    copy. Never reproject the base terrain through the grid: that caused stacked texture rows.
 3. **Displace:** reproject one indexed screen grid (default 1 px at moderate resolutions) with material-specific
-   relief for grass, snow drifts, stone fractures, and soil aggregate. The materials have
+   relief for grass, snow drifts, stone fractures, soil aggregate, leaves, and bark. Trees use
+   the same grain texture and grid, but lift along the captured surface normal and reject
+   bridges between root IDs. The materials have
    separate height, frequency, and shading controls. Capture, displacement, and later passes
    use the same logarithmic depth. At silhouettes, anchor sky-adjacent vertices to real ridge
    samples. Reject fragments that bridge unrelated depth layers, materials, or foliage biomes.

@@ -49,20 +49,40 @@ but each type's density, height, variation, and stiffness are editable per biome
 tint** or **Particles → Color** for the live-preview colour wheel, brightness, RGB, and hex controls.
 Apply keeps the colour; Cancel restores the previous one. Particles also
 have local density, size, opacity, and swirl speed. **View → Airborne particles** controls
-their overall amount; the local density can go up to 60, allowing up to 51,000 candidates.
+their overall amount; the local density can go up to 60, allowing up to 102,000 candidates.
+Off-screen particles skip biome and motion calculations.
 
 The dominant biome at the camera supplies the wind for all visible foliage and airborne
 particles. Their other properties still follow their local biome. Snow, stone, and dirt
-stay still. **View → Global SSDM height boost** is the only distance-height control and
-runs from 0 to 200 without changing lighting. The SSDM grid defaults to one-pixel spacing at moderate resolutions;
-raise **View → Screen grid (px)** to trade detail for faster rendering.
+stay still. **View → Global SSDM height boost** changes the distant relief height without
+changing lighting. **View → SSDM range** fades the effect out before 700 m by default and
+skips displacement work farther away. Mipmapped material shading takes over at distance,
+so tufts, snow drifts, stone fractures, and soil grain stay textured without displacement.
+Set the range to 0 for unlimited geometric relief. The SSDM grid
+uses one-pixel spacing at moderate resolutions and caps the number of vertices at larger
+sizes. Raise **View → Screen grid (px)** to trade more detail for speed.
 
 **View → Uncapped FPS** is on by default. **Smooth navigation** display-paces camera
 movement and drag-to-look, then returns to unpaced frame submission when idle. Disable
 Uncapped FPS to use display pacing all the time, or disable Smooth navigation to stay
 uncapped while moving. Terrain uses GPU-instanced tiles; the CPU submits only tiles whose
 height bounds intersect the view frustum. Crossing a terrain boundary updates ring bounds
-rather than rebuilding meshes. Presentation is still controlled by the browser and monitor.
+rather than rebuilding meshes. **View → Adaptive render resolution** reduces the internal
+resolution under sustained load and recovers gradually when there is headroom.
+**Render resolution (%)** sets its ceiling, or the fixed resolution if adaptive mode is off.
+Presentation is still controlled by the browser and monitor.
+
+The sun has its own coarse, depth-only terrain pass, so mountains outside the camera’s
+render range can still block sunlight. **Distant terrain shadows** controls the wide pass.
+Enable **Terrain → Distant terrain proxy** for a lightweight 256 m heightfield ring beyond
+the normal range. It stitches into the last detailed ring, has real depth and parallax, and
+uses simplified shading without SSDM displacement or additional forest placement.
+**View → Distance softness** adds a smooth, depth-aware filter to distant surfaces.
+**Softness starts at** controls where detail starts fading. The foreground and depth stay
+sharp, and distant tree textures use coarser filtered mips rather than pixel blocks.
+**Distant render scale (%)** controls a separate, smaller terrain and tree buffer. It
+starts blending in at **Downscaling starts at (m)** and is smoothly upsampled. Set the
+scale to 100% to skip the separate pass and render everything at the main resolution.
 
 Controls: **drag to look**, **WASD/arrows** to move, **F** toggles fly/walk, and **T**
 toggles third person. **Shift** sprints; **Space** jumps when walking or rises when flying;
@@ -92,7 +112,7 @@ share an opaque, mipmapped grain texture baked once at startup. Terrain height, 
 displacement, and SSDM depth and material IDs aren't mipmapped. Run `npm run test:mipmaps`
 (Node 22+) for the texture fixtures.
 
-## Forest prototype
+## Forest and tree profiles
 
 Choose **Scene presets → Jungle overlook** to survey the canopy or **Under the jungle
 canopy** for a ground-level view (**F** to walk). **Terrain → Forest** is the master
@@ -101,17 +121,29 @@ and **Maximum planting slope**. The slope is measured from horizontal across a f
 footprint around each root. Set a biome’s density to zero to leave it treeless.
 Existing meadow presets leave trees off.
 
-The forest grows its tree mesh with a procedural trunk, forked limbs and leaf sprays.
-Nearby leaves use shader parallax and shallow depth relief. Four mipmapped views baked
-from the same mesh blend into camera-facing cards, so trees keep their roots and crown
-shape as detail changes. Overlapping LODs dither from meshes to individual cards to grove
-cards. At the horizon, sparse normal-sized tree silhouettes sit over a wooded tint on the
-terrain; there are no stretched canopy meshes. **View → Distant tree density (%)**
-scales the biome's nearby planting rate at the horizon: 100% matches that rate and
-0% removes both distant silhouettes and canopy shading. The shading represents
-crowns that are too distant to draw individually and leaves terrain depth and material IDs intact. A GPU cache resolves each root’s biome, height, and planting eligibility once
-per layout or settings change. The tree geometry is culled in tiles and drawn after SSDM.
-Trunk collisions, cast shadows, and separate jungle understory meshes aren't implemented yet.
+Each biome can hold up to six tree profiles. Click **+ Add tree**, then expand the profile
+to edit height, width, branch count, bend, where the branches start, how far they slope,
+and how sharply the crown tapers. Leaf shape, foliage fullness, foliage stretch, bark and
+leaf colors, trunk and branch thickness, and the shape seed use the same controls on every
+tree, including Broadleaf, Pine, and Birch. Individual planted trees still vary in size.
+Use mix weight and elevation limits to control where a profile grows. **Copy tree…** adds
+independent copies to the selected biomes. Profiles are saved with biome presets and named scenes.
+
+The renderer depth-bakes eight sides and an overhead view from each mesh. The impostors
+use the baked surface normals to respond to sunlight the same way the mesh does. The
+handoff scales with each planted tree's height and width, so larger trees keep their meshes
+visible farther out. Mesh-to-card transitions use a pixel fade; six impostor bands and
+filtered lighting make the distant handoffs less abrupt. The far canopy uses projected
+crown coverage instead of filling whole groves. Camera movement only replants new root
+slots or roots whose terrain triangle changed. Distant bands draw fewer cards where the
+canopy already represents the grove. Nearby tree shadows
+fade into a softer projected approximation at distance, and both use terrain shadows.
+Open **SSDM texture** inside any tree profile to adjust leaf relief, bark relief, texture
+density, and relief shading. Nearby trees share the grass capture and displacement grid,
+so this adds no separate fullscreen pass. Fine detail fades as it becomes too small to
+resolve; distant impostors retain the baked silhouettes. The biome’s **Wind** settings
+sway both mesh trees and impostors while keeping their roots fixed. Trunk collisions and separate
+jungle understory meshes are not implemented.
 
 ## Screenshots
 

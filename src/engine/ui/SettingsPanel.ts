@@ -1,4 +1,5 @@
-import { BIOMES, BIOME_TABS } from '../settings/Biomes';
+import { BIOMES, BIOME_TABS, biomeSettingKey } from '../settings/Biomes';
+import { TREE_RELIEF_FIELDS, TREE_RULE_FIELDS, TREE_SLOTS, treeRuleKey } from '../settings/TreeTypes';
 import type { SettingDef, Settings } from '../settings/Settings';
 import { createDialog, dialogActions, openColorEditor } from './ColorEditor';
 
@@ -25,6 +26,7 @@ interface SceneLibraryActions {
 /** Small inline minus/plus icons for the collapse button. */
 const MINUS_ICON =
   '<svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M2 6h8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>';
+const TYPE_CONTROLS = new Set(Array.from({ length: TREE_SLOTS }, (_, slot) => TREE_RULE_FIELDS.map((field) => treeRuleKey(slot, field))).flat());
 const SUN_CONTROLS = new Set(['sunAzimuth', 'sunElevation', 'sunShadows', 'sunShadowQuality', 'sunShadowStrength',
   'sunShadowRange', 'sunShadowTrees', 'sunShadowTerrain', 'sunShafts']);
 const PLUS_ICON =
@@ -450,11 +452,12 @@ export class SettingsPanel {
       heading.textContent = tab;
       section.append(heading);
       const controls = this.settings.defs.filter((def) => def.tab === tab && def.biome === biome);
-      const copySection = this.biomeCopyButton(biome, tab, controls, status, 'Copy section…');
+      const copySection = this.biomeCopyButton(biome, tab, controls, status, 'Copy section…', tab === 'Trees');
       copySection.classList.add('kyzen-copy-section');
       copySection.dataset.copyBiomeSection = tab;
       section.append(copySection);
       for (const def of controls) {
+        if (tab === 'Trees' && TYPE_CONTROLS.has(def.key.replace(/^.*\./, ''))) continue;
         const row = document.createElement('div');
         row.className = 'kyzen-biome-setting';
         const copy = this.biomeCopyButton(biome, def.label, [def], status, 'Copy');
@@ -462,11 +465,106 @@ export class SettingsPanel {
         row.append(this.buildControl(def), copy);
         section.append(row);
       }
+      if (tab === 'Trees') section.append(this.buildTreeTypes(biome));
       panel.append(section);
     }
   }
 
-  private biomeCopyButton(source: number, label: string, controls: readonly SettingDef[], status: HTMLElement, text: string): HTMLButtonElement {
+  private buildTreeTypes(biome: number): HTMLElement {
+    const group = document.createElement('div');
+    group.className = 'kyzen-tree-types';
+    const note = document.createElement('p');
+    note.className = 'kyzen-biome-description';
+    note.textContent = `Add up to ${TREE_SLOTS} tree profiles. Mix weights determine which profile is planted, not how many trees grow.`;
+    const key = (type: number, field: typeof TREE_RULE_FIELDS[number]) => biomeSettingKey(biome, treeRuleKey(type, field));
+    const button = (text: string) => {
+      const el = document.createElement('button');
+      el.type = 'button'; el.className = 'kyzen-preset'; el.textContent = text;
+      return el;
+    };
+    const add = button('+ Add tree');
+    add.dataset.addTree = '';
+    const status = document.createElement('span');
+    status.setAttribute('role', 'status');
+    const addRow = document.createElement('div');
+    addRow.className = 'kyzen-tree-actions';
+    addRow.append(add);
+    group.append(note, addRow, status);
+    const rows = Array.from({ length: TREE_SLOTS }, (_, type) => {
+      const item = document.createElement('details');
+      item.className = 'kyzen-biome-section';
+      item.dataset.treeSlot = String(type);
+      const title = document.createElement('summary');
+      const name = document.createElement('input');
+      name.maxLength = 40; name.dataset.treeName = '';
+      name.addEventListener('change', () => {
+        this.settings.nameTree(biome, type, name.value);
+        this.syncSettings();
+      });
+      const nameRow = document.createElement('label');
+      nameRow.className = 'kyzen-tree-actions';
+      nameRow.append('Name', name);
+      const remove = button('− Remove tree');
+      remove.addEventListener('click', () => {
+        this.settings.set(key(type, 'Enabled'), 0);
+        item.open = false;
+        this.syncSettings();
+        add.focus();
+      });
+      const copy = button('Copy tree…');
+      copy.setAttribute('aria-haspopup', 'dialog');
+      copy.addEventListener('click', () => this.openBiomeCopy(biome, this.settings.treeLabels[biome][type], status,
+        (selected) => selected.filter((target) => this.settings.copyTree(biome, target, type)).length,
+        'This adds an independent copy to each target without replacing its trees.',
+        (slot) => !this.settings.hasTreeRoom(slot)));
+      const actions = document.createElement('div');
+      actions.className = 'kyzen-tree-actions';
+      actions.append(copy, remove);
+      item.append(title, nameRow);
+      const controls = (['HeightScale', 'CrownScale', 'Thickness', 'Branches', 'BranchStart', 'CrownTaper', 'BranchRise', 'Bend',
+        'Leaves', 'FoliageSize', 'FoliageStretch', 'FoliageColor', 'BarkColor', 'Seed', '', 'MinHeight', 'MaxHeight', 'FavorElevation'] as const).map((field) => key(type, field));
+      for (const control of controls) {
+        const def = this.settings.defs.find(({ key }) => key === control);
+        if (def) item.append(this.buildControl(def));
+      }
+      const relief = document.createElement('details');
+      relief.className = 'kyzen-biome-section';
+      relief.dataset.treeRelief = '';
+      const reliefTitle = document.createElement('summary');
+      reliefTitle.textContent = 'SSDM texture';
+      relief.append(reliefTitle);
+      for (const field of TREE_RELIEF_FIELDS) {
+        const def = this.settings.defs.find((control) => control.key === key(type, field));
+        if (def) relief.append(this.buildControl(def));
+      }
+      item.append(relief, actions);
+      group.append(item);
+      return { item, title, name, copy };
+    });
+    const sync = () => {
+      rows.forEach(({ item, title, name, copy }, type) => {
+        item.hidden = this.settings.get(key(type, 'Enabled')) <= 0;
+        name.value = this.settings.treeLabels[biome][type];
+        title.textContent = name.value;
+        copy.disabled = !this.settings.biomes.some((_, i) => i !== biome && this.settings.hasTreeRoom(i));
+        copy.title = copy.disabled ? 'No other biome has a free tree slot' : 'Add an independent copy to the target biome';
+      });
+      add.disabled = !this.settings.hasTreeRoom(biome);
+      add.title = add.disabled ? `Maximum of ${TREE_SLOTS} tree profiles per biome` : 'Create a new tree profile';
+    };
+    this.syncControls.set(`tree-types:${biome}`, sync);
+    sync();
+    add.addEventListener('click', () => {
+      const type = this.settings.addTree(biome);
+      if (type === null) return;
+      this.syncSettings();
+      rows[type].item.open = true;
+      rows[type].name.focus();
+    });
+    return group;
+  }
+
+  private biomeCopyButton(source: number, label: string, controls: readonly SettingDef[], status: HTMLElement, text: string, includeTreeProfiles = false): HTMLButtonElement {
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'kyzen-preset';
@@ -475,16 +573,20 @@ export class SettingsPanel {
     button.setAttribute('aria-haspopup', 'dialog');
     button.disabled = !this.settings.canRemoveBiome;
     button.title = button.disabled ? 'Add another biome to copy settings' : 'Copy to other biomes';
-    button.addEventListener('click', () => this.openBiomeCopy(source, label, controls.map(({ key }) => key), status));
+    button.addEventListener('click', () => this.openBiomeCopy(source, label, status,
+      (selected) => this.settings.copyBiomeSettings(source, selected, controls.map(({ key }) => key), includeTreeProfiles),
+      includeTreeProfiles ? 'This replaces the target tree profiles.' : ''));
     return button;
   }
 
-  private openBiomeCopy(source: number, label: string, keys: readonly string[], status: HTMLElement): void {
+  private openBiomeCopy(source: number, label: string, status: HTMLElement, copy: (selected: number[]) => number,
+                        description: string, isFull: (slot: number) => boolean = () => false): void {
     const { dialog, form } = createDialog(`Copy ${label} to other biomes`);
     dialog.dataset.biomeCopy = '';
     const hint = document.createElement('p');
     hint.className = 'kyzen-biome-description';
-    hint.textContent = `Copy from ${this.settings.biomes[source].label}. To update a target's default, save its biome preset afterward.`;
+    hint.textContent = [`Copy from ${this.settings.biomes[source].label}.`, description,
+      "To update a target's default, save its biome preset afterward."].filter(Boolean).join(' ');
     const group = document.createElement('fieldset');
     group.className = 'kyzen-biome-targets';
     const legend = document.createElement('legend');
@@ -502,9 +604,11 @@ export class SettingsPanel {
     all.dataset.copyAllBiomes = '';
     const targets = this.settings.biomes.flatMap(({ label: name, active }, slot) => {
       if (!active || slot === source) return [];
-      const input = checkbox(name);
+      const full = isFull(slot);
+      const input = checkbox(full ? `${name} (full)` : name);
+      input.disabled = full;
       input.dataset.copyTargetBiome = String(slot);
-      return [{ slot, input }];
+      return full ? [] : [{ slot, input }];
     });
     const { actions, submit } = dialogActions(dialog, 'Copy');
     const sync = () => {
@@ -523,7 +627,7 @@ export class SettingsPanel {
       event.preventDefault();
       const selected = targets.filter(({ input }) => input.checked).map(({ slot }) => slot);
       if (!selected.length) return;
-      const copied = this.settings.copyBiomeSettings(source, selected, keys);
+      const copied = copy(selected);
       if (copied) {
         this.syncSettings();
         status.textContent = `Copied ${label} to ${copied} ${copied === 1 ? 'biome' : 'biomes'}.`;
@@ -548,7 +652,10 @@ export class SettingsPanel {
       const sync = () => { input.value = String(def.value); };
       this.syncControls.set(def.key, sync);
       sync();
-      input.addEventListener('change', () => this.settings.set(def.key, Number(input.value)));
+      input.addEventListener('change', () => {
+        this.settings.set(def.key, Number(input.value));
+        if (def.tab === 'Trees') this.syncSettings();
+      });
       row.append(name, input);
       return row;
     }
@@ -567,7 +674,7 @@ export class SettingsPanel {
       input.setAttribute('aria-haspopup', 'dialog');
       input.addEventListener('click', (event) => {
         event.preventDefault();
-        openColorEditor(input, def.label, (color) => this.settings.set(def.key, color, false));
+        openColorEditor(input, def.label, (color) => { if (!def.commitOnly) this.settings.set(def.key, color, false); });
       });
     }
     const sync = () => {
@@ -622,7 +729,8 @@ export class SettingsPanel {
     };
     this.syncControls.set(key, sync);
     sync();
-    input.addEventListener('input', () => {
+    if (def.commitOnly) input.addEventListener('input', () => { valueLabel.textContent = input.valueAsNumber.toFixed(decimals); });
+    input.addEventListener(def.commitOnly ? 'change' : 'input', () => {
       let value = input.valueAsNumber;
       if (stops) {
         const position = value / ticksPerSegment;

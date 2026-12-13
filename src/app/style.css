@@ -204,6 +204,11 @@ body {
 
 .kyzen-biome-section { border-top: 1px solid rgba(255, 255, 255, 0.14); padding-top: 6px; }
 .kyzen-biome-section summary { cursor: pointer; }
+.kyzen-tree-types { display: grid; gap: 7px; margin: 8px 0 0 7px; }
+.kyzen-tree-types details { padding: 6px 0 0 8px; }
+.kyzen-tree-types details > :not(summary) { margin-top: 6px; }
+.kyzen-tree-actions { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+.kyzen-tree-actions input, .kyzen-tree-types select { min-width: 0; max-width: 100%; color-scheme: dark; }
 .kyzen-copy-section { margin: 8px 0 0 7px; }
 .kyzen-biome-setting {
   display: grid;

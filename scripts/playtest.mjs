@@ -15,6 +15,8 @@ import { fileURLToPath } from 'node:url';
 import puppeteer from 'puppeteer';
 import { checkLargeWorldSsdm, checkSsdm, checkTerrainTiling } from './check-ssdm.mjs';
 import { checkForest } from './check-forest.mjs';
+import { checkTreeProfiles } from './check-tree-profiles.mjs';
+import { checkRenderBudget } from './check-render-budget.mjs';
 
 const PORT = 4173;
 
@@ -107,6 +109,7 @@ async function run() {
   await withTimeout(page.waitForSelector('canvas', { timeout: 15000 }), 20000, 'canvas');
   await sleep(1200);
   cp('booted');
+  await page.evaluate(() => window.__kyzen.terrain.settings.set('autoRenderScale', 0));
   const pacing = await page.evaluate(async () => {
     const { engine, terrain, cam } = window.__kyzen;
     const defaultMode = terrain.settings.get('fpsUncapped');
@@ -288,7 +291,7 @@ async function run() {
   const sliderNames = await page.evaluate(() =>
     Array.from(document.querySelectorAll('.kyzen-settings-row')).map((r) => ({
       label: r.querySelector('span').textContent,
-      value: r.querySelector('input').value,
+      value: r.querySelector('input, select').value,
     })),
   );
   logs.push(`Settings controls: ${sliderNames.length}`);
@@ -297,7 +300,7 @@ async function run() {
     await page.evaluate(
       (lbl, val) => {
         const rows = Array.from(document.querySelectorAll('.kyzen-settings-row'));
-        const row = rows.find((r) => r.querySelector('span').textContent.includes(lbl));
+        const row = rows.find((r) => r.querySelector('span').textContent.includes(lbl) && r.querySelector('input[type="range"]'));
         const input = row.querySelector('input');
         input.value = String(val);
         input.dispatchEvent(new Event('input', { bubbles: true }));
@@ -321,6 +324,8 @@ async function run() {
   logs.push(`Terrain LOD tiling: ${await checkTerrainTiling(page)}`);
   logs.push(`Large-world SSDM: ${await checkLargeWorldSsdm(page)}`);
   logs.push(`Forest streaming, high-altitude biomes, and sun shadows: ${await checkForest(page)}`);
+  logs.push(`Tree profile generation, copying, and removal: ${await checkTreeProfiles(page)}`);
+  logs.push(`Horizon proxy, relief range, and render scale: ${await checkRenderBudget(page)}`);
 
   const activeTab = () => page.$eval('[role=tab][aria-selected=true]', (tab) => tab.textContent);
   assert.equal(await activeTab(), 'Terrain');
@@ -466,7 +471,7 @@ async function run() {
   });
   assert.equal(particles.max, 10);
   assert.ok(particles.low > 0 && particles.high === particles.low * 10, 'Particle slider should scale density, not just opacity');
-  assert.deepEqual([particles.dense, particles.color], [51000, 0x3060c0]);
+  assert.deepEqual([particles.dense, particles.color], [102000, 0x3060c0]);
 
   // Drive the same controls as the screenshot runner and verify the slider
   // readouts, camera controller, and reload persistence all agree.

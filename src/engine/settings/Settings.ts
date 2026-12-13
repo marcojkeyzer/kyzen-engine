@@ -7,6 +7,7 @@
  */
 
 import { BIOMES, BIOME_CLIMATE_COUNT, BIOME_TABS, biomeSettingKey, cleanBiomeLabel, defaultBiomeRoster, parseBiomeRoster, type BiomeSlot } from './Biomes';
+import { cleanTreeLabel, defaultTreeLabels, parseTreeLabels, LEAF_STYLES, STARTER_TREE_COUNT, TREE_RULE_FIELDS, TREE_SLOTS, treeDefaults, treeRuleKey, type TreeField, type TreeShape } from './TreeTypes';
 
 export type SettingValue = number;
 
@@ -27,6 +28,8 @@ export interface SettingDef {
   /** Display a zero-based integer setting as a named choice. */
   choices?: readonly string[];
   color?: boolean;
+  /** Expensive controls update on slider release rather than on every tick. */
+  commitOnly?: boolean;
   biome?: number;
   value: SettingValue;
 }
@@ -35,6 +38,7 @@ export class Settings {
   readonly defs: SettingDef[];
   private readonly map = new Map<string, SettingDef>();
   private roster = defaultBiomeRoster();
+  private labels = defaultTreeLabels(BIOMES.length);
   readonly onChange: () => void;
   revision = 0;
 
@@ -46,10 +50,12 @@ export class Settings {
     this.onChange = onChange;
     for (const d of defs) this.map.set(d.key, d);
     for (const [key, value] of Object.entries(this.savedBiomePresets())) this.setSilent(key, value);
+    this.labels = this.savedTreeLabels();
     try {
       const raw = localStorage.getItem(Settings.STORAGE_KEY);
       const parsed = raw ? JSON.parse(raw) : null;
       this.roster = parseBiomeRoster(parsed?.biomeRoster) ?? this.roster;
+      this.labels = parseTreeLabels(parsed?.treeLabels, BIOMES.length) ?? this.labels;
       const saved = this.parseSnapshot(parsed);
       if (saved) for (const [key, value] of Object.entries(saved)) this.setSilent(key, value);
     } catch {
@@ -58,6 +64,62 @@ export class Settings {
   }
 
   get biomes(): readonly BiomeSlot[] { return this.roster; }
+  get treeLabels(): readonly (readonly string[])[] { return this.labels; }
+
+  nameTree(biome: number, type: number, name: string): void {
+    if (!this.roster[biome]?.active || !this.treeValue(biome, type, 'Enabled')) return;
+    this.labels[biome][type] = cleanTreeLabel(name, type);
+    this.save();
+  }
+
+  treeValue(biome: number, slot: number, field: TreeField): number {
+    return this.get(biomeSettingKey(biome, treeRuleKey(slot, field)));
+  }
+
+  treeShape(biome: number, slot: number): TreeShape {
+    const read = (field: TreeField) => this.treeValue(biome, slot, field);
+    return { branches: read('Branches'), bend: read('Bend'), leaves: read('Leaves'), thickness: read('Thickness'), seed: read('Seed'),
+      branchStart: read('BranchStart'), crownTaper: read('CrownTaper'), branchRise: read('BranchRise'), foliageSize: read('FoliageSize'),
+      foliageStretch: read('FoliageStretch'), foliageColor: read('FoliageColor'), barkColor: read('BarkColor') };
+  }
+
+  hasTreeRoom(biome: number): boolean { return this.freeTreeSlot(biome) >= 0; }
+
+  private freeTreeSlot(biome: number, preferred = -1): number {
+    if (!this.roster[biome]?.active) return -1;
+    if (preferred >= 0 && !this.treeValue(biome, preferred, 'Enabled')) return preferred;
+    // Prefer custom slots so built-in scene mixes retain their original keys.
+    for (let i = 0; i < TREE_SLOTS; i++) {
+      const slot = (i + STARTER_TREE_COUNT) % TREE_SLOTS;
+      if (!this.treeValue(biome, slot, 'Enabled')) return slot;
+    }
+    return -1;
+  }
+
+  private writeTree(biome: number, slot: number, label: string, read: (field: TreeField) => number): void {
+    this.labels[biome][slot] = label;
+    this.apply(Object.fromEntries(TREE_RULE_FIELDS.map((field) => [biomeSettingKey(biome, treeRuleKey(slot, field)), read(field)])));
+  }
+
+  addTree(biome: number): number | null {
+    const slot = this.freeTreeSlot(biome);
+    if (slot < 0) return null;
+    const defaults = treeDefaults();
+    const base = 'New tree';
+    const names = this.labels[biome].filter((_, i) => this.treeValue(biome, i, 'Enabled'));
+    let label: string = base;
+    for (let n = 2; names.includes(label); n++) label = `${base} ${n}`;
+    this.writeTree(biome, slot, label, (field) => field === '' ? 15 : defaults[field]);
+    return slot;
+  }
+
+  copyTree(source: number, target: number, type: number): boolean {
+    if (source === target || !this.roster[source]?.active || !this.treeValue(source, type, 'Enabled')) return false;
+    const slot = this.freeTreeSlot(target, type);
+    if (slot < 0) return false;
+    this.writeTree(target, slot, this.labels[source][type], (field) => this.treeValue(source, type, field));
+    return true;
+  }
 
   get fallbackBiome(): number {
     const meadow = this.roster.findIndex(({ active, climate }) => active && climate === 0);
@@ -85,6 +147,7 @@ export class Settings {
       this.setSilent(def.key, this.get(biomeSettingKey(template, key), def.value));
     }
     this.roster[slot] = { active: true, label, climate: source.climate };
+    this.labels[slot] = [...this.labels[template]];
     // A reused slot must not inherit the last occupant's saved preset.
     this.saveBiomePreset(slot);
     this.apply({});
@@ -99,7 +162,7 @@ export class Settings {
   }
 
   /** Copy selected live controls in one update, without replacing saved biome defaults. */
-  copyBiomeSettings(source: number, targets: readonly number[], keys: readonly string[]): number {
+  copyBiomeSettings(source: number, targets: readonly number[], keys: readonly string[], includeTreeProfiles = false): number {
     if (!this.roster[source]?.active) return 0;
     const controls = keys.map((key) => this.map.get(key)).filter((def) => def?.biome === source);
     const values: Record<string, SettingValue> = {};
@@ -114,7 +177,10 @@ export class Settings {
         values[key] = def.value;
         matched = true;
       }
-      if (matched) copied++;
+      if (matched) {
+        if (includeTreeProfiles) this.labels[slot] = [...this.labels[source]];
+        copied++;
+      }
     }
     if (copied) this.apply(values);
     return copied;
@@ -132,6 +198,23 @@ export class Settings {
     for (const { key } of this.defs) {
       const value = stored[key];
       if (typeof value === 'number' && Number.isFinite(value)) values[key] = value;
+    }
+    // Convert old template-relative scales and implicit shape parameters into
+    // ordinary controls. New snapshots have no Template keys at all.
+    for (let biome = 0; biome < BIOMES.length; biome++) {
+      for (let slot = 0; slot < TREE_SLOTS; slot++) {
+        const key = (field: TreeField | 'Template') => biomeSettingKey(biome, treeRuleKey(slot, field));
+        const template = stored[key('Template')];
+        if (typeof template !== 'number' || !Number.isInteger(template) || template < 0 || template >= STARTER_TREE_COUNT) continue;
+        const base = treeDefaults(template);
+        for (const field of ['HeightScale', 'CrownScale'] as const) {
+          values[key(field)] = (values[key(field)] ?? 1) * base[field];
+        }
+        for (const field of ['BranchStart', 'CrownTaper', 'BranchRise', 'FoliageSize', 'FoliageStretch', 'FoliageColor', 'BarkColor'] as const) {
+          values[key(field)] ??= base[field];
+        }
+        if (!values[key('Leaves')]) values[key('Leaves')] = base.Leaves;
+      }
     }
     // Older presets had both local and global boosts. Preserve the previous
     // combined grass boost when migrating to the single global control.
@@ -153,10 +236,11 @@ export class Settings {
 
   private setSilent(key: string, value: number): void {
     const def = this.map.get(key);
-    if (!def) return;
+    if (!def || !Number.isFinite(value)) return;
     // A previous version allowed two complete turns of the sun slider.
     if (key === 'sunAzimuth' && value > 360) value %= 360;
-    def.value = def.toggle ? Number(value >= 0.5) : Math.min(def.max, Math.max(def.min, def.color || def.choices ? Math.round(value) : value));
+    def.value = def.toggle ? Number(value >= 0.5) : Math.min(def.max, Math.max(def.min,
+      def.color || def.choices || (def.commitOnly && def.step === 1) ? Math.round(value) : value));
   }
 
   savedBiomePresets(): Record<string, SettingValue> {
@@ -169,11 +253,20 @@ export class Settings {
     }
   }
 
+  savedTreeLabels(): string[][] {
+    try {
+      const stored = JSON.parse(localStorage.getItem(Settings.BIOME_LIBRARY_KEY) ?? 'null');
+      return parseTreeLabels(stored?.treeLabels, BIOMES.length) ?? defaultTreeLabels(BIOMES.length);
+    } catch { return defaultTreeLabels(BIOMES.length); }
+  }
+
   saveBiomePreset(biome: number): boolean {
     try {
       const selected = this.defs.filter((def) => def.biome === biome).map(({ key, value }) => [key, value]);
       if (!selected.length) return false;
-      localStorage.setItem(Settings.BIOME_LIBRARY_KEY, JSON.stringify({ ...this.savedBiomePresets(), ...Object.fromEntries(selected) }));
+      const treeLabels = this.savedTreeLabels();
+      treeLabels[biome] = [...this.labels[biome]];
+      localStorage.setItem(Settings.BIOME_LIBRARY_KEY, JSON.stringify({ ...this.savedBiomePresets(), ...Object.fromEntries(selected), treeLabels }));
       return true;
     } catch {
       return false;
@@ -182,7 +275,7 @@ export class Settings {
 
   private save(): void {
     try {
-      localStorage.setItem(Settings.STORAGE_KEY, JSON.stringify({ ...this.snapshot(), biomeRoster: this.roster }));
+      localStorage.setItem(Settings.STORAGE_KEY, JSON.stringify({ ...this.snapshot(), biomeRoster: this.roster, treeLabels: this.labels }));
     } catch {
       /* storage may be unavailable */
     }
@@ -203,8 +296,9 @@ export class Settings {
   }
 
   /** Apply a group of values with one notification and persistence write. */
-  apply(values: Readonly<Record<string, SettingValue>>, roster?: unknown): void {
+  apply(values: Readonly<Record<string, SettingValue>>, roster?: unknown, treeLabels?: unknown): void {
     this.roster = parseBiomeRoster(roster) ?? this.roster;
+    this.labels = parseTreeLabels(treeLabels, BIOMES.length) ?? this.labels;
     for (const [key, value] of Object.entries(values)) this.setSilent(key, value);
     this.revision++;
     this.onChange();
@@ -220,7 +314,7 @@ export class Settings {
 export const MAX_FLY_SPEED = 100_000;
 export const MAX_TERRAIN_RANGE = 4;
 export const DEFAULT_FOG_DENSITY = 0.0006;
-export const DEFAULT_AIRBORNE_PARTICLES = 0.55;
+export const DEFAULT_AIRBORNE_PARTICLES = 0.85;
 export const MAX_AIRBORNE_PARTICLES = 10;
 export const MAX_BIOME_PARTICLE_DENSITY = 60;
 
@@ -247,9 +341,41 @@ const baseSettings = (): SettingDef[] => [
   { key: 'valleyDepth', tab: 'Terrain', label: 'Valley incision', min: 0, max: 1, step: 0.05, value: 0.45 },
   { key: 'cragStrength', tab: 'Terrain', label: 'Crag roughness', min: 0, max: 0.6, step: 0.01, value: 0.18 },
   { key: 'terrainRange', tab: 'Terrain', label: 'Render range', min: 0.25, max: MAX_TERRAIN_RANGE, step: 0.25, value: 1 },
+  { key: 'terrainHorizonProxy', tab: 'Terrain', label: 'Distant terrain proxy', min: 0, max: 1, step: 1, toggle: true, value: 0 },
   { key: 'alpineRock', tab: 'Terrain', label: 'Force bare rock at high altitude', min: 0, max: 1, step: 1, toggle: true, value: 0 },
   { key: 'forestEnabled', tab: 'Terrain', label: 'Forest', min: 0, max: 1, step: 1, toggle: true, value: 0 },
   { key: 'forestDensity', tab: 'Trees', label: 'Forest density', min: 0, max: 1, step: 0.01, value: 0.88 },
+  ...Array.from({ length: TREE_SLOTS }, (_, slot) => {
+    const defaults = treeDefaults(slot < STARTER_TREE_COUNT ? slot : 0);
+    const control = (field: TreeField, label: string, min: number, max: number, step: number, extra?: Partial<SettingDef>): SettingDef =>
+      ({ key: treeRuleKey(slot, field), tab: 'Trees', label, min, max, step, value: defaults[field], ...extra });
+    return [
+      control('', 'Mix weight', 0, 100, 1),
+      control('Enabled', 'Present in biome', 0, 1, 1, { toggle: true, value: Number(slot < 2) }),
+      control('MinHeight', 'Minimum elevation (m; −100 = off)', -100, 6000, 25),
+      control('MaxHeight', 'Maximum elevation (m)', 0, 6000, 25),
+      control('FavorElevation', 'Favor above (m; 0 = off)', 0, 6000, 25, { sliderStops: [650, 1800] }),
+      control('HeightScale', 'Height multiplier', 0.25, 3, 0.01),
+      control('CrownScale', 'Width multiplier', 0.25, 2, 0.01),
+      control('Thickness', 'Trunk and branch thickness', 0.3, 2.5, 0.05, { commitOnly: true }),
+      control('Branches', 'Branch count', 0, 12, 1, { commitOnly: true }),
+      control('BranchStart', 'Lowest branch (fraction of height)', 0.15, 0.70, 0.01, { commitOnly: true }),
+      control('CrownTaper', 'Crown taper toward the top', 0, 1, 0.01, { commitOnly: true }),
+      control('BranchRise', 'Branch rise / droop', -0.15, 0.20, 0.01, { commitOnly: true }),
+      control('Bend', 'Trunk and branch bend', 0, 2, 0.05, { commitOnly: true }),
+      control('Leaves', 'Leaf style', 0, LEAF_STYLES.length - 1, 1, { choices: LEAF_STYLES }),
+      control('FoliageSize', 'Foliage fullness', 0.25, 1.4, 0.01, { commitOnly: true }),
+      control('FoliageStretch', 'Foliage vertical stretch', 0.25, 1.2, 0.01, { commitOnly: true }),
+      control('FoliageColor', 'Foliage color', 0, 0xffffff, 1, { color: true, commitOnly: true }),
+      control('BarkColor', 'Bark color', 0, 0xffffff, 1, { color: true, commitOnly: true }),
+      control('Seed', 'Shape seed', 0, 9999, 1, { commitOnly: true }),
+      control('LeafRelief', 'Leaf relief (m)', 0, 0.75, 0.01),
+      control('BarkRelief', 'Bark relief (m)', 0, 0.25, 0.01),
+      control('ReliefDensity', 'Texture density (cells/m)', 1, 30, 0.5),
+      control('ReliefShading', 'Relief shading', 0, 2, 0.05),
+    ];
+  }).flat(),
+  { key: 'forestFloor', tab: 'Trees', label: 'Minimum planting elevation (m)', min: -100, max: 6000, step: 25, sliderStops: [250, 1800], value: -100 },
   { key: 'forestTreeline', tab: 'Trees', label: 'Forest treeline (m)', min: 200, max: 6000, step: 25, sliderStops: [800, 1800], value: 650 },
   { key: 'forestMaxSlope', tab: 'Trees', label: 'Maximum planting slope (°)', min: 0, max: 75, step: 1, value: 37 },
   { key: 'grassTint', tab: 'Grass', label: 'Grass tint', min: 0, max: 0xffffff, step: 1, color: true, value: 0x758657 },
@@ -308,6 +434,10 @@ const baseSettings = (): SettingDef[] => [
   { key: 'windFlutter', tab: 'Wind', label: 'Blade flutter', min: 0, max: 1, step: 0.05, value: 0.45 },
   { key: 'fogDensity', tab: 'View', label: 'Atmospheric haze', min: 0, max: 0.02, step: 0.000001,
     sliderStops: [0.0002, 0.002], value: DEFAULT_FOG_DENSITY },
+  { key: 'distanceSoftness', tab: 'View', label: 'Distance softness', min: 0, max: 1, step: 0.02, value: 0.45 },
+  { key: 'distanceSoftnessStart', tab: 'View', label: 'Softness starts at (m)', min: 50, max: 3000, step: 25, value: 700 },
+  { key: 'distantRenderScale', tab: 'View', label: 'Distant render scale (%)', min: 25, max: 100, step: 5, value: 60 },
+  { key: 'distantRenderStart', tab: 'View', label: 'Downscaling starts at (m)', min: 200, max: 4000, step: 50, value: 1000 },
   { key: 'airborneParticles', tab: 'View', label: 'Airborne particles', min: 0, max: MAX_AIRBORNE_PARTICLES, step: 0.05, value: DEFAULT_AIRBORNE_PARTICLES },
   { key: 'walkSpeed', tab: 'Player', label: 'Walk speed (m/s)', min: 0.5, max: 32, step: 0.05, value: 3.6 },
   { key: 'flySpeed', tab: 'Player', label: 'Fly speed (m/s)', min: 1, max: MAX_FLY_SPEED, step: 1,
@@ -321,13 +451,16 @@ const baseSettings = (): SettingDef[] => [
   { key: 'fpsUncapped', tab: 'View', label: 'Uncapped FPS', min: 0, max: 1, step: 1, toggle: true, value: 1 },
   { key: 'smoothNavigation', tab: 'View', label: 'Smooth navigation', min: 0, max: 1, step: 1, toggle: true, value: 1 },
   { key: 'gridCell', tab: 'View', label: 'Screen grid (px)', min: 1, max: 8, step: 1, value: 1 },
+  { key: 'renderScale', tab: 'View', label: 'Render resolution (%)', min: 50, max: 100, step: 5, value: 100 },
+  { key: 'autoRenderScale', tab: 'View', label: 'Adaptive render resolution', min: 0, max: 1, step: 1, toggle: true, value: 1 },
+  { key: 'ssdmRange', tab: 'View', label: 'SSDM range (m; 0 = unlimited)', min: 0, max: 3000, step: 25, value: 700 },
   { key: 'globalDistantRelief', tab: 'View', label: 'Global SSDM height boost', min: 0, max: 200, step: 0.05,
     sliderStops: [4, 20], value: 1 },
   { key: 'sunAzimuth', tab: 'View', label: 'Sun azimuth (° from north)', min: 0, max: 360, step: 1, value: 35 },
   { key: 'sunElevation', tab: 'View', label: 'Sun elevation (° above horizon)', min: -18, max: 90, step: 1, value: 55 },
   { key: 'sunShadows', tab: 'View', label: 'Sun shadows', min: 0, max: 1, step: 1, value: 1, toggle: true },
   { key: 'sunShadowQuality', tab: 'View', label: 'Shadow quality', min: 0, max: 2, step: 1, value: 1, choices: ['Economy', 'Balanced', 'High'] },
-  { key: 'sunShadowStrength', tab: 'View', label: 'Shadow strength (%)', min: 0, max: 100, step: 5, value: 100 },
+  { key: 'sunShadowStrength', tab: 'View', label: 'Shadow strength (%)', min: 0, max: 200, step: 5, value: 150 },
   { key: 'sunShadowRange', tab: 'View', label: 'Local shadow reach (m)', min: 100, max: 500, step: 5, value: 235 },
   { key: 'sunShadowTrees', tab: 'View', label: 'Trees cast shadows', min: 0, max: 1, step: 1, value: 1, toggle: true },
   { key: 'sunShadowTerrain', tab: 'View', label: 'Distant terrain shadows', min: 0, max: 1, step: 1, value: 1, toggle: true },

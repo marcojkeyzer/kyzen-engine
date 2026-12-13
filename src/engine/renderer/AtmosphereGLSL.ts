@@ -25,6 +25,18 @@ export const SKY_GLSL = /* glsl */ `
   }
 `;
 
+/** Same progressive softness for the opaque blit and distant foliage.
+ * Depth and geometry stay unchanged; a setting of zero bypasses filtering. */
+export const DISTANCE_SOFTNESS_GLSL = /* glsl */ `
+  uniform float uDistanceSoftness, uSoftnessStart;
+
+  float distanceSoftness(float depth){
+    float pastStart = max(0.0, depth - uSoftnessStart);
+    float t = pastStart / (pastStart + max(120.0, uSoftnessStart));
+    return uDistanceSoftness * t * (2.0 - t);
+  }
+`;
+
 export const HAZE_GLSL = /* glsl */ `
   uniform float uFogDensity;
   uniform float uFogRange;

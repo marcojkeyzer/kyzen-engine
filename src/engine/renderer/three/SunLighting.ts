@@ -154,7 +154,7 @@ export class SunLighting {
     const s = this.settings;
     const quality = s.get('sunShadowQuality', 1);
     const profile = QUALITY[quality] ?? QUALITY[1];
-    u.uShadowStrength.value = s.get('sunShadowStrength', 100) / 100;
+    u.uShadowStrength.value = s.get('sunShadowStrength', 150) / 100;
     u.uShadowFarEnabled.value = s.get('sunShadowTerrain', 1) > 0;
     u.uShadowFiltered.value = quality > 0;
     const shaftsVisible = s.get('sunShafts', 0.7) > 0 && this.canSeeShafts(camera, sun);
@@ -167,6 +167,7 @@ export class SunLighting {
     const reach = s.get('sunShadowRange', 235);
     const trees = s.get('sunShadowTrees', 1) > 0 ? forest : undefined;
     this.near.configure(profile.nearSize, reach, profile.nearCells);
+    u.uSunNearReach.value = reach;
     if (u.uShadowFarEnabled.value) this.far.configure(profile.farSize, 6600, profile.farCells);
     this.shafts.geometry.instanceCount = profile.slices;
     this.shafts.material.uniforms.uShaftSlices.value = profile.slices;
@@ -179,6 +180,7 @@ export class SunLighting {
         if (map === this.far && !u.uShadowFarEnabled.value) continue;
         this.focus.copy(eye).divideScalar(stride).round().multiplyScalar(stride);
         const casters = map === this.near ? trees : undefined;
+        if (map === this.near) u.uSunNearCenter.value.set(this.focus.x, this.focus.z);
         const key = `${this.focus.toArray()}:${sun.toArray()}:${this.landscapeKey}:${casters?.shadowSceneKey ?? ''}`;
         if (key === map.key) continue;
         map.draw(renderer, this.focus, sun, u[uniform].value, casters);

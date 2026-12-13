@@ -157,11 +157,10 @@ export function buildCutoutMipmaps(image: RgbaImage, cutoff = FOLIAGE_ALPHA_CUTO
 
 /** Create once per source image; share the texture and alpha-tested material
  * across all card instances. Source rows start at the top (e.g. ImageData). */
-export function createCutoutTexture(image: RgbaImage, cutoff = FOLIAGE_ALPHA_CUTOFF): THREE.DataTexture {
+export function createCutoutTexture(image: RgbaImage, cutoff = FOLIAGE_ALPHA_CUTOFF) {
   const levels = buildCutoutMipmaps(image, cutoff);
   const { data, width, height } = levels[0];
-  const texture = new THREE.DataTexture(data, width, height);
-  texture.mipmaps = levels;
+  const texture = Object.assign(new THREE.DataTexture(data, width, height), { mipmaps: levels });
   texture.flipY = true;
   texture.colorSpace = THREE.SRGBColorSpace;
   texture.minFilter = THREE.LinearMipmapLinearFilter;

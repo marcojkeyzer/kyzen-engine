@@ -24,18 +24,18 @@ function isCameraPose(value: unknown): value is CameraPose {
 }
 
 function captureScene(settings: Settings, camera: FreeCamera) {
-  return { settings: settings.snapshot(), camera: camera.getPose(), biomeRoster: settings.biomes };
+  return { settings: settings.snapshot(), camera: camera.getPose(), biomeRoster: settings.biomes, treeLabels: settings.treeLabels };
 }
 
 function decodeScene(settings: Settings, saved: unknown) {
   if (!saved || typeof saved !== 'object') return null;
-  const scene = saved as { settings?: unknown; camera?: unknown; biomeRoster?: unknown };
+  const scene = saved as { settings?: unknown; camera?: unknown; biomeRoster?: unknown; treeLabels?: unknown };
   const values = settings.parseSnapshot(scene.settings);
-  return values && isCameraPose(scene.camera) ? { values, pose: scene.camera, roster: parseBiomeRoster(scene.biomeRoster) } : null;
+  return values && isCameraPose(scene.camera) ? { values, pose: scene.camera, roster: parseBiomeRoster(scene.biomeRoster), treeLabels: scene.treeLabels } : null;
 }
 
 function applyScene(settings: Settings, camera: FreeCamera, scene: NonNullable<ReturnType<typeof decodeScene>>): void {
-  settings.apply({ ...PRESET_DEFAULTS, ...settings.savedBiomePresets(), ...scene.values }, scene.roster);
+  settings.apply({ ...PRESET_DEFAULTS, ...settings.savedBiomePresets(), ...scene.values }, scene.roster, scene.treeLabels ?? settings.savedTreeLabels());
   camera.setPose(scene.pose);
 }
 

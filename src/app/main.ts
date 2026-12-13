@@ -44,7 +44,7 @@ const sceneActions = SCENE_PRESETS.map(({ id, label, view, settings: values }) =
   id,
   label,
   apply: () => {
-    settings.apply({ ...values, ...settings.savedBiomePresets() });
+    settings.apply({ ...values, ...settings.savedBiomePresets() }, undefined, settings.savedTreeLabels());
     cam.setView(view);
   },
 }));

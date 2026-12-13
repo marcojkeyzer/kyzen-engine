@@ -28,7 +28,7 @@ const SKY_FRAGMENT = /* glsl */ `
   }
 `;
 
-const PARTICLES_PER_UNIT = 850;
+const PARTICLES_PER_UNIT = 1700;
 
 const PARTICLE_VERTEX = /* glsl */ `
   uniform float uTime;
@@ -49,18 +49,31 @@ const PARTICLE_VERTEX = /* glsl */ `
     vec2 wind = viewWindTravel();
     vec3 drift = vec3(wind.x, mod(uTime * 0.06, box.y), wind.y);
     vec3 rel = mod(position + drift - cameraPosition + box * 0.5, box) - box * 0.5;
-    int biome = worldBiome(rel.xz + cameraPosition.xz);
-    vParticleColor = uParticleColor[biome];
+    mat3 rotation = mat3(viewMatrix);
+    vec3 viewRoot = rotation * rel;
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     gl_PointSize = 1.0;
     vOpacity = 0.0;
+    vParticleColor = vec3(0.0);
+    // Skip biome classification and swirl for off-screen motes. Pad by the
+    // maximum sway and point size so particles don't disappear at the edge.
+    float depth = -viewRoot.z;
+    float safeDepth = max(0.0, depth) + 1.2;
+    float pad = 1.2 + safeDepth * 12.0 / (uBufferHeight * projectionMatrix[1].y);
+    vec2 limit = safeDepth / vec2(projectionMatrix[0].x, projectionMatrix[1].y) + pad;
+    if (depth < -1.2 || any(greaterThan(abs(viewRoot.xy), limit))) {
+      #include <logdepthbuf_vertex>
+      return;
+    }
+    int biome = worldBiome(rel.xz + cameraPosition.xz);
+    vParticleColor = uParticleColor[biome];
     if (float(gl_VertexID) + 0.5 < uParticleAmount[biome] * ${PARTICLES_PER_UNIT}.0) {
       float phase = aSeed * 21.0;
       float t = uTime * uParticleDrift[biome];
       vec3 edge = abs(rel) / (box * 0.5);
       float fade = 1.0 - smoothstep(0.68, 1.0, max(max(edge.x, edge.y), edge.z));
       vec3 sway = vec3(sin(t * 0.84 + phase), sin(t * 1.21 + phase), cos(t * 0.59 + phase));
-      vec3 view = mat3(viewMatrix) * (rel + sway * vec3(0.7, 0.4, 0.7));
+      vec3 view = viewRoot + rotation * (sway * vec3(0.7, 0.4, 0.7));
       vOpacity = uParticleOpacity[biome] * fade * smoothstep(1.0, 3.5, -view.z) * mix(0.30, 0.70, aSeed);
       float pixels = uParticleSize[biome] * mix(0.018, 0.047, aSeed)
                     * uBufferHeight * projectionMatrix[1].y * 0.5 / max(-view.z, 1.0);

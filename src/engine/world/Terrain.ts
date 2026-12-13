@@ -1,14 +1,17 @@
 import * as THREE from 'three';
-import { HAZE_GLSL, SKY_GLSL } from '../renderer/AtmosphereGLSL';
+import { DISTANCE_SOFTNESS_GLSL, HAZE_GLSL, SKY_GLSL } from '../renderer/AtmosphereGLSL';
+import { DISTANCE_LAYER_GLSL, limitReliefRange } from '../renderer/DistanceLayers';
 import { sunlightUniforms, SUN_SHADOW_GLSL } from '../renderer/SunlightGLSL';
 import { setSurfaceDetailPhase, SURFACE_DETAIL_GLSL } from '../renderer/SurfaceDetail';
 import { SURFACE_GRAIN_GLSL } from '../renderer/three/SurfaceGrainTexture';
+import { TREE_CARD_LAYERS, TREE_CARD_VIEWS, TREE_CARD_WIDTH } from '../renderer/three/TreeAssets';
 import { DEFAULT_FOG_DENSITY, MAX_TERRAIN_RANGE, type Settings } from '../settings/Settings';
 import { BIOMES, biomeSettingKey } from '../settings/Biomes';
 import { BIOME_GLSL, biomeUniforms, updateBiomeUniforms } from './BiomeField';
 import { MOUNTAIN_FIELD_GLSL } from './MountainField';
 import { GroundProbe } from './GroundProbe';
-import { DISTANT_FOLIAGE_EXPOSURE, FOREST_FIELD_GLSL, forestUniforms, updateForestUniforms } from './ForestField';
+import { CANOPY_FIELD_GLSL, DISTANT_FOLIAGE_EXPOSURE, FOREST_FIELD_GLSL, forestUniforms, updateForestUniforms } from './ForestField';
+import { RELIEF_APPEARANCE_GLSL, TERRAIN_RELIEF_IMPOSTOR_GLSL } from '../renderer/ssdm/ReliefAppearance';
 
 /**
  * Procedural terrain as a WORLD-ANCHORED LOD chunk grid (D1 + D2).
@@ -40,6 +43,11 @@ export function elevationKey(uniforms: Readonly<Record<string, THREE.IUniform>>)
 // LOD bands. Radius is the target half-extent before outward grid alignment.
 // spacing * cells = edge; power-of-two sizes nest across all bands.
 const TILE_CELLS = 16;
+const HORIZON_CELLS = 4;
+const HORIZON_LOD = { spacing: 256, edge: 1024, radius: 16384 };
+export const HORIZON_STITCH_FACTOR = HORIZON_LOD.spacing / 64;
+const horizonRange = (range: number) => Math.max(HORIZON_LOD.radius, TERRAIN_RADIUS * range + 4096);
+export const terrainFogRange = (range: number, proxy: boolean) => proxy ? horizonRange(range) : TERRAIN_RADIUS * range;
 /** World distance where the raised canopy shell begins. */
 export const CANOPY_START_DISTANCE = 480;
 const LODS = [
@@ -145,40 +153,60 @@ export const PLANTING_SURFACE_GLSL = /* glsl */ `
   }
 `;
 
+/** Fine edge vertices lie on the actual coarse edge, not on a second
+ * terrain surface that can leave cracks at the join. Also used by tree roots. */
+export const TERRAIN_STITCH_GLSL = /* glsl */ `
+  float stitchedElevation(vec2 p, vec4 bounds, float spacing, int factor){
+    if (factor > 1) {
+      bool xEdge = p.x == bounds.x || p.x == bounds.z;
+      bool zEdge = p.y == bounds.y || p.y == bounds.w;
+      if (xEdge || zEdge) {
+        vec2 along = zEdge ? vec2(1.0, 0.0) : vec2(0.0, 1.0);
+        float offset = mod(dot(p, along) / spacing, float(factor));
+        if (offset > 0.0) {
+          vec2 first = p - along * (offset * spacing);
+          return mix(elevation(first), elevation(first + along * (float(factor) * spacing)), offset / float(factor));
+        }
+      }
+    }
+    return elevation(p);
+  }
+`;
+
 const VERTEX_GLSL = /* glsl */ `
   uniform vec2 uRingOrigin;
   uniform vec4 uRingGrid; // columns, rows, tile edge, vertex spacing
   in vec2 aTile; // visible tile indices relative to the ring origin
-  uniform bool uStitchRing;
+  uniform int uStitchFactor;
   uniform float uCanopyLift;
   varying vec3 vTile;
   #include <common>
   #include <logdepthbuf_pars_vertex>
 
   ${TERRAIN_FIELD_GLSL}
+  ${TERRAIN_STITCH_GLSL}
+  #ifdef CANOPY_SHELL
+    ${BIOME_GLSL}
+    uniform float uCanopyScale[${BIOMES.length}];
+  #endif
 
   void main(){
-    int columns = int(uRingGrid.x), rows = int(uRingGrid.y);
     ivec2 tile = ivec2(aTile);
-    const int cells = ${TILE_CELLS};
+    #ifdef HORIZON_PROXY
+      const int cells = ${HORIZON_CELLS};
+    #else
+      const int cells = ${TILE_CELLS};
+    #endif
     ivec2 vertex = ivec2(gl_VertexID % (cells + 1), gl_VertexID / (cells + 1));
     float spacing = uRingGrid.w;
     vec2 localXZ = vec2(tile) * uRingGrid.z + vec2(vertex) * spacing;
     vec2 xz = uRingOrigin + localXZ;
-    vec2 stitch = vec2(0.0);
-    if (uStitchRing) {
-      bool xEdge = (tile.x == 0 && vertex.x == 0) || (tile.x == columns - 1 && vertex.x == cells);
-      bool zEdge = (tile.y == 0 && vertex.y == 0) || (tile.y == rows - 1 && vertex.y == cells);
-      // The odd fine vertex interpolates the adjoining coarse edge segment.
-      if (xEdge && vertex.y % 2 == 1) stitch.y = spacing;
-      if (zEdge && vertex.x % 2 == 1) stitch.x = spacing;
-    }
-    float y = any(notEqual(stitch, vec2(0.0)))
-      ? 0.5 * (elevation(xz - stitch) + elevation(xz + stitch)) : elevation(xz);
+    vec4 bounds = vec4(uRingOrigin, uRingOrigin + uRingGrid.xy * uRingGrid.z);
+    float y = stitchedElevation(xz, bounds, spacing, uStitchFactor);
     #ifdef CANOPY_SHELL
       // Lift the far canopy to treetop height and let clustered crowns give the
       // shell a slightly uneven silhouette instead of a flat green plate.
-      y += uCanopyLift * (0.84 + 0.34 * noise(xz * 0.034 + vec2(19.0, 41.0)));
+      y += uCanopyLift * uCanopyScale[worldBiome(xz)] * (0.84 + 0.34 * noise(xz * 0.034 + vec2(19.0, 41.0)));
     #endif
     vTile = vec3(localXZ.x, y, localXZ.y);
     // Three forms the camera-relative ring transform on the CPU. Keep the
@@ -209,11 +237,17 @@ const FRAGMENT_GLSL = /* glsl */ `
   ${TERRAIN_FIELD_GLSL}
   ${TERRAIN_MATERIAL_GLSL}
   ${BIOME_GLSL}
+  ${FOREST_FIELD_GLSL}
+  ${PLANTING_SURFACE_GLSL}
+  uniform float uCanopyScale[${BIOMES.length}];
   ${SKY_GLSL}
   ${HAZE_GLSL}
   ${SUN_SHADOW_GLSL}
   ${SURFACE_DETAIL_GLSL}
   ${SURFACE_GRAIN_GLSL}
+  ${RELIEF_APPEARANCE_GLSL}
+  ${TERRAIN_RELIEF_IMPOSTOR_GLSL}
+  ${DISTANCE_LAYER_GLSL}
 
   float resolved(float cells){ return 1.0 - smoothstep(0.2, 0.75, cells); }
 
@@ -225,6 +259,32 @@ const FRAGMENT_GLSL = /* glsl */ `
 
   vec2 noiseGradient(vec2 p){ return noiseField(p).yz; }
 
+  float distantTreeShade(vec3 world, int biome){
+    if (!uForestEnabled || !uForestCastShadows || !uShadowsReady || uShadowStrength <= 0.0 || sunLocalWeight(world) >= 0.999) return 1.0;
+    // Project the grove up-light from the receiver. At low sun the offset
+    // increases, while the real terrain shadow cascade still blocks sunlight.
+    vec2 intoLight = uLightDir.xz * min(64.0, 14.0 * uCanopyScale[biome] / max(0.15, uLightDir.y));
+    vec2 root = world.xz + intoLight;
+    biome = worldBiome(root);
+    vec3 profile = uForestProfiles[biome];
+    if (profile.x <= 0.0) return 1.0;
+    uint seed = uint(uBiomeSeed);
+    float clump = groveField(root, seed).x;
+    float edge = groveEdge(groveThreshold(profile.x), clump);
+    if (edge <= 0.0) return 1.0;
+    vec3 surface = plantingSurface(root);
+    if (surface.y >= profile.z) return 1.0;
+    int material = terrainMaterial(root + uSeedOffset, surface.x, surface.y, surface.z, uBiomeGrass[biome].x, biome);
+    if (material == MATERIAL_ROCK || material == MATERIAL_SNOW) return 1.0;
+    float weights[TREE_SLOTS];
+    float total = treeWeights(biome, surface.y, weights);
+    if (total <= 0.0) return 1.0;
+    float area = crownFootprint(biome, weights, total).x;
+    float occupancy = canopyOccupancy(treeSiteProbability(profile.x), edge, treeSlopeChance(profile.y, surface.x), area, clump);
+    float pattern = groveNoise(root, seed + 1427u, 10.0);
+    return 1.0 - 0.70 * occupancy * (0.64 + 0.36 * pattern);
+  }
+
   void main(){
     vec2 worldXZ = uRingOrigin + vTile.xz;
     vec2 xz = worldXZ + uSeedOffset;
@@ -232,6 +292,8 @@ const FRAGMENT_GLSL = /* glsl */ `
     vec2 detailXZ = surfaceDetailXZ(ray.xz);
     vec2 sx = dFdx(vTile.xz), sy = dFdy(vTile.xz);
     float footprint = max(length(sx), length(sy));
+
+    if (skipTerrainLayer(1.0 / gl_FragCoord.w)) discard;
 
     // Lighting samples the continuous height field, not the rasterized face.
     // Drop unresolved octaves from its normal, but keep biome slope based on
@@ -328,12 +390,15 @@ const FRAGMENT_GLSL = /* glsl */ `
       materialMask = vec4(0.0, 0.0, 0.0, 1.0);
     }
 
+    shadeTerrainRelief(material, biome, detailXZ, sx, sy, 1.0 - ssdmRangeWeight(length(ray), uSsdmRange), base, n);
+
     // A cool open sky, softer earth bounce and warm direct sun. Keep the
     // grass in a restrained range before converting linear RGB for display.
     float diff = max(dot(n, uLightDir), 0.0);
     vec3 ambient = mix(vec3(0.36, 0.32, 0.27), vec3(0.62, 0.68, 0.74), 0.5 + 0.5*n.y);
-    float shadow = sunVisibility(vec3(worldXZ.x, vTile.y + 0.5, worldXZ.y));
-    vec3 color = base * (ambient * mix(0.22, 1.0, sunDaylight(uLightDir)) + 0.67 * sunDirect(uLightDir) * diff * shadow);
+    vec3 world = vec3(worldXZ.x, vTile.y + 0.5, worldXZ.y);
+    float shadow = sunVisibility(world, distantTreeShade(world, biome));
+    vec3 color = base * (ambient * sunAmbient(shadow) * mix(0.22, 1.0, sunDaylight(uLightDir)) + 0.67 * sunDirect(uLightDir) * diff * shadow);
 
     color = mix(skyRadiance(normalize(ray), uLightDir), color, hazeVisibility(ray, cameraPosition.y));
 
@@ -353,8 +418,8 @@ const CANOPY_FRAGMENT_GLSL = /* glsl */ `
   uniform vec3 uTileEye;
   uniform vec3 uLightDir;
   uniform vec3 uBiomeGrass[${BIOMES.length}];
-  uniform sampler2D uTreeCard0, uTreeCard1, uTreeCard2, uTreeCard3, uTreeCardTop;
-  uniform float uTreeCardsReady;
+  uniform highp sampler2DArray uTreeAtlas;
+  uniform float uTreeCardsReady, uCanopyPixelFactor;
   varying vec3 vTile;
   out vec4 outColor;
   #include <logdepthbuf_pars_fragment>
@@ -366,7 +431,10 @@ const CANOPY_FRAGMENT_GLSL = /* glsl */ `
   ${HAZE_GLSL}
   ${SUN_SHADOW_GLSL}
   ${PLANTING_SURFACE_GLSL}
+  ${CANOPY_FIELD_GLSL(TREE_CARD_WIDTH, TREE_CARD_VIEWS, TREE_CARD_LAYERS)}
   ${SURFACE_GRAIN_GLSL}
+  ${DISTANCE_SOFTNESS_GLSL}
+  ${DISTANCE_LAYER_GLSL}
 
   float canopyBand(vec2 p, float frequency, float footprint){
     float cells = frequency * footprint;
@@ -377,10 +445,12 @@ const CANOPY_FRAGMENT_GLSL = /* glsl */ `
   void main(){
     vec2 worldXZ = uRingOrigin + vTile.xz;
     vec3 ray = vTile - uTileEye;
+    float depth = 1.0 / gl_FragCoord.w;
+    if (skipTerrainLayer(depth)) discard;
     // Estimate footprint from the ray, not from screen derivatives of the
     // terrain LOD position. Derivatives jump at ring seams and made the shell's
     // crown/texture blend change in visible rectangular bands.
-    float footprint = max(length(ray) * 0.0016, 0.0001);
+    float footprint = max(length(ray) * uCanopyPixelFactor, 0.0001);
     // At flight height, horizontally nearby crowns can still be far below
     // the camera. Allow the elevated shell to fill their genuine LOD gaps.
     float canopyDistance = length(vec3(ray.x, min(0.0, ray.y) * 0.75, ray.z));
@@ -391,59 +461,36 @@ const CANOPY_FRAGMENT_GLSL = /* glsl */ `
     if (material != MATERIAL_GRASS && material != MATERIAL_DIRT) discard;
 
     float coverage, dome, variation, mottle, detail;
-    vec2 radial;
+    vec2 radial, crownUv;
+    int species;
     float wooded = distantCanopy(worldXZ, canopyDistance, biome, surface.y, surface.x, uint(uBiomeSeed), footprint,
-      coverage, dome, variation, radial, mottle, detail);
+      coverage, dome, variation, radial, crownUv, mottle, detail, species);
     if (wooded <= 0.0) discard;
     // Alpha blend the shell's inner edge and grove fringe. Dithering here
     // exposed the ground as a visible screen-door lattice.
     float shellFade = smoothstep(uForestHorizon.x, uForestHorizon.y, canopyDistance);
-    // Keep the grove interior filled at grazing angles too. Making the
-    // medium shell translucent exposed the bright ground, unlike the far
-    // canopy. Side impostors still draw their trunks and silhouettes over it.
-    float shellAlpha = shellFade * smoothstep(0.0, 0.35, wooded);
+    // Occupancy already accounts for grove edge, slope and the weighted
+    // crown footprints. An opaque fill here hides clearings and sparse trees.
+    float shellAlpha = shellFade * coverage * nearLayerCoverage(depth);
 
-    float grain = canopyBand(worldXZ, 0.42, footprint);
+    // Soften the canopy's material, not the crown-coverage lookup.
+    float softness = 1.0 + 4.0 * distanceSoftness(length(ray));
+    float shadeFootprint = footprint * softness;
+    float grain = canopyBand(worldXZ, 0.42, shadeFootprint);
     vec3 leafDark = vec3(0.030, 0.072, 0.023);
     vec3 leafLight = vec3(0.080, 0.158, 0.048);
     float leafLit = clamp(0.34 + 0.46 * dome + 0.30 * (grain - 0.5), 0.0, 1.0);
     vec3 proceduralLeaf = mix(leafDark, leafLight, leafLit);
     vec3 leaf;
     if (uTreeCardsReady > 0.5) {
-      // Sample the same baked tree cards the near billboards use. Each crown
-      // picks a region, view and tint from the actual tree, so distant forest
-      // carries the real foliage colors and gaps instead of one flat green.
-      vec2 crownUv = vec2(0.50 + radial.x * 0.18 + (variation - 0.5) * 0.22,
-        0.58 + variation * 0.24 + dome * 0.16);
-      // When individual crowns are no longer resolvable, project the real card
-      // over the canopy in world space. Scaling the projection with the pixel
-      // footprint keeps a foliage texture instead of averaging to flat green.
-      float farScale = 18.0 + 0.0012 * length(ray);
-      vec2 farUv = vec2(0.30 + 0.40 * fract(worldXZ.x / farScale),
-        0.55 + 0.35 * fract(worldXZ.y / (farScale * 1.27)));
-      vec2 uv = mix(crownUv, farUv, 1.0 - detail);
-      int view = int(mod(floor(variation * 4.0 + mottle * 3.0), 4.0));
-      // Keep a fixed, modest mip for crowns/clumps instead of derivative mips:
-      // crown-edge discontinuities would otherwise select a one-texel average.
-      float cardLod = mix(3.0, 1.5, detail);
-      float topWeight = smoothstep(0.49, 0.83, -normalize(ray).y);
-      vec4 card = vec4(0.0);
-      if (topWeight < 1.0) {
-        card = view == 0 ? textureLod(uTreeCard0, uv, cardLod)
-          : view == 1 ? textureLod(uTreeCard1, uv, cardLod)
-          : view == 2 ? textureLod(uTreeCard2, uv, cardLod) : textureLod(uTreeCard3, uv, cardLod);
-      }
-      if (topWeight > 0.0) {
-        float angle = 6.2831853 * variation;
-        mat2 turn = mat2(cos(angle), sin(angle), -sin(angle), cos(angle));
-        vec2 topUv = vec2(0.5) + (turn * radial) * vec2(0.42, -0.42);
-        topUv = mix(farUv, topUv, detail);
-        card = mix(card, textureLod(uTreeCardTop, clamp(topUv, 0.0, 1.0), cardLod), topWeight);
-      }
-      // Card backgrounds are transparent black. Never use their RGB directly
-      // where alpha is low, or the shell gets black speckles between leaves.
-      float cardMask = smoothstep(0.035, 0.30, card.a);
-      leaf = mix(proceduralLeaf, card.rgb * 1.14, cardMask);
+      // Use the actual tree's projected crown, not a stretched side view.
+      // Blend toward its aggregate albedo as individual sites become unresolved.
+      float layer = float(species * ${TREE_CARD_LAYERS} + ${TREE_CARD_VIEWS});
+      vec3 average = textureLod(uTreeAtlas, vec3(0.5, 0.5, layer), 7.0).rgb;
+      float crownLod = clamp(log2(max(1.0, footprint * 6.0)), 0.0, 3.5) + log2(softness);
+    vec4 crown = textureLod(uTreeAtlas, vec3(crownUv, layer), crownLod);
+      leaf = mix(average, crown.rgb, detail * smoothstep(0.04, 0.35, crown.a));
+      leaf *= 0.85 + 0.30 * leafLit;
       // A tint per real tree site keeps crown-sized patches at the horizon;
       // the card's own leaf detail alone reads as a uniform stipple.
       float cellTint = groveNoise(worldXZ, uint(uBiomeSeed) + 1501u, 12.0);
@@ -454,20 +501,74 @@ const CANOPY_FRAGMENT_GLSL = /* glsl */ `
       leaf *= mix(vec3(0.84, 1.02, 0.80), vec3(1.12, 1.00, 0.82), variation);
       leaf *= mix(0.76, 1.18, mottle);
     }
-    vec3 forestFloor = vec3(0.018, 0.030, 0.014) * (0.72 + 0.56 * grain);
-    // Inside a grove the shell is continuous canopy: even the space between
-    // crown tops is understory foliage, never the ground far below.
-    vec3 canopy = mix(forestFloor, leaf, 0.62 + 0.38 * clamp(coverage, 0.0, 1.0));
+    vec3 canopy = leaf;
 
-    vec3 crownNormal = normalize(vec3(-radial.x * 1.7, 1.0, -radial.y * 1.7));
-    vec3 n = normalize(mix(vec3(0.0, 1.0, 0.0), crownNormal, 0.40 + 0.60 * dome));
-    float diff = max(dot(n, uLightDir), 0.0);
-    vec3 ambient = mix(vec3(0.36, 0.32, 0.27), vec3(0.62, 0.68, 0.74), 0.5 + 0.5 * n.y);
-    float shadow = sunVisibility(vec3(worldXZ.x, vTile.y, worldXZ.y));
-    vec3 color = ${DISTANT_FOLIAGE_EXPOSURE} * canopy * (ambient * mix(0.22, 1.0, sunDaylight(uLightDir)) + 0.67 * sunDirect(uLightDir) * diff * shadow);
+    vec3 crownNormal = normalize(vec3(radial.x * 2.4, 0.45 + 0.55 * dome, radial.y * 2.4));
+    float diff = max(dot(crownNormal, uLightDir), 0.0);
+    // World-anchored canopy relief for crowns too small to resolve. A low
+    // sun samples farther up-light, giving taller clumps a longer dark side.
+    uint shadeSeed = uint(uBiomeSeed) + 2141u;
+    vec2 sunOffset = uLightDir.xz * min(32.0, 4.5 / max(0.14, uLightDir.y));
+    float here = groveNoise(worldXZ, shadeSeed, 17.0);
+    float ahead = groveNoise(worldXZ + sunOffset, shadeSeed, 17.0);
+    float clumpShade = smoothstep(0.02, 0.34, ahead - here) * (1.0 - smoothstep(0.25, 0.85, uLightDir.y));
+    diff *= 1.0 - 0.70 * clumpShade;
+    vec3 ambient = mix(vec3(0.36, 0.32, 0.27), vec3(0.62, 0.68, 0.74), 0.5 + 0.5 * crownNormal.y);
+    float shadow = sunVisibility(vec3(worldXZ.x, vTile.y, worldXZ.y) + uLightDir * 0.8);
+    vec3 color = ${DISTANT_FOLIAGE_EXPOSURE} * canopy * (ambient * sunAmbient(shadow) * mix(0.22, 1.0, sunDaylight(uLightDir)) + 0.67 * sunDirect(uLightDir) * diff * shadow);
     color = mix(skyRadiance(normalize(ray), uLightDir), color, hazeVisibility(ray, cameraPosition.y));
     #include <logdepthbuf_fragment>
     outColor = linearToOutputTexel(vec4(color, shellAlpha));
+  }
+`;
+
+// At horizon distances the coarse mesh supplies depth and normals. Skip the
+// detailed field gradients and texture grain; these pixels carry no SSDM mask.
+const HORIZON_FRAGMENT_GLSL = /* glsl */ `
+  uniform vec2 uRingOrigin;
+  uniform vec3 uTileEye, uLightDir;
+  uniform vec3 uGrassColor, uGrassColor2, uRockColor, uDirtColor;
+  uniform vec3 uBiomeGrass[${BIOMES.length}], uBiomeGrassTint[${BIOMES.length}];
+  varying vec3 vTile;
+  layout(location = 0) out vec4 outColor;
+  layout(location = 1) out vec4 outMasks;
+  layout(location = 2) out vec4 outBiome;
+  #include <logdepthbuf_pars_fragment>
+  ${TERRAIN_FIELD_GLSL}
+  ${TERRAIN_MATERIAL_GLSL}
+  ${BIOME_GLSL}
+  ${SKY_GLSL}
+  ${HAZE_GLSL}
+  ${SUN_SHADOW_GLSL}
+  ${SURFACE_DETAIL_GLSL}
+  ${SURFACE_GRAIN_GLSL}
+  ${RELIEF_APPEARANCE_GLSL}
+  ${TERRAIN_RELIEF_IMPOSTOR_GLSL}
+  ${DISTANCE_LAYER_GLSL}
+
+  void main(){
+    vec3 ray = vTile - uTileEye;
+    vec2 xz = uRingOrigin + vTile.xz;
+    vec3 dx = dFdx(vTile), dy = dFdy(vTile);
+    if (skipTerrainLayer(1.0 / gl_FragCoord.w)) discard;
+    vec3 n = normalize(cross(dx, dy));
+    if (n.y < 0.0) n = -n;
+    BiomeZone zone = worldBiomeZone(xz);
+    int biome = overlappingBiome(zone, xz);
+    int material = terrainMaterial(xz + uSeedOffset, n.y, vTile.y, smoothstep(175.0, 350.0, vTile.y), uBiomeGrass[biome].x, biome);
+    vec3 grass = mix(uGrassColor2, uGrassColor, 0.42) * mix(uBiomeGrassTint[zone.primary], uBiomeGrassTint[zone.secondary], zone.overlap);
+    vec3 base = material == MATERIAL_SNOW ? vec3(0.74, 0.78, 0.82)
+      : material == MATERIAL_ROCK ? uRockColor : material == MATERIAL_DIRT ? uDirtColor : grass;
+    shadeTerrainRelief(material, biome, surfaceDetailXZ(ray.xz), dx.xz, dy.xz, 1.0, base, n);
+    vec3 ambient = mix(vec3(0.36, 0.32, 0.27), vec3(0.62, 0.68, 0.74), 0.5 + 0.5*n.y);
+    float shadow = sunVisibility(vec3(xz.x, vTile.y + 0.5, xz.y));
+    vec3 color = base * (ambient * sunAmbient(shadow) * mix(0.22, 1.0, sunDaylight(uLightDir))
+      + 0.67 * sunDirect(uLightDir) * max(dot(n, uLightDir), 0.0) * shadow);
+    color = mix(skyRadiance(normalize(ray), uLightDir), color, hazeVisibility(ray, cameraPosition.y));
+    #include <logdepthbuf_fragment>
+    outColor = linearToOutputTexel(vec4(color, 1.0));
+    outMasks = vec4(0.0);
+    outBiome = vec4(float(zone.primary) / 255.0, zone.overlap, float(zone.secondary) / 255.0, 1.0);
   }
 `;
 
@@ -496,6 +597,8 @@ export class Terrain {
   readonly elevationRings = LODS.map(() => new THREE.Vector4());
 
   private readonly lodMeshes: LodMesh[] = [];
+  private readonly horizon: LodMesh;
+  private horizonEnabled = false;
   private readonly material: THREE.ShaderMaterial;
   private readonly canopyMaterial: THREE.ShaderMaterial;
   private readonly canopyStart = 1; // Rings past the shell start; hidden until their band reaches it.
@@ -543,7 +646,7 @@ export class Terrain {
         mesh.worldToLocal(eye);
         u.uRingOrigin.value = origin;
         u.uRingGrid.value = grid;
-        u.uStitchRing.value = i + 1 < LODS.length;
+        u.uStitchFactor.value = i + 1 < LODS.length ? 2 : this.horizonEnabled ? HORIZON_STITCH_FACTOR : 1;
         this.material.uniformsNeedUpdate = true;
       };
       this.group.add(mesh);
@@ -560,7 +663,7 @@ export class Terrain {
           canopy!.worldToLocal(eye);
           u.uRingOrigin.value = origin;
           u.uRingGrid.value = grid;
-          u.uStitchRing.value = i + 1 < LODS.length;
+          u.uStitchFactor.value = i + 1 < LODS.length ? 2 : this.horizonEnabled ? HORIZON_STITCH_FACTOR : 1;
           this.canopyMaterial.uniformsNeedUpdate = true;
         };
         this.canopy.add(canopy);
@@ -568,6 +671,40 @@ export class Terrain {
       this.lodMeshes.push({ mesh, canopy, lod, origin, grid, hole, tiles });
     });
     tile.dispose();
+    this.horizon = this.buildHorizonProxy();
+  }
+
+  private buildHorizonProxy(): LodMesh {
+    const lod = HORIZON_LOD;
+    const tile = new THREE.PlaneGeometry(1, 1, HORIZON_CELLS, HORIZON_CELLS);
+    const geometry = new THREE.InstancedBufferGeometry();
+    geometry.setIndex(tile.index!.clone());
+    geometry.setAttribute('position', tile.attributes.position.clone());
+    tile.dispose();
+    const width = Math.ceil(2 * horizonRange(MAX_TERRAIN_RANGE) / lod.edge) + 1;
+    const tiles = new THREE.InstancedBufferAttribute(new Uint16Array(2 * width * width), 2).setUsage(THREE.DynamicDrawUsage);
+    geometry.setAttribute('aTile', tiles);
+    geometry.instanceCount = 0;
+    const material = new THREE.ShaderMaterial({
+      vertexShader: VERTEX_GLSL, fragmentShader: HORIZON_FRAGMENT_GLSL, glslVersion: THREE.GLSL3,
+      side: THREE.DoubleSide, defines: { HORIZON_PROXY: 1 }, uniforms: this.material.uniforms,
+    });
+    const mesh = new THREE.Mesh(geometry, material);
+    mesh.frustumCulled = false;
+    mesh.visible = false;
+    const origin = new THREE.Vector2(), grid = new THREE.Vector4(0, 0, lod.edge, lod.spacing), hole = new THREE.Vector4();
+    mesh.onBeforeRender = (_renderer, _scene, camera) => {
+      const u = material.uniforms;
+      const eye = u.uTileEye.value.setFromMatrixPosition(camera.matrixWorld);
+      setSurfaceDetailPhase(u.uDetailPhase.value, eye.x + u.uSeedOffset.value.x, eye.z + u.uSeedOffset.value.y);
+      mesh.worldToLocal(eye);
+      u.uRingOrigin.value = origin;
+      u.uRingGrid.value = grid;
+      u.uStitchFactor.value = 1;
+      material.uniformsNeedUpdate = true;
+    };
+    this.group.add(mesh);
+    return { mesh, lod, origin, grid, hole, tiles };
   }
 
   private buildCanopyMaterial(): THREE.ShaderMaterial {
@@ -578,6 +715,13 @@ export class Terrain {
       // never drift between the ground and the raised canopy.
       uniforms: this.material.uniforms,
     });
+  }
+
+  setDistanceLayer(layer: 0 | 1 | 2, start?: number, end?: number): void {
+    const u = this.material.uniforms;
+    u.uDistanceLayer.value = layer;
+    if (start !== undefined && end !== undefined) u.uDistanceSplit.value.set(start, end);
+    u.uSsdmRange.value = limitReliefRange(this.settings.get('ssdmRange', 700), layer === 0 ? undefined : u.uDistanceSplit.value.y);
   }
 
   /** Update chunk placement, live settings and visibility for the render camera. */
@@ -591,7 +735,11 @@ export class Terrain {
     const sx = Math.round(this.cam.x / snap) * snap;
     const sz = Math.round(this.cam.z / snap) * snap;
     const range = this.settings.get('terrainRange', 1);
-    if (sx !== this.snapX || sz !== this.snapZ || range !== this.range) {
+    const horizon = this.settings.get('terrainHorizonProxy') > 0;
+    if (sx !== this.snapX || sz !== this.snapZ || range !== this.range || this.horizonEnabled !== horizon) {
+      this.horizonEnabled = horizon;
+      this.material.uniforms.uHorizonTerrain.value = horizon;
+      this.horizon.mesh.visible = horizon;
       this.snapX = sx;
       this.snapZ = sz;
       this.range = range;
@@ -633,15 +781,24 @@ export class Terrain {
     BIOMES.forEach((_, biome) => {
       const get = (key: string, fallback: number) => s.get(biomeSettingKey(biome, key), fallback);
       const cosine = (degrees: number) => Math.cos(THREE.MathUtils.degToRad(degrees));
-      u.uBiomeGrass.value[biome].set(get('grassAmount', 0.85), get('grassDensity', 24), get('bumpStrength', 1.1));
+      const grassAmount = get('grassAmount', 0.85), grassDensity = get('grassDensity', 24);
+      u.uBiomeGrass.value[biome].set(grassAmount, grassDensity, get('bumpStrength', 1.1));
+      const meadowHeight = get('grassHeight', 0.35) + 0.14 * get('fescueAmount', 0) * get('fescueHeight', 0)
+        + 0.19 * get('tallGrassAmount', 0) * get('tallGrassHeight', 0) + 0.10 * get('wildflowerAmount', 0) * get('wildflowerHeight', 0);
+      u.uReliefHeight.value[biome].set(grassAmount > 0 ? meadowHeight : 0, get('snowHeight', 0.24), get('stoneHeight', 0.24), get('dirtHeight', 0.06));
+      u.uReliefFrequency.value[biome].set(0.75 * Math.sqrt(grassDensity / 24), 0.48 * Math.sqrt(get('snowDensity', 2) / 2),
+        0.35 * Math.sqrt(get('stoneDensity', 2.5) / 2.5), 0.70 * Math.sqrt(get('dirtDensity', 12) / 12));
       const tint: THREE.Color = u.uBiomeGrassTint.value[biome].setHex(get('grassTint', 0x758657));
       // Recolor the procedural grass without flattening its dry patches or light variation.
       tint.setRGB(tint.r / baseTint.r, tint.g / baseTint.g, tint.b / baseTint.b);
       u.uBiomeSnow.value[biome].set(get('snowLine', 235), get('snowSpread', 45), cosine(get('snowSlope', 58)), get('snowCoverage', 1));
       u.uBiomeSurface.value[biome].set(cosine(get('rockSlope', 33)), get('dirtExposure', 0.07));
     });
+    u.uSsdmRange.value = s.get('ssdmRange', 700);
     u.uFogDensity.value = s.get('fogDensity', DEFAULT_FOG_DENSITY);
-    u.uFogRange.value = TERRAIN_RADIUS * this.range;
+    u.uDistanceSoftness.value = s.get('distanceSoftness', 0.45);
+    u.uSoftnessStart.value = s.get('distanceSoftnessStart', 700);
+    u.uFogRange.value = terrainFogRange(this.range, this.horizonEnabled);
 
     // Sun direction is a live setting (azimuth/elevation in degrees).
     const az = s.get('sunAzimuth', 35);
@@ -668,8 +825,14 @@ export class Terrain {
         uRingGrid: { value: new THREE.Vector4() },
         uTileEye: { value: new THREE.Vector3() },
         uDetailPhase: { value: new THREE.Vector2() },
+        uSsdmRange: { value: 700 },
+        uDistanceLayer: { value: 0 },
+        uDistanceSplit: { value: new THREE.Vector2() },
+        uReliefHeight: { value: BIOMES.map(() => new THREE.Vector4()) },
+        uReliefFrequency: { value: BIOMES.map(() => new THREE.Vector4()) },
         uSurfaceGrain: { value: surfaceGrain },
-        uStitchRing: { value: false },
+        uStitchFactor: { value: 1 },
+        uHorizonTerrain: { value: false },
         uCanopyLift: { value: 20.5 },
         uAmplitude: { value: 7 },
         uMountainHeight: { value: 420 },
@@ -691,6 +854,8 @@ export class Terrain {
         uBiomeGrassTint: { value: BIOMES.map(() => new THREE.Color()) },
         uBiomeGrass: { value: BIOMES.map(() => new THREE.Vector3(0.85, 24, 1.1)) },
         uFogDensity: { value: DEFAULT_FOG_DENSITY },
+        uDistanceSoftness: { value: 0.45 },
+        uSoftnessStart: { value: 700 },
         uFogRange: { value: TERRAIN_RADIUS },
         uGrassColor: { value: new THREE.Color(0x758657) },
         uGrassColor2: { value: new THREE.Color(0x44583c) },
@@ -698,11 +863,10 @@ export class Terrain {
         uDirtColor: { value: new THREE.Color(0x75604c) },
         uRockColor: { value: new THREE.Color(0x828079) },
         uLightDir: { value: this.lightDir },
-        uTreeCard0: { value: null },
-        uTreeCard1: { value: null },
-        uTreeCard2: { value: null },
-        uTreeCard3: { value: null },
-        uTreeCardTop: { value: null },
+        uTreeAtlas: { value: null },
+        uTreeAtlasDiagonal: { value: null },
+        uTreeNormals: { value: null },
+        uTreeNormalsDiagonal: { value: null },
         uTreeCardsReady: { value: 0 },
       },
     });
@@ -737,6 +901,18 @@ export class Terrain {
       } else hole.set(0, 0, 0, 0);
       inner = outer;
     });
+    if (this.horizonEnabled && inner) {
+      const { mesh, lod: { edge }, origin, grid, hole } = this.horizon;
+      const r = horizonRange(range);
+      const minX = Math.floor((camX - r) / edge) * edge, minZ = Math.floor((camZ - r) / edge) * edge;
+      const maxX = Math.ceil((camX + r) / edge) * edge, maxZ = Math.ceil((camZ + r) / edge) * edge;
+      origin.set(minX, minZ);
+      mesh.position.set(minX, 0, minZ);
+      grid.x = (maxX - minX) / edge;
+      grid.y = (maxZ - minZ) / edge;
+      hole.set((inner.minX - minX) / edge, (inner.minZ - minZ) / edge,
+        (inner.maxX - minX) / edge, (inner.maxZ - minZ) / edge);
+    }
   }
 
   private updateVisibility(camera: THREE.Camera): void {
@@ -756,7 +932,8 @@ export class Terrain {
     const mountainMax = u.uMountainDensity.value > 0 ? u.uMountainHeight.value * (1 + 0.5 * u.uCragStrength.value) : 0;
     const box = this.tileBounds;
     const pad = 0.05; // allow for GPU rounding and edge vertices
-    for (const [i, { mesh, lod, origin, grid, hole, tiles }] of this.lodMeshes.entries()) {
+    const bands = this.horizonEnabled ? [...this.lodMeshes, this.horizon] : this.lodMeshes;
+    for (const [i, { mesh, lod, origin, grid, hole, tiles }] of bands.entries()) {
       const data = tiles.array;
       let count = 0;
       let dirty = false;
@@ -790,18 +967,19 @@ export class Terrain {
         tiles.needsUpdate = true;
       }
       mesh.geometry.instanceCount = count;
-      this.group.userData[String(i)] = count * mesh.geometry.attributes.position.count;
+      if (i < this.lodMeshes.length) this.group.userData[String(i)] = count * mesh.geometry.attributes.position.count;
     }
   }
 
   /** Shared live inputs for terrain-anchored geometry and atmospheric haze. */
   surfaceUniforms(): Record<string, THREE.IUniform> {
     const u = this.material.uniforms;
-    const keys = [...ELEVATION_UNIFORMS, 'uLightDir', 'uFogDensity', 'uFogRange', 'uSurfaceGrain',
-      'uBiomeScale', 'uBiomeSeed', 'uFallbackBiome', 'uBiomeClimateMasks', 'uBiomeSnow', 'uBiomeSurface', 'uBiomeGrass', 'uAlpineRock',
-      'uForestEnabled', 'uForestProfiles', 'uForestHorizon',
-      'uTreeCard0', 'uTreeCard1', 'uTreeCard2', 'uTreeCard3', 'uTreeCardTop', 'uTreeCardsReady',
-      'uShadowsReady', 'uSunNearDepth', 'uSunFarDepth', 'uSunNearMatrix', 'uSunFarMatrix',
+    const keys = [...ELEVATION_UNIFORMS, 'uLightDir', 'uFogDensity', 'uFogRange', 'uDistanceSoftness', 'uSoftnessStart', 'uDistanceLayer', 'uDistanceSplit', 'uSurfaceGrain',
+      'uBiomeScale', 'uBiomeSeed', 'uFallbackBiome', 'uBiomeClimateMasks', 'uBiomeSnow', 'uBiomeSurface', 'uBiomeGrass', 'uAlpineRock', 'uHorizonTerrain',
+      'uForestEnabled', 'uForestProfiles', 'uForestHorizon', 'uCanopyPixelFactor',
+      'uTreeRules', 'uTreeSize', 'uTreeCrown', 'uForestFloor', 'uForestCastShadows', 'uCanopyScale',
+      'uTreeAtlas', 'uTreeAtlasDiagonal', 'uTreeNormals', 'uTreeNormalsDiagonal', 'uTreeCardsReady',
+      'uShadowsReady', 'uSunNearDepth', 'uSunFarDepth', 'uSunNearMatrix', 'uSunFarMatrix', 'uSunNearCenter', 'uSunNearReach',
       'uShadowFarEnabled', 'uShadowFiltered', 'uShadowStrength'];
     return Object.fromEntries(keys.map((key) => [key, u[key]]));
   }
@@ -818,6 +996,9 @@ export class Terrain {
       this.group.remove(lm.mesh);
       lm.mesh.geometry.dispose();
     }
+    this.group.remove(this.horizon.mesh);
+    this.horizon.mesh.geometry.dispose();
+    this.horizon.mesh.material.dispose();
     this.material.dispose();
     this.canopyMaterial.dispose();
   }

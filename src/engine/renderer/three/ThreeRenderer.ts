@@ -7,6 +7,7 @@ import { Atmosphere } from './Atmosphere';
 import { SunLighting } from './SunLighting';
 import type { Forest } from './Forest';
 import { ViewWindPass } from '../ViewWindPass';
+import { FrameBudget, GpuFrameTimer } from './FrameBudget';
 
 /**
  * Three.js-backed renderer (WebGL2 today; Three supports a WebGPU backend
@@ -29,7 +30,15 @@ export class ThreeRenderer implements Renderer {
   private readonly sunlight?: SunLighting;
   private readonly viewWind: ViewWindPass;
   private windDelta = 0;
+  private elapsed = 0;
   private readonly drawSize = new THREE.Vector2();
+  private readonly viewport = new THREE.Vector2(1, 1);
+  private readonly budget = new FrameBudget();
+  private readonly gpuTimer: GpuFrameTimer;
+  private appliedScale = 1;
+  private scaleLimit = 1;
+  private adaptive = false;
+  private fallbackStart: number | null = null;
   private readonly player = new THREE.Group();
   private readonly capsule = new THREE.Mesh(new THREE.CapsuleGeometry(0.35, 1.1, 4, 10), new THREE.MeshNormalMaterial());
   private readonly capsuleDebug = new THREE.Mesh(this.capsule.geometry, new THREE.MeshBasicMaterial({
@@ -39,7 +48,7 @@ export class ThreeRenderer implements Renderer {
   private playerHeight = 1.8;
   private frameFence: WebGLSync | null = null;
 
-  constructor(container: HTMLElement, settings: Settings, private readonly foliage?: FoliagePass, private readonly forest?: Forest, terrain?: Terrain) {
+  constructor(container: HTMLElement, private readonly settings: Settings, private readonly foliage?: FoliagePass, private readonly forest?: Forest, private readonly terrain?: Terrain) {
     this.renderer = new THREE.WebGLRenderer({
       antialias: true,
       powerPreference: 'high-performance',
@@ -48,6 +57,7 @@ export class ThreeRenderer implements Renderer {
     });
     // Three r163+ requires WebGL2; its TypeScript return type still allows WebGL1.
     this.gl = this.renderer.getContext() as WebGL2RenderingContext;
+    this.gpuTimer = new GpuFrameTimer(this.gl);
     this.domElement = this.renderer.domElement;
     container.appendChild(this.domElement);
 
@@ -71,11 +81,21 @@ export class ThreeRenderer implements Renderer {
   }
 
   resize(width: number, height: number): void {
-    this.renderer.setSize(Math.max(1, width), Math.max(1, height), false);
+    this.viewport.set(Math.max(1, width), Math.max(1, height));
+    this.scaleLimit = this.settings.get('renderScale', 100) / 100;
+    this.budget.reset(this.scaleLimit);
+    this.gpuTimer.reset();
+    this.fallbackStart = null;
+    this.applyResolution(this.scaleLimit);
+    this.camera.aspect = this.viewport.x / this.viewport.y;
+    this.camera.updateProjectionMatrix();
+  }
+
+  private applyResolution(scale: number): void {
+    this.appliedScale = scale;
+    this.renderer.setSize(Math.max(1, Math.round(this.viewport.x * scale)), Math.max(1, Math.round(this.viewport.y * scale)), false);
     this.renderer.getDrawingBufferSize(this.drawSize);
     this.foliage?.resize(this.drawSize.x, this.drawSize.y);
-    this.camera.aspect = this.drawSize.x / this.drawSize.y;
-    this.camera.updateProjectionMatrix();
   }
 
   sampleGround(terrain: Terrain, x: number, z: number, radius: number): Promise<number | null> {
@@ -99,22 +119,55 @@ export class ThreeRenderer implements Renderer {
 
   updateAtmosphere(delta: number, elapsed: number): void {
     this.windDelta = delta;
+    this.elapsed = elapsed;
     this.atmosphere.update(elapsed);
   }
 
   /** @inheritdoc */
-  render(_world?: unknown, trackGpuCompletion = false): void {
-    this.forest?.prepare(this.camera, this.drawSize.y);
+  render(world?: unknown, trackGpuCompletion = false): void {
+    const limit = this.settings.get('renderScale', 100) / 100;
+    // Direct renders used by probes and offline captures stay deterministic.
+    const adaptive = world !== undefined && this.settings.get('autoRenderScale', 1) > 0;
+    if (adaptive !== this.adaptive || limit !== this.scaleLimit) {
+      this.adaptive = adaptive;
+      this.scaleLimit = limit;
+      this.budget.reset(limit);
+      this.gpuTimer.reset();
+      this.fallbackStart = null;
+    }
+    if (adaptive) this.gpuTimer.poll((ms) => this.budget.sample(ms));
+    const scale = adaptive ? this.budget.scale : limit;
+    if (scale !== this.appliedScale) this.applyResolution(scale);
+    const start = adaptive && !this.gpuTimer.available ? performance.now() : null;
+    if (adaptive) this.gpuTimer.begin();
+    try { this.drawFrame(); }
+    finally { if (adaptive) this.gpuTimer.end(); }
+    if (this.frameFence || trackGpuCompletion) {
+      const gl = this.gl;
+      if (this.frameFence) gl.deleteSync(this.frameFence);
+      this.frameFence = trackGpuCompletion ? gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0) : null;
+      if (this.frameFence) gl.flush();
+    }
+    this.fallbackStart = this.frameFence ? start : null;
+    if (start !== null && !this.frameFence) this.budget.sample(performance.now() - start);
+  }
+
+  private drawFrame(): void {
+    const atmosphereTime = this.foliage?.windElapsed ?? this.elapsed;
+    this.forest?.prepare(this.camera, this.drawSize.y, atmosphereTime);
     this.forest?.update(this.renderer, this.camera);
     this.sunlight?.update(this.renderer, this.camera, this.forest);
+    let split = false;
     if (this.foliage) {
-      this.foliage.renderToScreen(this.renderer, this.scene, this.camera, this.windDelta);
+      split = this.foliage.renderToScreen(this.renderer, this.scene, this.camera, this.windDelta, this.forest, this.terrain);
     } else {
       this.viewWind.update(this.renderer, this.camera, this.windDelta);
       this.renderer.render(this.scene, this.camera);
     }
     this.windDelta = 0;
-    this.forest?.render(this.renderer, this.camera);
+    if (split) this.terrain!.setDistanceLayer(1);
+    try { this.forest?.render(this.renderer, this.camera, !!this.foliage); }
+    finally { if (split) this.terrain!.setDistanceLayer(0); }
     if (this.player.visible) {
       // Render after SSDM: the player never enters the terrain capture.
       const autoClear = this.renderer.autoClear;
@@ -124,26 +177,24 @@ export class ThreeRenderer implements Renderer {
     }
     this.sunlight?.renderShafts(this.renderer, this.camera);
     this.atmosphere.renderParticles(this.renderer, this.camera, this.drawSize.y, this.viewWind.texture);
-    if (this.frameFence || trackGpuCompletion) {
-      const gl = this.gl;
-      if (this.frameFence) gl.deleteSync(this.frameFence);
-      this.frameFence = trackGpuCompletion ? gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0) : null;
-      if (this.frameFence) gl.flush();
-    }
   }
 
   canSubmitFrame(): boolean {
     if (!this.frameFence) return true;
     const gl = this.gl;
-    if (gl.clientWaitSync(this.frameFence, 0, 0) === gl.TIMEOUT_EXPIRED) return false;
+    const status = gl.clientWaitSync(this.frameFence, 0, 0);
+    if (status === gl.TIMEOUT_EXPIRED) return false;
     gl.deleteSync(this.frameFence);
     this.frameFence = null;
+    if (this.fallbackStart !== null && status !== gl.WAIT_FAILED) this.budget.sample(performance.now() - this.fallbackStart);
+    this.fallbackStart = null;
     return true;
   }
 
   dispose(): void {
     if (this.frameFence) this.gl.deleteSync(this.frameFence);
     this.frameFence = null;
+    this.gpuTimer.dispose();
     if (this.foliage) this.foliage.dispose();
     else this.viewWind.dispose();
     this.forest?.dispose();
