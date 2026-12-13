@@ -197,7 +197,7 @@ export async function checkSsdm(page) {
     const { settings } = foliage;
     settings.apply({ terrainAmplitude: 7, mountainHeight: 0, grassAmount: 0.85, grassDensity: 24,
       biomesEnabled: 0, gridCell: 2, grassVariation: 0, fescueAmount: 0, tallGrassAmount: 0, wildflowerAmount: 0,
-      globalDistantRelief: 0, distantWind: 0, ssdmRange: 0, distanceSoftness: 0, distantRenderScale: 100,
+      globalDistantRelief: 0, distantWind: 0, ssdmRange: 0, distantRenderScale: 100,
       snowHeight: 0, stoneHeight: 0, dirtHeight: 0, windSpeed: 0 });
     camera.position.set(6, 1.4, 20);
     camera.lookAt(10, 0, 12);

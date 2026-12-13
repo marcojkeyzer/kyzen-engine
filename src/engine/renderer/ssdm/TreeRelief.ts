@@ -1,6 +1,7 @@
 import { Vector4 } from 'three';
 import { BIOMES } from '../../settings/Biomes';
 import { TREE_SLOTS } from '../../settings/TreeTypes';
+import { TREE_RELIEF_CELLS, TREE_RELIEF_SLOPE_SCALE, TREE_RELIEF_TEXELS_PER_CELL } from '../three/TreeReliefTextures';
 
 export function treeReliefUniforms() {
   return {
@@ -10,10 +11,20 @@ export function treeReliefUniforms() {
 
 /** Keep the existing three capture attachments. Terrain writes alpha 1 in
  * the biome attachment; trees use an alpha code for bark/leaf, R for the
- * profile, and GB for the root ID. The mask attachment holds the tree normal. */
+ * profile, and GB for the root ID. The mask stores the normal (RG) and
+ * scalar wind displacement (BA) so SSDM can recover the rest position. */
 export const TREE_CAPTURE_GLSL = /* glsl */ `
   bool isTreeCapture(vec4 id){ return id.a > 0.20 && id.a < 0.80; }
   bool isLeafCapture(vec4 id){ return id.a > 0.38; }
+  // Trees bend in their biome's wind direction; one 16-bit distance is
+  // enough to encode up to 16 m of bend with submillimetre precision.
+  vec2 encodeTreeBend(float meters){
+    uint bits = uint(round(clamp(meters / 16.0, 0.0, 1.0) * 65535.0));
+    return vec2(float(bits & 255u), float(bits >> 8u)) / 255.0;
+  }
+  float decodeTreeBend(vec2 bytes){
+    return dot(round(bytes * 255.0), vec2(1.0, 256.0)) * (16.0 / 65535.0);
+  }
   vec2 octSign(vec2 v){ return mix(vec2(-1.0), vec2(1.0), step(vec2(0.0), v)); }
   vec2 encodeTreeNormal(vec3 n){
     n /= dot(abs(n), vec3(1.0));
@@ -28,16 +39,41 @@ export const TREE_CAPTURE_GLSL = /* glsl */ `
   }
 `;
 
-/** Use the same mipmapped grain as grass. The tree projections are world
- * anchored; bark compresses the Y axis into long grooves. */
+/** Share a world-aligned, mipmapped material between geometric relief and
+ * finer per-pixel tint/lighting. Bark compresses Y into long grooves. */
 export const TREE_RELIEF_GLSL = /* glsl */ `
   uniform vec4 uTreeRelief[${BIOMES.length * TREE_SLOTS}]; // leaf height, bark height, density, shading
+  uniform sampler2D uBarkReliefTexture, uLeafReliefTexture;
 
-  vec2 treeReliefProject(vec3 point, bool leaf){
+  mat3x2 treeReliefProjection(bool leaf){
     // Both projections include Y so a vertical surface never samples an
     // unchanging horizontal lawn texture along the trunk or foliage.
-    if (leaf) return mat3x2(0.78, -0.29, -0.32, 0.70, 0.50, 0.61) * point;
-    return vec2(dot(point.xz, vec2(0.81, 0.69)), point.y * 0.20 + dot(point.xz, vec2(-0.36, 0.48)));
+    return leaf ? mat3x2(0.78, -0.29, -0.32, 0.70, 0.50, 0.61)
+                : mat3x2(0.81, -0.36, 0.0, 0.20, 0.69, 0.48);
+  }
+
+  vec2 treeReliefProject(vec3 point, bool leaf){ return treeReliefProjection(leaf) * point; }
+
+  vec4 treeReliefSample(vec2 point, float footprint, bool leaf){
+    vec2 uv = point / ${TREE_RELIEF_CELLS}.0;
+    float mip = log2(max(1.0, footprint * ${TREE_RELIEF_TEXELS_PER_CELL}.0));
+    return leaf ? textureLod(uLeafReliefTexture, uv, mip) : textureLod(uBarkReliefTexture, uv, mip);
+  }
+
+  // Switch to wider motifs before individual veins and cracks average to a
+  // flat color. The positions of both bands are fixed in the rest surface.
+  vec4 treeReliefMaterial(vec2 point, float footprint, bool leaf){
+    float lod = clamp(0.5 * log2(max(1.0, footprint * 4.0)), 0.0, 3.0);
+    float scale = exp2(-2.0 * floor(lod));
+    vec4 grain = treeReliefSample(point * scale, footprint * scale, leaf);
+    float blend = smoothstep(0.20, 0.95, fract(lod));
+    if (blend > 0.0) grain = mix(grain, treeReliefSample(point * (scale * 0.25), footprint * (scale * 0.25), leaf), blend);
+    return grain;
+  }
+
+  vec3 treeReliefSlope(vec4 grain, bool leaf){
+    vec2 slope = (grain.ba * 255.0 - 128.0) * (${TREE_RELIEF_SLOPE_SCALE}.0 / 127.0);
+    return transpose(treeReliefProjection(leaf)) * slope;
   }
 
   vec2 treeReliefPoint(vec3 relative, float eyeY, bool leaf, float density){

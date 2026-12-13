@@ -27,7 +27,7 @@ const settings: Settings = new Settings(DEFAULT_SETTINGS(), syncPlayer);
 const surfaceGrain = createSurfaceGrainTexture();
 const terrain = new Terrain(settings, surfaceGrain);
 const surfaceRelief = new FoliagePass(settings, surfaceGrain);
-const forest = new Forest(settings, terrain);
+const forest = new Forest(settings, terrain, surfaceRelief.treeReliefTextures);
 const renderer = new ThreeRenderer(app, settings, surfaceRelief, forest, terrain);
 renderer.scene.add(terrain.group);
 

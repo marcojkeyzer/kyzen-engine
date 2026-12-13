@@ -56,14 +56,15 @@ export async function checkTreeProfiles(page) {
         write(data);
         restore.push(() => write(original));
       };
-      const draw = (mesh) => {
+      const drawPixels = (mesh) => {
         gpu.clear(true, true, false);
         mesh.material.uniformsNeedUpdate = true;
         gpu.render(mesh, camera);
         const pixels = new Uint8Array(192 * 108 * 4);
         gpu.readRenderTargetPixels(target, 0, 0, 192, 108, pixels);
-        return pixels.some((byte, j) => j % 4 === 3 && byte > 0);
+        return pixels;
       };
+      const draw = (mesh) => drawPixels(mesh).some((byte, j) => j % 4 === 3 && byte > 0);
       try {
         forest.eye.copy(camera.position);
         for (const [mesh, batch] of [[tree, near], [card, cards]]) {
@@ -84,6 +85,14 @@ export async function checkTreeProfiles(page) {
         size.x = 0.25;
         size.y = 2;
         const wide = draw(tree) && !draw(card);
+        // Keep the render camera fixed so changes come only from LOD. Probe
+        // both sides of the midpoint (the old pixel fade drew both here).
+        size.x = size.y = 1;
+        const span = Math.max(height, w * extent.y) * forest.uniforms.uTreeLodScale.value;
+        forest.eye.set(worldX + 62 * span, floor + height * 0.5, worldZ);
+        const beforeSwitch = draw(tree) && !draw(card);
+        forest.eye.x = worldX + 64 * span;
+        const afterSwitch = draw(card) && !draw(tree);
         // Use this same root as the only surface in the SSDM capture. With
         // no terrain or other plants, changed pixels must come from the tree.
         size.copy(originalSize);
@@ -98,7 +107,7 @@ export async function checkTreeProfiles(page) {
         foliage.grid.visible = capture.visible = true;
         const scene = new renderer.scene.constructor();
         const probe = { hasSsdmCapture: true, hasSsdmRelief: true, reliefUniforms: forest.reliefUniforms,
-          renderCapture: () => gpu.render(capture, camera) };
+          treeWind: forest.treeWind, renderCapture: () => gpu.render(capture, camera) };
         const shot = () => {
           foliage.renderToScreen(gpu, scene, camera, 0, probe);
           const gl = gpu.getContext(), w = gl.drawingBufferWidth, h = gl.drawingBufferHeight;
@@ -108,13 +117,97 @@ export async function checkTreeProfiles(page) {
         };
         profile.set(0, 0, 4, 2);
         const flat = shot();
-        profile.set(0.65, 0.2, 4, 2);
-        const rough = shot();
-        let reliefPixels = 0;
-        for (let j = 0; j < flat.length; j += 4) {
-          if (Math.max(Math.abs(flat[j] - rough[j]), Math.abs(flat[j+1] - rough[j+1]), Math.abs(flat[j+2] - rough[j+2])) > 3) reliefPixels++;
-        }
-        return { sizeBasedLod: small && tall && wide, treeSsdm: reliefPixels > 30 };
+        profile.set(0.65, 0, 7, 1.2);
+        const leaf = shot();
+        profile.w = 0;
+        const leafGeometryOnly = shot();
+        // Aim closer to the trunk for the bark material; keep its displacement
+        // fixed while changing shading to exercise the high-frequency texture.
+        camera.position.set(worldX + 5, floor + height * 0.23, worldZ);
+        camera.lookAt(worldX, floor + height * 0.23, worldZ);
+        camera.updateMatrixWorld(true);
+        profile.set(0, 0.2, 7, 0);
+        const barkGeometryOnly = shot();
+        profile.w = 1.2;
+        const bark = shot();
+        const changed = (a, b) => {
+          let pixels = 0;
+          for (let j = 0; j < a.length; j += 4) {
+            if (Math.max(Math.abs(a[j] - b[j]), Math.abs(a[j+1] - b[j+1]), Math.abs(a[j+2] - b[j+2])) > 3) pixels++;
+          }
+          return pixels;
+        };
+        // Apply a known bend to every capture vertex and move the camera by
+        // the same amount. The visible material should not slide over the tree.
+        const biome = Math.floor(tag / (sizes.length / settings.biomes.length));
+        const wind = forest.treeWind[biome], motion = forest.uniforms.uTreeWindMotion.value[biome];
+        const savedWind = wind.clone(), savedMotion = motion.clone();
+        const shader = capture.material.vertexShader;
+        restore.push(() => {
+          wind.copy(savedWind); motion.copy(savedMotion);
+          capture.material.vertexShader = shader; capture.material.needsUpdate = true;
+        });
+        wind.set(1, 0, 0, 0);
+        motion.set(0, 0);
+        profile.set(0.65, 0.2, 7, 1.2);
+        const rest = shot();
+        const hook = 'float meshBend = swayAmount * bendHeight * bendHeight;';
+        if (!shader.includes(hook)) throw new Error('Tree bend capture shader changed');
+        capture.material.vertexShader = shader.replace(hook, `${hook} meshBend += 0.25;`);
+        capture.material.needsUpdate = true;
+        camera.position.x += 0.25;
+        camera.updateMatrixWorld(true);
+        const compensated = shot();
+        probe.treeWind = forest.treeWind.map(direction => direction.clone().set(0, 0, 0, 0));
+        const uncompensated = shot();
+        const stable = changed(rest, compensated), slid = changed(rest, uncompensated);
+        capture.material.vertexShader = shader;
+        capture.material.needsUpdate = true;
+        probe.treeWind = forest.treeWind;
+        camera.position.x -= 0.25;
+        camera.updateMatrixWorld(true);
+        foliage.grid.visible = false;
+        const silhouetteReference = shot();
+        foliage.grid.visible = true;
+        const silhouetteWithRelief = shot();
+        const captureIds = new Uint8Array(silhouetteWithRelief.length);
+        const gl = gpu.getContext();
+        gpu.setRenderTarget(foliage.fbo);
+        gl.readBuffer(gl.COLOR_ATTACHMENT2);
+        gl.readPixels(0, 0, foliage.fbo.width, foliage.fbo.height, gl.RGBA, gl.UNSIGNED_BYTE, captureIds);
+        gl.readBuffer(gl.COLOR_ATTACHMENT0);
+        gpu.setRenderTarget(null);
+        const cleanSilhouette = !silhouetteWithRelief.some((value, i) => {
+          const code = captureIds[i - (i % 4) + 3];
+          return code !== 64 && code !== 128 && value !== silhouetteReference[i];
+        });
+        // Test the distant material independently of the displacement grid.
+        const medium = Math.max(40, Math.max(height * size.x, w * extent.y * size.y) * forest.uniforms.uTreeLodScale.value * 44);
+        camera.position.set(worldX + medium, floor + height * 0.55, worldZ);
+        camera.lookAt(worldX, floor + height * 0.52, worldZ);
+        camera.updateMatrixWorld(true);
+        forest.eye.copy(camera.position);
+        foliage.grid.visible = false;
+        profile.set(0.65, 0.2, 7, 0);
+        const remotePlain = shot();
+        profile.w = 1.2;
+        const remoteTextured = shot();
+        // Force the same tree across the representation handoff without
+        // changing screen size, so we can isolate its impostor materials.
+        forest.eye.x = worldX + Math.max(120, medium * 4);
+        gpu.setRenderTarget(target);
+        profile.set(0, 0, 7, 1.2);
+        const plainCard = drawPixels(card);
+        profile.x = 0.65;
+        const leafCard = drawPixels(card);
+        profile.set(0, 0.2, 7, 1.2);
+        const barkCard = drawPixels(card);
+        const texturedImpostor = changed(plainCard, leafCard) > 20 && changed(plainCard, barkCard) > 5 &&
+          plainCard.every((value, i) => i % 4 !== 3 || (value === leafCard[i] && value === barkCard[i]));
+        return { sizeBasedLod: small && tall && wide, cleanHandoff: beforeSwitch && afterSwitch,
+          treeSsdm: changed(flat, leafGeometryOnly) > 30, leafTexture: changed(leaf, leafGeometryOnly) > 30,
+          barkTexture: changed(bark, barkGeometryOnly) > 30, anchoredTextures: slid > 100 && stable < slid * 0.25,
+          distantTreeMaterial: changed(remotePlain, remoteTextured) > 40, cleanSilhouette, texturedImpostor };
       } finally {
         size.copy(originalSize);
         forest.eye.copy(eye);
@@ -131,7 +224,7 @@ export async function checkTreeProfiles(page) {
       settings.set('forestEnabled', 1, false);
       settings.set('sunShadows', 0, false);
       frame();
-      const { sizeBasedLod = false, treeSsdm = false } = checkSizeLod() || {};
+      const { sizeBasedLod = false, cleanHandoff = false, treeSsdm = false, leafTexture = false, barkTexture = false, anchoredTextures = false, distantTreeMaterial = false, cleanSilhouette = false, texturedImpostor = false } = checkSizeLod() || {};
       const group = document.querySelector('[data-add-tree]').parentElement.parentElement;
       group.querySelector('[data-add-tree]').click();
       const tree = [...group.querySelectorAll('[data-tree-slot]')].find((row) => row.open && !row.hidden);
@@ -189,7 +282,7 @@ export async function checkTreeProfiles(page) {
       const migrated = settings.parseSnapshot({ treeCustom1Template: 1, treeCustom1HeightScale: 1.5, treeCustom1Leaves: 0 });
       const noTemplates = !tree.querySelector('[name$="Template"]') && !group.querySelector('select[aria-label*="template"]') &&
         migrated.treeCustom1HeightScale === 1.5 * 1.18 && migrated.treeCustom1Leaves === 3 && migrated.treeCustom1CrownTaper === 0.88;
-      return { rebaked, dimensions, copied, sharedBake, persisted, independent, noInlineBiomeSelector, noTemplates, sizeBasedLod, treeSsdm, reliefIsLive };
+      return { rebaked, dimensions, copied, sharedBake, persisted, independent, noInlineBiomeSelector, noTemplates, sizeBasedLod, cleanHandoff, treeSsdm, leafTexture, barkTexture, anchoredTextures, distantTreeMaterial, cleanSilhouette, texturedImpostor, reliefIsLive };
     } finally {
       settings.apply(original, roster, labels);
       cam.setPose(pose);
@@ -197,6 +290,6 @@ export async function checkTreeProfiles(page) {
     }
   });
   assert.deepEqual(result, { rebaked: true, dimensions: [1.5, 1.25], copied: true, sharedBake: true,
-    persisted: true, independent: true, noInlineBiomeSelector: true, noTemplates: true, sizeBasedLod: true, treeSsdm: true, reliefIsLive: true });
+    persisted: true, independent: true, noInlineBiomeSelector: true, noTemplates: true, sizeBasedLod: true, cleanHandoff: true, treeSsdm: true, leafTexture: true, barkTexture: true, anchoredTextures: true, distantTreeMaterial: true, cleanSilhouette: true, texturedImpostor: true, reliefIsLive: true });
   return JSON.stringify(result);
 }

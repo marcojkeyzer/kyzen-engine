@@ -71,7 +71,7 @@ export class ThreeRenderer implements Renderer {
     this.player.visible = false;
 
     // Beyond even the corners of the outer LOD ring at maximum render range.
-    this.camera = new THREE.PerspectiveCamera(60, 1, 0.5, 50000);
+    this.camera = new THREE.PerspectiveCamera(60, 1, 0.5, 140000);
     // Free-fly camera starts its pose; the FreeCamera controller drives this object.
     this.camera.position.set(0, 20, 40);
     this.camera.lookAt(0, 0, 0);

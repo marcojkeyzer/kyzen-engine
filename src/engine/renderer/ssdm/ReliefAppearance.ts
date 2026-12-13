@@ -20,7 +20,17 @@ export const TERRAIN_RELIEF_IMPOSTOR_GLSL = /* glsl */ `
   uniform vec4 uReliefHeight[${BIOMES.length}];
   uniform vec4 uReliefFrequency[${BIOMES.length}];
 
-  void shadeTerrainRelief(int material, int biome, vec2 xz, vec2 dx, vec2 dy, float blend, inout vec3 base, inout vec3 n){
+  vec3 reliefGrain(vec2 local, vec2 world, float frequency, float cells, float band){
+    float factor = exp2(-2.0 * band);
+    // Fine bands need camera-relative coordinates for precision. Coarse
+    // bands have plenty of precision in world space and must not fold back
+    // into the small local texture domain as they approach the horizon.
+    vec2 point = band < 2.0 ? local : world;
+    return mipSurfaceGrain(point * (frequency * factor), cells * factor);
+  }
+
+  void shadeTerrainRelief(int material, int biome, vec2 localXZ, vec2 worldXZ, vec2 dx, vec2 dy,
+                          float blend, inout vec3 base, inout vec3 n){
     if (blend <= 0.0) return;
     float strength = smoothstep(0.002, material == MATERIAL_DIRT ? 0.075 : 0.22, uReliefHeight[biome][material]) * blend;
     if (strength <= 0.0) return;
@@ -29,15 +39,16 @@ export const TERRAIN_RELIEF_IMPOSTOR_GLSL = /* glsl */ `
     bool stone = material == MATERIAL_ROCK;
     mat2 turn = mat2(0.80, -0.60, 0.60, 0.80);
     vec2 stretch = grass ? vec2(1.0, 0.53) : snow ? vec2(0.49, 1.0) : stone ? vec2(0.42, 1.3) : vec2(1.0);
-    vec2 p = (turn * xz) * stretch;
+    vec2 local = (turn * localXZ) * stretch, world = (turn * worldXZ) * stretch;
     float frequency = uReliefFrequency[biome][material];
     float cells = max(length((turn * dx) * stretch), length((turn * dy) * stretch)) * frequency;
-    // Each coarser band has features four times wider on the ground.
-    float lod = clamp(log2(max(1.0, cells * 3.0)) * 0.5, 0.0, 3.0);
-    float factor = exp2(-2.0 * floor(lod));
+    // Keep motifs several pixels wide even at grazing angles and in the
+    // reduced-resolution buffers. The last bands cover the 96 km proxy.
+    float lod = clamp(log2(max(1.0, cells * 6.0)) * 0.5, 0.0, 10.0);
+    float band = floor(lod);
     float t = smoothstep(0.18, 0.92, fract(lod));
-    vec3 grain = mipSurfaceGrain(p * (frequency * factor), cells * factor);
-    if (t > 0.0) grain = mix(grain, mipSurfaceGrain(p * (frequency * factor * 0.25), cells * factor * 0.25), t);
+    vec3 grain = reliefGrain(local, world, frequency, cells, band);
+    if (t > 0.0) grain = mix(grain, reliefGrain(local, world, frequency, cells, band + 1.0), t);
 
     float g = grain.x;
     // Echo the SSDM tuft tint, snow drifts, fractured shelves, and soil

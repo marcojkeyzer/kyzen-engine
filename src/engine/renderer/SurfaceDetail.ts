@@ -13,12 +13,17 @@ export function setSurfaceDetailPhase(phase: Vector2, x: number, z: number): voi
 export const SURFACE_DETAIL_GLSL = /* glsl */ `
   uniform vec2 uDetailPhase;
 
-  vec2 surfaceDetailXZ(vec2 relativeXZ){
+  vec2 surfaceDetailPhase(vec2 p){
     const float period = ${PERIOD}.0;
-    vec2 p = uDetailPhase + relativeXZ;
-    p -= period * floor(p / period + 0.5);
-    return sign(p) * min(abs(p), 0.5 * period - abs(p));
+    return p - period * floor(p / period + 0.5);
   }
+
+  vec2 surfaceDetailXZAtPhase(vec2 relativeXZ, vec2 phase){
+    vec2 p = surfaceDetailPhase(phase + relativeXZ);
+    return sign(p) * min(abs(p), ${PERIOD * 0.5}.0 - abs(p));
+  }
+
+  vec2 surfaceDetailXZ(vec2 relativeXZ){ return surfaceDetailXZAtPhase(relativeXZ, uDetailPhase); }
 
   // Integer mixing avoids the increasing phase quantization of sin(dot(p,...)).
   float detailHash(vec2 p){

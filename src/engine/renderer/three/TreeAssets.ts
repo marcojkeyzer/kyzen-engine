@@ -4,7 +4,7 @@ import { createCutoutTexture } from './CutoutTexture';
 import { LEAF_STYLES, type TreeShape } from '../../settings/TreeTypes';
 
 export const TREE_CARD_WIDTH = 1.44;
-const CARD_BOTTOM = -0.35;
+export const TREE_CARD_BOTTOM = -0.35;
 export const TREE_CARD_TOP = 1.38;
 export const TREE_CARD_VIEWS = 4;
 export const TREE_CARD_LAYERS = TREE_CARD_VIEWS + 1; // cardinal sides and crown; diagonal sides are in a second array
@@ -64,7 +64,9 @@ function leafSprays(at: THREE.Vector3, radius: number, angle: number, color: num
     const distance = radius * (0.62 + 0.2 * rand()), length = radius * (0.30 + 0.24 * rand());
     const y = radius * (0.1 - 0.52 * rand());
     const width = length * (0.18 + 0.11 * rand()) * (style === 'Needles' ? 0.25 : style === 'Fan' ? 1.65 : style === 'Rounded' ? 1.3 : 1);
-    const base = at.clone().add(new THREE.Vector3(x * distance, y, z * distance));
+    // Sink the blade stem into the crown even for narrow or vertically
+    // compressed clusters.
+    const base = at.clone().add(new THREE.Vector3(x * distance * 0.30, y * 0.10, z * distance * 0.30));
     const center = style === 'Fan' ? 0.81 : style === 'Rounded' ? 0.61 : 0.54;
     const mid = base.clone().add(new THREE.Vector3(x * length * center, length * 0.08, z * length * center));
     const ridge = mid.clone().add(new THREE.Vector3(0, length * 0.12, 0));
@@ -178,7 +180,7 @@ function roundCrown(detail: number): THREE.BufferGeometry {
 }
 
 export function buildTreeCard(): THREE.BufferGeometry {
-  return new THREE.PlaneGeometry(TREE_CARD_WIDTH, TREE_CARD_TOP - CARD_BOTTOM).translate(0, (TREE_CARD_TOP + CARD_BOTTOM) * 0.5, 0);
+  return new THREE.PlaneGeometry(TREE_CARD_WIDTH, TREE_CARD_TOP - TREE_CARD_BOTTOM).translate(0, (TREE_CARD_TOP + TREE_CARD_BOTTOM) * 0.5, 0);
 }
 
 /** Orthographic, depth-tested bake of mesh albedo and object-space normals.
@@ -186,17 +188,18 @@ export function buildTreeCard(): THREE.BufferGeometry {
 export function bakeTreeCard(tree: THREE.BufferGeometry, angle: number, overhead = false) {
   const width = 128, size = 2 * width;
   const position = tree.getAttribute('position'), normals = tree.getAttribute('normal'), colors = tree.getAttribute('color');
+  const foliage = tree.getAttribute('aFoliage');
   const index = tree.index!;
   const sin = Math.sin(angle), cos = Math.cos(angle);
   const x = new Float32Array(position.count), y = new Float32Array(position.count), z = new Float32Array(position.count);
   for (let i = 0; i < x.length; i++) {
     const px = position.getX(i), py = position.getY(i), pz = position.getZ(i);
     x[i] = size * (0.5 + (overhead ? px : px * cos - pz * sin) / TREE_CARD_WIDTH);
-    y[i] = size * (overhead ? 0.5 + pz / TREE_CARD_WIDTH : (TREE_CARD_TOP - py) / (TREE_CARD_TOP - CARD_BOTTOM));
+    y[i] = size * (overhead ? 0.5 + pz / TREE_CARD_WIDTH : (TREE_CARD_TOP - py) / (TREE_CARD_TOP - TREE_CARD_BOTTOM));
     z[i] = overhead ? py : px * sin + pz * cos;
   }
   const depth = new Float32Array(size * size).fill(-Infinity);
-  const samples = new Float32Array(depth.length * 6);
+  const samples = new Float32Array(depth.length * 7);
   for (let face = 0; face < index.count; face += 3) {
     const a = index.getX(face), b = index.getX(face + 1), c = index.getX(face + 2);
     const bx = x[b] - x[a], by = y[b] - y[a], cx = x[c] - x[a], cy = y[c] - y[a];
@@ -214,34 +217,57 @@ export function bakeTreeCard(tree: THREE.BufferGeometry, angle: number, overhead
       if (d <= depth[p] || (overhead && d < 0.0)) continue;
       depth[p] = d;
       for (let k = 0; k < 3; k++) {
-        samples[6 * p + k] = u * colors.getComponent(a, k) + v * colors.getComponent(b, k) + w * colors.getComponent(c, k);
-        samples[6 * p + 3 + k] = u * normals.getComponent(a, k) + v * normals.getComponent(b, k) + w * normals.getComponent(c, k);
+        samples[7 * p + k] = u * colors.getComponent(a, k) + v * colors.getComponent(b, k) + w * colors.getComponent(c, k);
+        samples[7 * p + 3 + k] = u * normals.getComponent(a, k) + v * normals.getComponent(b, k) + w * normals.getComponent(c, k);
       }
+      samples[7 * p + 6] = foliage.getX(a);
     }
   }
   const albedo = new Uint8ClampedArray(width * width * 4), normal = new Uint8ClampedArray(albedo.length);
+  let leafWeight = new Float32Array(width * width), coverageWeight = new Float32Array(width * width);
   const encode = (v: number) => 255 * (v <= 0.0031308 ? 12.92 * v : 1.055 * v ** (1 / 2.4) - 0.055);
   let area = 0, radius = 0;
   for (let row = 0; row < width; row++) for (let col = 0; col < width; col++) {
     const base = 2 * (row * size + col), p = 4 * (row * width + col);
-    let count = 0, r = 0, g = 0, b = 0, nx = 0, ny = 0, nz = 0;
+    let count = 0, r = 0, g = 0, b = 0, nx = 0, ny = 0, nz = 0, leaves = 0;
     for (const i of [base, base + 1, base + size, base + size + 1]) {
       if (depth[i] === -Infinity) continue;
       count++;
-      r += samples[6 * i]; g += samples[6 * i + 1]; b += samples[6 * i + 2];
-      nx += samples[6 * i + 3]; ny += samples[6 * i + 4]; nz += samples[6 * i + 5];
+      r += samples[7 * i]; g += samples[7 * i + 1]; b += samples[7 * i + 2];
+      nx += samples[7 * i + 3]; ny += samples[7 * i + 4]; nz += samples[7 * i + 5];
+      leaves += samples[7 * i + 6];
     }
     if (!count) continue;
     albedo[p] = encode(r / count); albedo[p+1] = encode(g / count); albedo[p+2] = encode(b / count);
     const len = Math.hypot(nx, ny, nz) || 1;
     normal[p] = encode(0.5 + 0.5 * nx / len); normal[p+1] = encode(0.5 + 0.5 * ny / len); normal[p+2] = encode(0.5 + 0.5 * nz / len);
     albedo[p+3] = normal[p+3] = 255 * count * 0.25;
+    leafWeight[p / 4] = leaves;
+    coverageWeight[p / 4] = count;
     if (overhead && count >= 2) {
       area++;
       radius = Math.max(radius, Math.hypot(col + 0.5 - width / 2, row + 0.5 - width / 2));
     }
   }
-  return { albedo: createCutoutTexture({ width, height: width, data: albedo }),
-    normal: createCutoutTexture({ width, height: width, data: normal }),
+  const surface = createCutoutTexture({ width, height: width, data: normal });
+  // RGB normals have already been filtered using silhouette coverage. Only
+  // albedo needs cutout alpha at render time; reuse normal alpha for the
+  // fraction of visible samples that are leaves, rather than bark.
+  for (const mip of surface.mipmaps) {
+    for (let i = 0; i < coverageWeight.length; i++) {
+      mip.data[4 * i + 3] = coverageWeight[i] > 0 ? Math.round(255 * leafWeight[i] / coverageWeight[i]) : 128;
+    }
+    if (mip.width === 1) break;
+    const nextWidth = mip.width / 2;
+    const nextLeaves = new Float32Array(nextWidth ** 2), nextCoverage = new Float32Array(nextLeaves.length);
+    for (let y = 0; y < nextWidth; y++) for (let x = 0; x < nextWidth; x++) {
+      const i = 2 * (y * mip.width + x), j = y * nextWidth + x;
+      nextLeaves[j] = leafWeight[i] + leafWeight[i + 1] + leafWeight[i + mip.width] + leafWeight[i + mip.width + 1];
+      nextCoverage[j] = coverageWeight[i] + coverageWeight[i + 1] + coverageWeight[i + mip.width] + coverageWeight[i + mip.width + 1];
+    }
+    leafWeight = nextLeaves;
+    coverageWeight = nextCoverage;
+  }
+  return { albedo: createCutoutTexture({ width, height: width, data: albedo }), normal: surface,
     area: area * (TREE_CARD_WIDTH / width) ** 2, radius: (radius + 1) * TREE_CARD_WIDTH / width };
 }

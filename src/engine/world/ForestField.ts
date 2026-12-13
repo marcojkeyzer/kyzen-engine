@@ -9,9 +9,6 @@ export const TREE_SITE_SPACING = 8;
 // The last tier of side impostors fades away into the elevated canopy.
 export const GROVE_IMPOSTOR_FAR = 7800;
 export const GROVE_IMPOSTOR_FADE = 1600;
-// Keep single-tree card lighting and the unresolved canopy in the same
-// exposure range. This is a material calibration, not a density control.
-export const DISTANT_FOLIAGE_EXPOSURE = 0.82;
 // Shared with the canopy shader so CPU and GPU plant the same crown sizes.
 export const TREE_MIN_HEIGHT = 12;
 export const TREE_HEIGHT_RANDOM = 13;
@@ -35,6 +32,7 @@ export function forestUniforms() {
     uTreeRules: { value: Array.from({ length: PROFILE_COUNT }, () => new Vector4()) },
     uTreeSize: { value: Array.from({ length: PROFILE_COUNT }, () => new Vector4(1, 1, 0, 1)) },
     uTreeCrown: { value: Array.from({ length: PROFILE_COUNT }, () => new Vector2()) },
+    uTreeCanopy: { value: Array.from({ length: PROFILE_COUNT }, () => new Vector4()) }, // baked linear albedo and height
     uForestFloor: { value: BIOMES.map(() => -100) },
     uForestCastShadows: { value: true },
     uCanopyScale: { value: BIOMES.map(() => 1) },
@@ -93,6 +91,7 @@ export const FOREST_FIELD_GLSL = /* glsl */ `
   uniform vec4 uTreeRules[${PROFILE_COUNT}]; // weight, min/max elevation, favor above
   uniform vec4 uTreeSize[${PROFILE_COUNT}]; // height, width, asset index, foliage present
   uniform vec2 uTreeCrown[${PROFILE_COUNT}]; // normalized top-card area and maximum crown radius, indexed by asset
+  uniform vec4 uTreeCanopy[${PROFILE_COUNT}]; // average top-card albedo, normalized tree height
   uniform float uForestFloor[${BIOMES.length}];
   uniform bool uForestCastShadows;
   const int TREE_SLOTS = ${TREE_SLOTS};
@@ -157,13 +156,15 @@ export const FOREST_FIELD_GLSL = /* glsl */ `
     return vec2(clump, broad);
   }
 
+  float treeCrownArea(vec4 size){ return uTreeCrown[int(size.z)].x * size.y * size.y * size.w; }
+
   vec2 crownFootprint(int biome, float weights[TREE_SLOTS], float total){
     float area = 0.0, radius = 0.0;
     for (int i = 0; i < TREE_SLOTS; i++) {
       vec4 size = uTreeSize[biome * TREE_SLOTS + i];
       if (weights[i] <= 0.0 || size.w <= 0.0) continue;
       vec2 crown = uTreeCrown[int(size.z)];
-      area += weights[i] * crown.x * size.y * size.y;
+      area += weights[i] * treeCrownArea(size);
       radius = max(radius, crown.y * size.y);
     }
     return vec2(area / total, radius);
@@ -200,9 +201,15 @@ export const FOREST_FIELD_GLSL = /* glsl */ `
 // This part runs only in the raised-canopy pass, which can sample the
 // overhead cards and query planting eligibility at candidate roots.
 export const CANOPY_FIELD_GLSL = (cardWidth: number, views: number, layers: number) => /* glsl */ `
+  float filteredCanopyNoise(vec2 xz, uint seed, float span, float footprint){
+    float weight = 1.0 - smoothstep(0.25, 0.9, footprint / span);
+    return weight > 0.0 ? mix(0.5, groveNoise(xz, seed, span), weight) : 0.5;
+  }
+
   float canopyCrown(vec2 xz, uint seed, float threshold, float probability, int biome,
                     float weights[TREE_SLOTS], float total, float footprint, vec2 crown, float expected,
-                    out float dome, out float variation, out vec2 radial, out vec2 crownUv, out float detail, out int species){
+                    out float dome, out float variation, out vec2 radial, out vec2 crownUv, out float detail, out int species,
+                    out vec3 average){
     ivec2 cell = ivec2(floor(xz / ${TREE_SITE_SPACING}.0));
     float best = 16.0, bestRadius = 1.0, bestVariation = 0.5;
     vec2 bestDelta = vec2(0.0);
@@ -213,17 +220,16 @@ export const CANOPY_FIELD_GLSL = (cardWidth: number, views: number, layers: numb
     float resolved = (1.0 - smoothstep(0.32, 0.92, footprint / ${TREE_SITE_SPACING}.0)) *
       (1.0 - smoothstep(16.0, 24.0, crown.y * 29.0));
     detail = resolved;
-    // At sub-pixel crown sizes use analytic coverage and a stable local mix;
-    // avoid evaluating nine individual sites that cannot be resolved anyway.
-    int aggregate = base + treeSpecies(weights, total * groveHash(cell, seed + 6101u));
-    if (uTreeSize[aggregate].w == 0.0) {
-      // For unresolved foliage, shade with a leafy profile even when a bare
-      // tree won the local roll. Its missing crown still lowers coverage.
-      for (int i = 0; i < TREE_SLOTS; i++) {
-        if (weights[i] > 0.0 && uTreeSize[base + i].w > 0.0) { aggregate = base + i; break; }
-      }
+    // Weight the colors by visible crown area, not just planting frequency:
+    // a wide tree occupies more of the pixel than a narrow one next to it.
+    average = vec3(0.0);
+    for (int i = 0; i < TREE_SLOTS; i++) {
+      if (weights[i] <= 0.0) continue;
+      vec4 size = uTreeSize[base + i];
+      average += uTreeCanopy[int(size.z)].rgb * (weights[i] * treeCrownArea(size));
     }
-    int bestSpecies = aggregate;
+    average /= max(crown.x * total, 0.00001);
+    int bestSpecies = -1;
     if (resolved > 0.0) {
       int reach = crown.y * 29.0 > ${TREE_SITE_SPACING}.0 ? 2 : 1;
       float lod = clamp(log2(max(1.0, footprint * 6.0)), 0.0, 3.5);
@@ -268,19 +274,22 @@ export const CANOPY_FIELD_GLSL = (cardWidth: number, views: number, layers: numb
     // Keep individual real crowns visible much farther than the old clump
     // layer. Once they are sub-pixel, analytic union coverage keeps density
     // smooth instead of fading the canopy to a flat colour.
-    species = int(uTreeSize[found ? bestSpecies : aggregate].z);
+    species = found ? int(uTreeSize[bestSpecies].z) : -1;
     dome = found ? mix(0.5, sqrt(max(0.0, 1.0 - min(best, 1.0) * min(best, 1.0))), resolved) : 0.5;
     // Low-frequency variation stays available after individual crowns resolve
     // so the shell keeps a foliage texture all the way to the horizon.
-    float canopyNoise = 0.5 * groveNoise(xz, seed + 613u, 23.0) + 0.5 * groveNoise(xz, seed + 727u, 71.0);
+    float canopyNoise = 0.5 * filteredCanopyNoise(xz, seed + 613u, 23.0, footprint)
+      + 0.5 * filteredCanopyNoise(xz, seed + 727u, 151.0, footprint);
     variation = found ? mix(bestVariation, canopyNoise, 1.0 - resolved) : canopyNoise;
     radial = found ? mix(bestDelta / max(bestRadius, 0.001), vec2(0.0), 1.0 - resolved) : vec2(0.0);
     return mix(expected, fine, resolved);
   }
 
   float distantCanopy(vec2 xz, float distanceToCanopy, int biome, float altitude, float up, uint seed, float footprint,
-                      out float coverage, out float dome, out float variation, out vec2 radial, out vec2 crownUv, out float mottle, out float detail, out int species){
-    species = 0;
+                      out float coverage, out float dome, out float variation, out vec2 radial, out vec2 crownUv,
+                      out float mottle, out float detail, out int species, out vec3 average){
+    species = -1;
+    average = vec3(0.0);
     coverage = 0.0; dome = 0.0; variation = 0.5; radial = vec2(0.0); crownUv = vec2(0.5); mottle = 0.5; detail = 1.0;
     if (!uForestEnabled || distanceToCanopy <= uForestHorizon.x) return 0.0;
     vec3 profile = uForestProfiles[biome];
@@ -297,10 +306,11 @@ export const CANOPY_FIELD_GLSL = (cardWidth: number, views: number, layers: numb
     float probability = treeSiteProbability(profile.x);
     float expected = canopyOccupancy(probability, groveEdge(threshold, clump), slopeCoverage, crown.x, clump);
     coverage = canopyCrown(xz, seed, threshold, probability, biome, weights, total, footprint, crown,
-      expected, dome, variation, radial, crownUv, detail, species);
-    mottle = 0.45 * groveNoise(xz, seed + 613u, 8.0)
-      + 0.35 * groveNoise(xz, seed + 727u, 23.0)
-      + 0.20 * groveNoise(xz, seed + 811u, 71.0);
+      expected, dome, variation, radial, crownUv, detail, species, average);
+    mottle = 0.35 * filteredCanopyNoise(xz, seed + 613u, 8.0, footprint)
+      + 0.25 * filteredCanopyNoise(xz, seed + 727u, 23.0, footprint)
+      + 0.20 * filteredCanopyNoise(xz, seed + 811u, 71.0, footprint)
+      + 0.20 * filteredCanopyNoise(xz, seed + 863u, 312.0, footprint);
     return coverage;
   }
 `;

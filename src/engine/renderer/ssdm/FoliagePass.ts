@@ -1,11 +1,12 @@
 import * as THREE from 'three';
 import { BIOMES, biomeSettingKey } from '../../settings/Biomes';
+import { TREE_SLOTS } from '../../settings/TreeTypes';
 import { DEFAULT_FOG_DENSITY, type Settings } from '../../settings/Settings';
-import { TERRAIN_RADIUS, terrainFogRange, type Terrain } from '../../world/Terrain';
-import { limitReliefRange } from '../DistanceLayers';
-import { DISTANCE_SOFTNESS_GLSL, HAZE_GLSL, SKY_GLSL } from '../AtmosphereGLSL';
+import { TERRAIN_RADIUS, terrainFogRange, terrainReliefRange, type Terrain } from '../../world/Terrain';
+import { HAZE_GLSL, SKY_GLSL } from '../AtmosphereGLSL';
 import { setSurfaceDetailPhase, SURFACE_DETAIL_GLSL } from '../SurfaceDetail';
 import { SURFACE_GRAIN_GLSL } from '../three/SurfaceGrainTexture';
+import { createTreeReliefTextures } from '../three/TreeReliefTextures';
 import type { Forest } from '../three/Forest';
 import { TREE_CAPTURE_GLSL, TREE_RELIEF_GLSL, treeReliefUniforms } from './TreeRelief';
 import { RELIEF_APPEARANCE_GLSL } from './ReliefAppearance';
@@ -23,59 +24,51 @@ const BLIT_VERTEX_GLSL = /* glsl */ `
 const BLIT_FRAGMENT_GLSL = /* glsl */ `
   uniform sampler2D uColor;
   uniform highp sampler2D uDepth;
-  uniform float uLogDepthRange, uSoftnessStartZ;
-  uniform sampler2D uDistantColor;
-  uniform highp sampler2D uDistantDepth;
+  uniform float uLogDepthRange;
+  uniform sampler2D uMiddleColor, uDistantColor;
+  uniform highp sampler2D uMiddleDepth, uDistantDepth;
   uniform bool uHasDistantLayer;
-  uniform vec2 uDistantRangeZ;
+  uniform vec3 uDistantRangeZ;
   out vec4 fragColor;
-  ${DISTANCE_SOFTNESS_GLSL}
+
+  void overlayLayer(sampler2D layerColor, highp sampler2D layerDepth, vec2 uv,
+                    vec2 transition, inout vec3 color, inout float z){
+    if (z < transition.x) return;
+    float nextZ = textureLod(layerDepth, uv, 0.0).r;
+    vec4 next = textureLod(layerColor, uv, 0.0);
+    if (z >= 1.0) {
+      color = color * (1.0 - next.a) + next.rgb;
+      if (next.a > 0.5) z = nextZ;
+    } else if (nextZ < 1.0 && abs(nextZ - z) * uLogDepthRange < 0.14) {
+      float blend = smoothstep(transition.x, transition.y, z);
+      color = color * (1.0 - blend * next.a) + next.rgb * blend;
+    }
+  }
+
   void main(){
     ivec2 px = ivec2(gl_FragCoord.xy);
     float z = texelFetch(uDepth, px, 0).r;
-    gl_FragDepth = z;
     vec3 color = texelFetch(uColor, px, 0).rgb;
-    if (uDistanceSoftness > 0.0 && z > uSoftnessStartZ && z < 1.0) {
-      vec2 size = vec2(textureSize(uColor, 0));
-      float radius = 8.0 * clamp(size.y / 720.0, 0.55, 1.6) * distanceSoftness(exp2(z * uLogDepthRange) - 1.0);
-      if (radius > 0.28) {
-        // Reuse the opaque blit. Bilinear taps soften detail smoothly;
-        // depth rejection prevents far colors bleeding across foreground edges.
-        vec2 center = gl_FragCoord.xy / size;
-        vec2 stepUv = vec2(radius) / size;
-        const vec2 offsets[4] = vec2[4](vec2(0.92, 0.37), vec2(-0.37, 0.92), vec2(-0.92, -0.37), vec2(0.37, -0.92));
-        vec3 filtered = color * 2.0;
-        float total = 2.0;
-        for (int i = 0; i < 4; ++i) {
-          vec2 tap = center + stepUv * offsets[i];
-          float sampleDepth = textureLod(uDepth, tap, 0.0).r;
-          float spread = abs(sampleDepth - z) * uLogDepthRange;
-          float weight = (1.0 - smoothstep(0.035, 0.14, spread)) * smoothstep(0.28, 1.05, radius);
-          if (sampleDepth < 1.0 && weight > 0.0) {
-            filtered += textureLod(uColor, tap, 0.0).rgb * weight;
-            total += weight;
-          }
-        }
-        color = filtered / total;
-      }
-    }
     if (uHasDistantLayer && z >= uDistantRangeZ.x) {
       vec2 uv = gl_FragCoord.xy / vec2(textureSize(uColor, 0));
-      vec4 distant = textureLod(uDistantColor, uv, 0.0);
-      if (distant.a > 0.0) {
-        float farZ = textureLod(uDistantDepth, uv, 0.0).r;
-        if (z >= 1.0) {
-          // Far color is bilinear and premultiplied at the silhouette against
-          // sky. Keep depth nearest so a blurred edge does not occlude the sky.
-          color = color * (1.0 - distant.a) + distant.rgb;
-          if (distant.a > 0.5) gl_FragDepth = farZ;
-        } else if (farZ < 1.0 && abs(farZ - z) * uLogDepthRange < 0.14) {
-          float blend = smoothstep(uDistantRangeZ.x, uDistantRangeZ.y, z);
-          color = color * (1.0 - blend * distant.a) + distant.rgb * blend;
-        }
-      }
+      overlayLayer(uMiddleColor, uMiddleDepth, uv, uDistantRangeZ.xy, color, z);
+      overlayLayer(uDistantColor, uDistantDepth, uv, uDistantRangeZ.yz, color, z);
     }
+    gl_FragDepth = z;
     fragColor = linearToOutputTexel(vec4(color, 1.0));
+  }
+`;
+
+// Resolve a capture into a separate target before sampling it in SSDM.
+// Preserve zero coverage for empty pixels so lower-resolution edges composite correctly.
+const COPY_FRAGMENT_GLSL = /* glsl */ `
+  uniform sampler2D uColor;
+  uniform highp sampler2D uDepth;
+  out vec4 fragColor;
+  void main(){
+    ivec2 px = ivec2(gl_FragCoord.xy);
+    gl_FragDepth = texelFetch(uDepth, px, 0).r;
+    fragColor = texelFetch(uColor, px, 0);
   }
 `;
 
@@ -112,6 +105,7 @@ const VERTEX_GLSL = /* glsl */ `
   uniform mat4 uCameraWorld;
   uniform int uGuardPixels;
   uniform vec2 uGridNdcStep;
+  uniform vec4 uTreeWind[${BIOMES.length}];
   uniform float uGlobalRelief, uSsdmRange, uSsdmCutoffDepth;
   uniform float uDistantWind[${BIOMES.length}];
   // Rows are biomes; each row holds grass, fescue, tall grass, wildflowers.
@@ -269,7 +263,10 @@ const VERTEX_GLSL = /* glsl */ `
       vHeight = 0.0;
       vEyeDepth = depth;
       bool leaf = isLeafCapture(capture);
-      vec4 profile = uTreeRelief[capturedBiome(capture.r)];
+      int tag = capturedBiome(capture.r);
+      vec2 bend = uTreeWind[tag / ${TREE_SLOTS}].xy * decodeTreeBend(vMaterial.ba);
+      vec3 bendOffset = vec3(bend.x, 0.0, bend.y);
+      vec4 profile = uTreeRelief[tag];
       float height = leaf ? profile.x : profile.y;
       vec2 cell = depth * uGridNdcStep / vec2(uProjection[0][0], uProjection[1][1]);
       float footprint = max(cell.x, cell.y) * profile.z;
@@ -290,9 +287,9 @@ const VERTEX_GLSL = /* glsl */ `
             base = gridRay * clamp(planeDepth, depth * 0.95, depth * 1.05);
             displacedRel = cameraRotation * base;
           }
-          vec2 point = treeReliefPoint(displacedRel, uCameraWorld[3].y, leaf, profile.z);
-          float grain = mipSurfaceGrain(point, footprint).x;
-          vHeight = height * (0.08 + 0.92 * grain * grain) * weight * rangeFade;
+          vec2 point = treeReliefPoint(displacedRel - bendOffset, uCameraWorld[3].y, leaf, profile.z);
+          float shape = treeReliefSample(point, footprint, leaf).r;
+          vHeight = height * shape * weight * rangeFade;
           displacedRel += vBaseN * vHeight;
         }
       }
@@ -509,18 +506,22 @@ const FRAGMENT_GLSL = /* glsl */ `
       vec4 difference = vTreeKeySq - source * (2.0 * vTreeKey - source);
       if (!isTreeCapture(source) || any(greaterThan(difference, vec4(0.000003))) ||
           abs(sourceDepth - vEyeDepth) > 0.075 * sourceDepth + 0.03) discard;
-      bool leaf = isLeafCapture(source);
+      // A displaced triangle must still land on the same visible tree and
+      // material. Otherwise it can hang outside a crown or across a leaf gap.
+      ivec2 destination = ivec2(gl_FragCoord.xy);
+      if (!all(equal(texelFetch(uBiomeIds, destination, 0), source))) discard;
+      float destinationDepth = eyeDepth(texelFetch(uDepth, destination, 0).r);
+      if (abs(destinationDepth - sourceDepth) > 0.06 + 0.015 * sourceDepth + 2.0 * vHeight) discard;
       vec4 profile = uTreeRelief[capturedBiome(source.r)];
       vec3 macro = normalize(vBaseN);
       vec3 geo = cross(dpdx, dpdy);
       vec3 n = geo * inversesqrt(max(dot(geo, geo), 1e-20));
       if (dot(n, macro) < 0.0) n = -n;
+      // The underlying mesh already carries its bark/leaf material. Only
+      // add lighting from the displaced geometry here, not a second texture.
       float lighting = max(dot(n, uLightDir), 0.0) - max(dot(macro, uLightDir), 0.0);
-      float footprint = max(length(treeReliefProject(dpdx, leaf)), length(treeReliefProject(dpdy, leaf))) * profile.z;
-      vec2 point = treeReliefPoint(vDisplacedRel - macro * vHeight, uCameraWorld[3].y, leaf, profile.z);
-      float grain = mipSurfaceGrain(point, footprint).x - 0.5;
-      float weight = smoothstep(0.002, 0.032, vHeight) * hazeVisibility(vDisplacedRel, uCameraWorld[3].y);
-      float tint = max(0.45, 1.0 + weight * profile.w * (0.40 * lighting + 0.34 * grain * treeReliefWeight(footprint)));
+      float weight = smoothstep(0.002, 0.032, vHeight) * hazeVisibility(vDisplacedRel, uCameraWorld[3].y) * profile.w;
+      float tint = max(0.45, 1.0 + weight * 0.44 * lighting);
       fragColor = linearToOutputTexel(vec4(capturedColor(vUv) * tint, 1.0));
       #include <logdepthbuf_fragment>
       return;
@@ -595,7 +596,15 @@ export class FoliagePass {
     magFilter: THREE.NearestFilter,
     depthTexture: new THREE.DepthTexture(1, 1, THREE.UnsignedIntType),
   });
+  private middle?: THREE.WebGLRenderTarget;
   private distant?: THREE.WebGLRenderTarget;
+  private nearResolved?: THREE.WebGLRenderTarget;
+  private middleCapture?: THREE.WebGLRenderTarget;
+  private distantCapture?: THREE.WebGLRenderTarget;
+  private readonly grids: ({ geometry: THREE.PlaneGeometry; width: number; height: number; cell: number;
+    stride: number; cols: number; rows: number } | undefined)[] = [];
+  readonly treeReliefTextures = createTreeReliefTextures();
+  private readonly copyQuad: THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial>;
   private readonly grid: THREE.Mesh;
   private readonly material: THREE.ShaderMaterial;
   private readonly blitMaterial: THREE.ShaderMaterial;
@@ -605,7 +614,6 @@ export class FoliagePass {
   private readonly savedClear = new THREE.Color();
   private lastAz = -1;
   private lastEl = -1;
-  private gridCell = 0;
   private profileRevision = -1;
   private hasRelief = false;
   private windTime = 0;
@@ -626,12 +634,19 @@ export class FoliagePass {
       depthWrite: true,
       glslVersion: THREE.GLSL3,
       uniforms: { uColor: { value: this.fbo.texture }, uDepth: { value: this.fbo.depthTexture },
-        uLogDepthRange: { value: 1 }, uDistanceSoftness: { value: 0.45 }, uSoftnessStart: { value: 700 }, uSoftnessStartZ: { value: 1 },
+        uLogDepthRange: { value: 1 },
+        uMiddleColor: { value: null }, uMiddleDepth: { value: null },
         uDistantColor: { value: null }, uDistantDepth: { value: null },
-        uHasDistantLayer: { value: false }, uDistantRangeZ: { value: new THREE.Vector2() } },
+        uHasDistantLayer: { value: false }, uDistantRangeZ: { value: new THREE.Vector3() } },
     });
     this.blitQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), this.blitMaterial);
     this.blitQuad.frustumCulled = false;
+    this.copyQuad = new THREE.Mesh(this.blitQuad.geometry as THREE.PlaneGeometry, new THREE.ShaderMaterial({
+      vertexShader: BLIT_VERTEX_GLSL, fragmentShader: COPY_FRAGMENT_GLSL, glslVersion: THREE.GLSL3,
+      depthTest: true, depthFunc: THREE.AlwaysDepth, depthWrite: true,
+      uniforms: { uColor: { value: null }, uDepth: { value: null } },
+    }));
+    this.copyQuad.frustumCulled = false;
 
     this.material = new THREE.ShaderMaterial({
       vertexShader: VERTEX_GLSL,
@@ -645,6 +660,9 @@ export class FoliagePass {
         uViewWind: { value: this.viewWind.texture },
         uBiomesEnabled: { value: false },
         ...treeReliefUniforms(),
+        uTreeWind: rows4(),
+        uBarkReliefTexture: { value: this.treeReliefTextures.bark },
+        uLeafReliefTexture: { value: this.treeReliefTextures.leaf },
         uFallbackBiome: { value: 0 },
         uDepth: { value: this.fbo.depthTexture },
         uProjection: { value: new THREE.Matrix4() },
@@ -691,20 +709,51 @@ export class FoliagePass {
     const w = Math.max(1, width), h = Math.max(1, height);
     if (w === this.fbo.width && h === this.fbo.height) return;
     this.fbo.setSize(w, h);
-    this.gridCell = 0; // rebuild lazily, only when relief is enabled
   }
 
-  private rebuildGrid(cell: number): void {
-    // Bound generated grid geometry independently of the render resolution.
-    // At 4K+ the old two-pixel ceiling could still submit millions of vertices.
-    const stride = Math.max(cell, Math.sqrt(this.fbo.width * this.fbo.height / 1_200_000));
-    const cols = Math.ceil(this.fbo.width / stride), rows = Math.ceil(this.fbo.height / stride);
-    this.grid.geometry.dispose();
-    this.grid.geometry = new THREE.PlaneGeometry(2, 2, cols, rows);
-    this.grid.geometry.deleteAttribute('normal');
-    this.material.uniforms.uGuardPixels.value = Math.ceil(stride);
-    this.material.uniforms.uGridNdcStep.value.set(2 / cols, 2 / rows);
-    this.gridCell = cell;
+  private drawRelief(renderer: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera,
+                     capture: THREE.WebGLRenderTarget, layer: number, cell: number): void {
+    const { width, height } = capture;
+    let cached = this.grids[layer];
+    if (!cached || cached.width !== width || cached.height !== height || cached.cell !== cell) {
+      // Bound grid vertices per resolution layer independently of its pixel count.
+      const stride = Math.max(cell, Math.sqrt(width * height / 1_200_000));
+      const cols = Math.ceil(width / stride), rows = Math.ceil(height / stride);
+      const geometry = new THREE.PlaneGeometry(2, 2, cols, rows);
+      geometry.deleteAttribute('normal');
+      cached?.geometry.dispose();
+      cached = this.grids[layer] = { geometry, width, height, cell, stride, cols, rows };
+    }
+    this.grid.geometry = cached.geometry;
+    const u = this.material.uniforms;
+    u.uColor.value = capture.texture;
+    u.uMasks.value = capture.textures[1];
+    u.uBiomeIds.value = capture.textures[2];
+    u.uDepth.value = capture.depthTexture;
+    u.uGuardPixels.value = Math.ceil(cached.stride);
+    u.uGridNdcStep.value.set(2 / cached.cols, 2 / cached.rows);
+    this.material.uniformsNeedUpdate = true;
+    renderer.render(this.grid, camera);
+  }
+
+  private resolveCapture(renderer: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera,
+                         capture: THREE.WebGLRenderTarget, output: THREE.WebGLRenderTarget): void {
+    renderer.setRenderTarget(output);
+    const copy = this.copyQuad.material;
+    copy.uniforms.uColor.value = capture.texture;
+    copy.uniforms.uDepth.value = capture.depthTexture;
+    copy.uniformsNeedUpdate = true;
+    renderer.render(this.copyQuad, camera);
+  }
+
+  private disposeLayerCaptures(): void {
+    this.middleCapture?.dispose(); this.middleCapture = undefined;
+    this.distantCapture?.dispose(); this.distantCapture = undefined;
+    this.nearResolved?.dispose(); this.nearResolved = undefined;
+    for (const layer of [1, 2]) {
+      this.grids[layer]?.geometry.dispose();
+      this.grids[layer] = undefined;
+    }
   }
 
   setTime(elapsed: number): void { this.windTime = elapsed; }
@@ -725,12 +774,12 @@ export class FoliagePass {
     u.uLogDepthRange.value = Math.log2(camera.far + 1);
     const s = this.settings;
     u.uGlobalRelief.value = s.get('globalDistantRelief', 1);
-    const reliefRange = limitReliefRange(s.get('ssdmRange', 700), layerEnd);
+    const reliefRange = terrainReliefRange(s, layerEnd);
     u.uSsdmRange.value = reliefRange;
     u.uSsdmCutoffDepth.value = reliefRange > 0 ? Math.min(1, Math.log2(1 + reliefRange) / u.uLogDepthRange.value) : 1;
     u.uWindTime.value = this.windElapsed;
     u.uFogDensity.value = s.get('fogDensity', DEFAULT_FOG_DENSITY);
-    u.uFogRange.value = terrainFogRange(s.get('terrainRange', 1), s.get('terrainHorizonProxy') > 0);
+    u.uFogRange.value = terrainFogRange(s.get('terrainRange', 1), s.get('terrainHorizonProxy') > 0, s.get('terrainHorizonDistance', 16));
 
     // Same live sun angles as the terrain, for differential lighting.
     const az = this.settings.get('sunAzimuth', 35), el = this.settings.get('sunElevation', 55);
@@ -789,17 +838,29 @@ export class FoliagePass {
     return this.hasRelief;
   }
 
+  private distanceTarget(scale: number, target?: THREE.WebGLRenderTarget, capture = false): THREE.WebGLRenderTarget {
+    const width = Math.max(1, Math.round(this.fbo.width * scale));
+    const height = Math.max(1, Math.round(this.fbo.height * scale));
+    if (target?.width === width && target.height === height) return target;
+    // Replace both attachments on resize to keep the depth buffer in sync.
+    target?.dispose();
+    const result = new THREE.WebGLRenderTarget(width, height, {
+      count: capture ? 3 : 1,
+      minFilter: capture ? THREE.NearestFilter : THREE.LinearFilter,
+      magFilter: capture ? THREE.NearestFilter : THREE.LinearFilter,
+      depthTexture: new THREE.DepthTexture(width, height, THREE.UnsignedIntType),
+    });
+    result.texture.minFilter = result.texture.magFilter = THREE.LinearFilter;
+    return result;
+  }
+
   /** Capture terrain and nearby trees once, then draw the shared SSDM grid. */
   renderToScreen(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.PerspectiveCamera,
                  windDelta = 0, forest?: Forest, terrain?: Terrain): boolean {
     const scale = this.settings.get('distantRenderScale', 60) / 100;
     const start = this.settings.get('distantRenderStart', 1000);
-    const end = start + Math.max(100, start * 0.24);
-    const split = !!terrain?.ready && scale < 1 && end < camera.far;
-    if (scale >= 1 && this.distant) {
-      this.distant.dispose();
-      this.distant = undefined;
-    }
+    const end = Math.max(start + 200, this.settings.get('distantRenderEnd', 6000));
+    const mid = Math.sqrt(start * end);
     const captureTrees = forest?.hasSsdmCapture ?? false;
     // Keep the terrain-only shader free of tree samples and varyings, e.g.
     // in meadow worlds or when all trees on screen are impostors.
@@ -808,13 +869,25 @@ export class FoliagePass {
       else delete this.material.defines.SSDM_TREES;
       this.material.needsUpdate = true;
     }
-    if (forest) this.material.uniforms.uTreeRelief.value = forest.reliefUniforms.uTreeRelief.value;
+    if (forest) {
+      this.material.uniforms.uTreeRelief.value = forest.reliefUniforms.uTreeRelief.value;
+      this.material.uniforms.uTreeWind.value = forest.treeWind;
+    }
     const drawGrid = this.grid.visible && (this.updateProfiles() || forest?.hasSsdmRelief);
+    const split = !!terrain?.ready && scale < 1 && start < camera.far;
+    // In no-fade mode resolve geometry at each layer's own resolution.
+    // The budgeted path keeps its cheap color/depth-only distant layers.
+    const layerRelief = split && drawGrid && this.settings.get('ssdmRange', 700) === 0;
+    if (!layerRelief && this.nearResolved) this.disposeLayerCaptures();
+    if (!split) {
+      this.middle?.dispose();
+      this.distant?.dispose();
+      this.middle = this.distant = undefined;
+    }
+    const cell = Math.max(1, Math.round(this.settings.get('gridCell', 1)));
     if (drawGrid) {
-      this.update(camera, split ? end : undefined);
+      this.update(camera, split ? mid : undefined);
       this.contacts.prepare(this.cameraPosition);
-      const cell = Math.max(1, Math.round(this.settings.get('gridCell', 1)));
-      if (cell !== this.gridCell) this.rebuildGrid(cell);
     }
 
     const prevAutoClear = renderer.autoClear;
@@ -825,23 +898,30 @@ export class FoliagePass {
       this.viewWind.update(renderer, camera, windDelta);
       this.material.uniforms.uViewWind.value = this.viewWind.texture;
       if (split) {
-        const width = Math.max(1, Math.round(this.fbo.width * scale));
-        const height = Math.max(1, Math.round(this.fbo.height * scale));
-        if (this.distant?.width !== width || this.distant?.height !== height) {
-          // Replace both attachments on resize. Inactive blits must not
-          // initialize the old depth texture before the target is attached.
-          this.distant?.dispose();
-          this.distant = new THREE.WebGLRenderTarget(width, height, {
-            minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter,
-            depthTexture: new THREE.DepthTexture(width, height, THREE.UnsignedIntType),
-          });
+        this.middle = this.distanceTarget(Math.sqrt(scale), this.middle);
+        this.distant = this.distanceTarget(scale, this.distant);
+        if (layerRelief) {
+          this.nearResolved = this.distanceTarget(1, this.nearResolved);
+          this.middleCapture = this.distanceTarget(Math.sqrt(scale), this.middleCapture, true);
+          this.distantCapture = this.distanceTarget(scale, this.distantCapture, true);
         }
-        terrain!.setDistanceLayer(2, start, end);
-        renderer.setRenderTarget(this.distant);
         renderer.setClearColor(0x000000, 0);
-        renderer.clear(true, true, false);
-        renderer.render(terrain!.group, camera);
-        if (forest) forest.render(renderer, camera, !forest.meshesReach(start));
+        for (const layer of [2, 3] as const) {
+          const near = layer === 2 ? start : mid;
+          const output = layer === 2 ? this.middle : this.distant;
+          const capture = layer === 2 ? this.middleCapture : this.distantCapture;
+          const meshesReach = forest?.meshesReach(near) ?? false;
+          terrain!.setDistanceLayer(layer, start, mid, end);
+          renderer.setRenderTarget(capture ?? output);
+          renderer.clear(true, true, false);
+          renderer.render(terrain!.group, camera);
+          if (capture) {
+            if (meshesReach) forest?.renderCapture(renderer, camera);
+            this.resolveCapture(renderer, camera, capture, output);
+            this.drawRelief(renderer, camera, capture, layer - 1, cell);
+          }
+          if (forest) forest.render(renderer, camera, !!capture || !meshesReach);
+        }
         terrain!.setDistanceLayer(1);
       }
       renderer.setRenderTarget(this.fbo);
@@ -851,19 +931,25 @@ export class FoliagePass {
       renderer.render(scene, camera);
       forest?.renderCapture(renderer, camera);
 
+      const near = this.nearResolved ?? this.fbo;
+      if (this.nearResolved) {
+        this.resolveCapture(renderer, camera, this.fbo, near);
+        this.drawRelief(renderer, camera, this.fbo, 0, cell);
+      }
       renderer.setRenderTarget(null);
       // The fullscreen pass replaces every pixel's color and depth.
       const blit = this.blitMaterial.uniforms;
+      blit.uColor.value = near.texture;
+      blit.uDepth.value = near.depthTexture;
       blit.uLogDepthRange.value = Math.log2(camera.far + 1);
-      blit.uDistanceSoftness.value = this.settings.get('distanceSoftness', 0.45);
-      blit.uSoftnessStart.value = this.settings.get('distanceSoftnessStart', 700);
-      blit.uSoftnessStartZ.value = Math.log2(1 + blit.uSoftnessStart.value) / blit.uLogDepthRange.value;
       blit.uHasDistantLayer.value = split;
+      blit.uMiddleColor.value = this.middle?.texture ?? null;
+      blit.uMiddleDepth.value = this.middle?.depthTexture ?? null;
       blit.uDistantColor.value = split ? this.distant!.texture : null;
       blit.uDistantDepth.value = split ? this.distant!.depthTexture : null;
-      blit.uDistantRangeZ.value.set(Math.log2(1 + start), Math.log2(1 + end)).divideScalar(blit.uLogDepthRange.value);
+      blit.uDistantRangeZ.value.set(Math.log2(1 + start), Math.log2(1 + mid), Math.log2(1 + end)).divideScalar(blit.uLogDepthRange.value);
       renderer.render(this.blitQuad, camera);
-      if (drawGrid) renderer.render(this.grid, camera);
+      if (drawGrid && !layerRelief) this.drawRelief(renderer, camera, this.fbo, 0, cell);
     } finally {
       if (split) terrain!.setDistanceLayer(0);
       renderer.setRenderTarget(null);
@@ -876,10 +962,15 @@ export class FoliagePass {
   dispose(): void {
     this.viewWind.dispose();
     this.fbo.dispose();
+    this.middle?.dispose();
     this.distant?.dispose();
+    this.disposeLayerCaptures();
     this.material.dispose();
     this.blitMaterial.dispose();
-    this.grid.geometry.dispose();
+    this.copyQuad.material.dispose();
+    this.treeReliefTextures.bark.dispose();
+    this.treeReliefTextures.leaf.dispose();
+    (this.grids[0]?.geometry ?? this.grid.geometry).dispose();
     this.blitQuad.geometry.dispose();
   }
 }

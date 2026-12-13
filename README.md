@@ -58,15 +58,17 @@ stay still. **View → Global SSDM height boost** changes the distant relief hei
 changing lighting. **View → SSDM range** fades the effect out before 700 m by default and
 skips displacement work farther away. Mipmapped material shading takes over at distance,
 so tufts, snow drifts, stone fractures, and soil grain stay textured without displacement.
-Set the range to 0 for unlimited geometric relief. The SSDM grid
+Set the range to **0** for geometric relief with no distance fade, including on the
+terrain proxy. With gradual distance downscaling enabled, each resolution layer captures
+its own depth and material IDs and draws geometric SSDM before compositing. The SSDM grid
 uses one-pixel spacing at moderate resolutions and caps the number of vertices at larger
 sizes. Raise **View → Screen grid (px)** to trade more detail for speed.
 
 **View → Uncapped FPS** is on by default. **Smooth navigation** display-paces camera
 movement and drag-to-look, then returns to unpaced frame submission when idle. Disable
 Uncapped FPS to use display pacing all the time, or disable Smooth navigation to stay
-uncapped while moving. Terrain uses GPU-instanced tiles; the CPU submits only tiles whose
-height bounds intersect the view frustum. Crossing a terrain boundary updates ring bounds
+uncapped while moving. Terrain uses GPU-instanced tiles; the CPU clips tile rows to the
+view frustum before packing instances. Crossing a terrain boundary updates ring bounds
 rather than rebuilding meshes. **View → Adaptive render resolution** reduces the internal
 resolution under sustained load and recovers gradually when there is headroom.
 **Render resolution (%)** sets its ceiling, or the fixed resolution if adaptive mode is off.
@@ -76,13 +78,18 @@ The sun has its own coarse, depth-only terrain pass, so mountains outside the ca
 render range can still block sunlight. **Distant terrain shadows** controls the wide pass.
 Enable **Terrain → Distant terrain proxy** for a lightweight 256 m heightfield ring beyond
 the normal range. It stitches into the last detailed ring, has real depth and parallax, and
-uses simplified shading without SSDM displacement or additional forest placement.
-**View → Distance softness** adds a smooth, depth-aware filter to distant surfaces.
-**Softness starts at** controls where detail starts fading. The foreground and depth stay
-sharp, and distant tree textures use coarser filtered mips rather than pixel blocks.
-**Distant render scale (%)** controls a separate, smaller terrain and tree buffer. It
-starts blending in at **Downscaling starts at (m)** and is smoothly upsampled. Set the
-scale to 100% to skip the separate pass and render everything at the main resolution.
+uses simplified shading without additional forest placement.
+At **Render range = 0.25**, use the proxy to keep coarse, world-aligned grass, snow, rock,
+and soil relief textures beyond the detailed terrain. The proxy also participates in
+geometric SSDM when **SSDM range = 0**.
+**Terrain → Proxy reach (km)** extends the horizon out to 96 km without increasing nearby
+geometry density. Long views switch to a stitched outer ring with 1,024 m vertex spacing,
+so the farthest terrain uses 1/16 as many tiles per square kilometre. For visible long-range
+terrain, turn down fog density.
+**Farthest render scale (%)** is the minimum resolution for terrain and trees. The renderer
+crossfades from full resolution through an intermediate resolution, beginning at
+**Downscaling starts at (m)** and reaching the minimum at **Farthest scale reached at (m)**.
+Set the scale to 100% to disable both reduced-resolution passes.
 
 Controls: **drag to look**, **WASD/arrows** to move, **F** toggles fly/walk, and **T**
 toggles third person. **Shift** sprints; **Space** jumps when walking or rises when flying;
@@ -102,6 +109,12 @@ player/camera pose. Loading it does not replace the biome-default library. The l
 **Custom preset** slot and built-in preview buttons are still available.
 
 See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the full architectural decisions log.
+After `npm run build`, run `node scripts/profile-impostors.mjs` to compare the isolated
+Jungle Overlook card pass with the current and previous blend cutoffs, half the distant
+submissions, nearest-view selection without blending, and a fixed baked side view. The
+benchmark also checks that frustum culling reduces submissions without changing visible
+pixels. Overlap counts ignore scene occlusion; the timings are pass costs, not frame times. Check the reported GPU adapter; `--software` explicitly uses SwiftShader.
+
 Run `npm run playtest` for Chromium checks of terrain tiling, seeded ranges, material
 depth, selective wind, plant varieties and height variation, and settings tabs.
 
@@ -132,14 +145,28 @@ independent copies to the selected biomes. Profiles are saved with biome presets
 The renderer depth-bakes eight sides and an overhead view from each mesh. The impostors
 use the baked surface normals to respond to sunlight the same way the mesh does. The
 handoff scales with each planted tree's height and width, so larger trees keep their meshes
-visible farther out. Mesh-to-card transitions use a pixel fade; six impostor bands and
-filtered lighting make the distant handoffs less abrupt. The far canopy uses projected
-crown coverage instead of filling whole groves. Camera movement only replants new root
+visible farther out. Each tree switches as a whole at a staggered distance, avoiding
+speckled gaps between mesh and card silhouettes. Cards at least about 48 rendered pixels
+across can blend adjacent baked views; smaller cards still select from the full set of
+angles but only sample the nearest one. Six impostor bands and filtered lighting make
+the distant handoffs less abrupt. Offscreen card tiles are skipped by the camera draw;
+planting and shadow casters are not clipped to the camera. The far canopy uses the current
+trees’ baked crown shapes, colors, and heights; where individual crowns are too small to
+resolve, it blends their colors by projected crown area. With **Terrain → Distant terrain
+proxy** enabled, the canopy follows **Proxy reach (km)** (up to 96 km) independently of
+**Render range**. Camera movement only replants new root
 slots or roots whose terrain triangle changed. Distant bands draw fewer cards where the
 canopy already represents the grove. Nearby tree shadows
 fade into a softer projected approximation at distance, and both use terrain shadows.
 Open **SSDM texture** inside any tree profile to adjust leaf relief, bark relief, texture
-density, and relief shading. Nearby trees share the grass capture and displacement grid,
+density, and relief shading. Bark uses fractured plates and lengthwise fibers; foliage uses
+overlapping leaf shapes with veins. Mipmapped tints and micro-normals add finer detail
+without increasing the mesh or grid density. SSDM samples the unbent surface so bark
+and leaf patterns follow the tree in the wind. The mesh material blends into wider
+patterns as pixel footprints grow, so the texture continues beyond geometric relief.
+Resolved impostors use the same material shading with a baked bark/leaf mask. Geometric
+relief stays within the captured tree silhouette instead of growing loose fragments.
+Nearby trees share the grass capture and displacement grid,
 so this adds no separate fullscreen pass. Fine detail fades as it becomes too small to
 resolve; distant impostors retain the baked silhouettes. The biome’s **Wind** settings
 sway both mesh trees and impostors while keeping their roots fixed. Trunk collisions and separate

@@ -23,12 +23,12 @@ export async function checkRenderBudget(page) {
       return count;
     };
     try {
-      settings.apply({ autoRenderScale: 0, renderScale: 100, distantRenderScale: 100, terrainRange: 0.25, terrainHorizonProxy: 0,
+      settings.apply({ autoRenderScale: 0, renderScale: 100, distantRenderScale: 100, terrainRange: 0.25, terrainHorizonProxy: 0, terrainHorizonDistance: 16,
         forestEnabled: 0, sunShadows: 0, sunShafts: 0, airborneParticles: 0, fogDensity: 0,
         biomesEnabled: 0, windSpeed: 0, terrainAmplitude: 0, mountainHeight: 0, snowCoverage: 0,
         grassHeight: 0, fescueAmount: 0, wildflowerAmount: 0, tallGrassAmount: 0,
         grassAmount: 1, grassDensity: 24, grassVariation: 0, snowHeight: 0, dirtHeight: 0, stoneHeight: 0,
-        globalDistantRelief: 0, ssdmRange: 0 });
+        globalDistantRelief: 0, ssdmRange: 3000 });
       renderer.resize(384, 240);
       renderer.foliage.grid.visible = true;
       cam.setView({ position: [0, 260, 0], target: [0, 0, -1600] });
@@ -48,8 +48,97 @@ export async function checkRenderBudget(page) {
         distinctTiles &&= !(x >= proxy.hole.x && x < proxy.hole.z && y >= proxy.hole.y && y < proxy.hole.w);
       }
       const proxyPixels = changed(noProxy, withProxy);
+      const nearBounds = detailEdge.clone();
+      cam.setView({ position: [0, 8000, 0], target: [0, 0, -60000] });
+      const shortHorizon = shot();
+      settings.apply({ terrainHorizonDistance: 96, distantRenderScale: 40 });
+      const longHorizon = shot();
+      const longHorizonPixels = changed(shortHorizon, longHorizon);
+      // Near the center of this view the flat ground is ~60 km away. Make
+      // sure changing the SSDM material affects actual outer-proxy pixels.
+      const center = (pixels) => pixels.subarray(116 * 384 * 4, 124 * 384 * 4);
+      settings.apply({ grassHeight: 1.5 });
+      const texturedHorizon = shot();
+      const outerReliefPixels = changed(center(longHorizon), center(texturedHorizon));
+      const proxyReliefRange = terrain.material.uniforms.uSsdmRange.value;
+      settings.apply({ grassHeight: 0 });
+      const outer = terrain.outerHorizon;
+      const proxyRight = proxy.origin.x + proxy.grid.x * proxy.lod.edge;
+      const proxyBack = proxy.origin.y + proxy.grid.y * proxy.lod.edge;
+      const stitchedOuter = proxy.stitchFactor * proxy.lod.spacing === outer.lod.spacing &&
+        outer.origin.x + outer.hole.x * outer.lod.edge === proxy.origin.x &&
+        outer.origin.y + outer.hole.y * outer.lod.edge === proxy.origin.y &&
+        outer.origin.x + outer.hole.z * outer.lod.edge === proxyRight &&
+        outer.origin.y + outer.hole.w * outer.lod.edge === proxyBack;
+      const extendedHorizon = outer.grid.x * outer.lod.edge >= 192000 && longHorizonPixels > 1000 &&
+        renderer.camera.far > Math.hypot(96000, 96000) && nearBounds.equals(detailEdge) &&
+        outer.mesh.geometry.instanceCount > 0;
+      const candidateTiles = ({ grid, hole }) => grid.x * grid.y - (hole.z - hole.x) * (hole.w - hole.y);
+      const proxyTiles = candidateTiles(proxy) + candidateTiles(outer);
+      const oldTiles = (2 * Math.ceil(96000 / proxy.lod.edge)) ** 2 - (proxy.hole.z - proxy.hole.x) * (proxy.hole.w - proxy.hole.y);
+      // Compare the row/plane culler against the old per-tile AABB test.
+      // This scene is flat, so the exact height bound is the rounding pad.
+      const bounds = terrain.tileBounds.clone();
+      const cullMatches = [...terrain.lodMeshes, proxy, outer].every(({ origin, grid, hole, lod, tiles, mesh }) => {
+        let count = 0;
+        for (let row = 0; row < grid.y; row++) for (let col = 0; col < grid.x; col++) {
+          if (col >= hole.x && col < hole.z && row >= hole.y && row < hole.w) continue;
+          const x = origin.x + col * lod.edge, z = origin.y + row * lod.edge;
+          bounds.min.set(x - 0.05, -0.05, z - 0.05);
+          bounds.max.set(x + lod.edge + 0.05, 0.05, z + lod.edge + 0.05);
+          if (!terrain.frustum.intersectsBox(bounds)) continue;
+          if (tiles.array[count * 2] !== col || tiles.array[count * 2 + 1] !== row) return false;
+          count++;
+        }
+        return count === mesh.geometry.instanceCount;
+      });
 
-      settings.set('terrainHorizonProxy', 0, false);
+      // The center of this view is ~60 km away, well outside both the
+      // detailed terrain and the inner proxy. Exercise the live tree bake
+      // through the actual reduced-resolution outer canopy pass.
+      const treeFixture = (color) => Object.fromEntries(settings.defs.flatMap(({ key, biome, value }) => {
+        const field = key.split('.').at(-1);
+        if (biome !== settings.fallbackBiome) return [];
+        if (field === 'treeBroadleafFoliageColor') return [[key, color]];
+        if (field === 'forestDensity') return [[key, 1]];
+        if (/^forest|^treeBroadleaf/.test(field)) return [[key, value]];
+        if (/^tree.*Enabled$/.test(field)) return [[key, 0]];
+        return [];
+      }));
+      const forestOff = shot();
+      settings.apply({ ...treeFixture(0x36a339), forestEnabled: 1 });
+      const greenCanopy = shot();
+      const outerCanopyPixels = changed(center(forestOff), center(greenCanopy));
+      settings.apply(treeFixture(0xdb2d26));
+      const redCanopy = shot();
+      const liveCanopyColor = changed(center(greenCanopy), center(redCanopy));
+      settings.apply({ terrainRange: 0.5 });
+      const canopyRangeStable = changed(center(redCanopy), center(shot())) === 0;
+      settings.apply({ forestEnabled: 0, terrainRange: 0.25 });
+
+      cam.setView({ position: [0, 800, 0], target: [0, 0, -4000] });
+      settings.apply({ grassHeight: 1.5, ssdmRange: 0 });
+      const withUnlimitedGrid = shot();
+      const readLayer = (target) => {
+        const pixels = new Uint8Array(target.width * target.height * 4);
+        gpu.readRenderTargetPixels(target, 0, 0, target.width, target.height, pixels);
+        return pixels;
+      };
+      const foliage = renderer.foliage;
+      const farWithRelief = readLayer(foliage.distant);
+      const noFade = foliage.material.uniforms.uSsdmRange.value === 0 &&
+        foliage.material.uniforms.uSsdmCutoffDepth.value === 1 && foliage.blitMaterial.uniforms.uHasDistantLayer.value &&
+        foliage.middleCapture.width === foliage.middle.width && foliage.distantCapture.width === foliage.distant.width;
+      renderer.foliage.grid.visible = false;
+      const reliefPastDetail = changed(center(withUnlimitedGrid), center(shot()));
+      const farLayerRelief = changed(farWithRelief, readLayer(foliage.distant));
+      renderer.foliage.grid.visible = true;
+      settings.set('distantRenderScale', 70, false);
+      const noFadeScaleChange = changed(withUnlimitedGrid, shot());
+      const noFadeResized = foliage.distantCapture.width === 269 && foliage.middleCapture.width === 321;
+      settings.set('distantRenderScale', 100, false);
+
+      settings.apply({ terrainHorizonProxy: 0, terrainHorizonDistance: 16, grassHeight: 0 });
       cam.setView({ position: [0, 150, 0], target: [0, 0, -130] });
       const bare = shot();
       settings.set('grassHeight', 1.5, false);
@@ -62,35 +151,31 @@ export async function checkRenderBudget(page) {
       const unlimitedRelief = changed(bare, unlimited), cutRelief = changed(textureOnly, limited);
       const distantTexture = changed(bare, textureOnly);
 
-      const energy = (pixels) => {
-        let total = 0;
-        for (let i = 4; i < pixels.length; i += 4) if (i % (384 * 4) !== 0) total += Math.abs(pixels[i] - pixels[i - 4]);
-        return total;
-      };
-      settings.apply({ terrainHorizonProxy: 1, fogDensity: 0.00022, distanceSoftness: 0, distanceSoftnessStart: 100 });
+      settings.apply({ terrainHorizonProxy: 1, fogDensity: 0.00022 });
       cam.setView({ position: [0, 260, 0], target: [0, 0, -1600] });
-      const sharp = shot();
-      settings.set('distanceSoftness', 1, false);
-      const soft = shot();
-      const softerDistance = changed(sharp, soft);
-      const smoothed = energy(soft) < energy(sharp);
+      const hazed = shot();
       renderer.foliage.freezeWindAt(2.4);
-      const stillHaze = changed(soft, shot());
+      const stillHaze = changed(hazed, shot());
+      const noSoftnessSettings = !document.querySelector('[name="distanceSoftness"], [name="distanceSoftnessStart"]');
       cam.setView({ position: [0, 5, 0], target: [0, 0, -2] });
-      const near = shot();
-      settings.set('distanceSoftness', 0, false);
-      const sharpForeground = changed(near, shot()) === 0;
 
       const fullNear = shot();
-      settings.apply({ distantRenderScale: 40, distantRenderStart: 400 });
+      settings.apply({ distantRenderScale: 40, distantRenderStart: 400, distantRenderEnd: 2400 });
       const unchangedNear = changed(fullNear, shot()) === 0;
       cam.setView({ position: [0, 260, 0], target: [0, 0, -1600] });
       const reduced = shot();
-      const distant = renderer.foliage.distant;
+      const { distant, middle } = renderer.foliage;
       const reducedSize = [distant.width, distant.height];
-      const samples = new Uint8Array(distant.width * distant.height * 4);
-      gpu.readRenderTargetPixels(distant, 0, 0, distant.width, distant.height, samples);
-      const renderedDistantPixels = samples.filter((value, i) => i % 4 === 3 && value > 0).length;
+      const middleSize = [middle.width, middle.height];
+      const occupied = (target) => {
+        const samples = new Uint8Array(target.width * target.height * 4);
+        gpu.readRenderTargetPixels(target, 0, 0, target.width, target.height, samples);
+        return samples.filter((value, i) => i % 4 === 3 && value > 0).length;
+      };
+      const renderedDistantPixels = occupied(distant), renderedMiddlePixels = occupied(middle);
+      settings.set('distantRenderEnd', 4800, false);
+      const laterTransition = changed(reduced, shot());
+      settings.set('distantRenderEnd', 2400, false);
       settings.set('distantRenderScale', 70, false);
       shot();
       const intermediateSize = [renderer.foliage.distant.width, renderer.foliage.distant.height];
@@ -114,7 +199,7 @@ export async function checkRenderBudget(page) {
       for (let i = 0; i < 60; i++) renderer.budget.sample(40);
       renderer.render({});
       const adaptive = [gl.drawingBufferWidth, gl.drawingBufferHeight, renderer.foliage.fbo.width, renderer.foliage.fbo.height];
-      return { sameBoundary, distinctTiles, proxyPixels, unlimitedRelief, cutRelief, distantTexture, softerDistance, smoothed, stillHaze, sharpForeground, unchangedNear, reducedSize, intermediateSize, renderedDistantPixels, downscaledPixels, fullResolution,
+      return { sameBoundary, distinctTiles, proxyPixels, extendedHorizon, stitchedOuter, proxyTiles, oldTiles, cullMatches, longHorizonPixels, outerReliefPixels, outerCanopyPixels, liveCanopyColor, canopyRangeStable, proxyReliefRange, noFade, reliefPastDetail, farLayerRelief, noFadeScaleChange, noFadeResized, unlimitedRelief, cutRelief, distantTexture, noSoftnessSettings, stillHaze, unchangedNear, reducedSize, middleSize, intermediateSize, renderedMiddlePixels, renderedDistantPixels, laterTransition, downscaledPixels, fullResolution,
         particles, scaled, sameAspect, adaptive };
     } finally {
       settings.apply(saved);
@@ -127,14 +212,25 @@ export async function checkRenderBudget(page) {
     }
   });
   const report = JSON.stringify(result);
-  assert.ok(result.sameBoundary && result.distinctTiles && result.proxyPixels > 1000, `Expected a non-overlapping visible horizon proxy: ${report}`);
+  assert.ok(result.sameBoundary && result.distinctTiles && result.proxyPixels > 1000 && result.extendedHorizon,
+    `Expected an extendable, non-overlapping horizon proxy: ${report}`);
+  assert.ok(result.stitchedOuter && result.proxyTiles < result.oldTiles * 0.2 && result.cullMatches,
+    `Expected nested coarser terrain and equivalent frustum culling: ${report}`);
+  assert.ok(result.outerReliefPixels > 200 && result.proxyReliefRange === 2048,
+    `Expected SSDM material at ~60 km with budgeted displacement confined to the 0.25 detail range: ${report}`);
+  assert.ok(result.outerCanopyPixels > 200 && result.liveCanopyColor > 200 && result.canopyRangeStable,
+    `Expected the live tree canopy at ~60 km, independent of detail range: ${report}`);
+  assert.ok(result.noFade && result.reliefPastDetail > 200 && result.farLayerRelief > 200 && result.noFadeScaleChange > 200 && result.noFadeResized,
+    `Expected unlimited geometric SSDM to draw at reduced resolution on the terrain proxy and respond to scale changes: ${report}`);
   assert.ok(result.unlimitedRelief > 100 && result.cutRelief === 0 && result.distantTexture > 100,
     `Expected a textured distant surface with no geometric relief: ${report}`);
-  assert.ok(result.softerDistance > 100 && result.smoothed && result.stillHaze === 0 && result.sharpForeground,
-    `Expected static distance filtering to soften the distance, not the foreground: ${report}`);
+  assert.ok(result.noSoftnessSettings && result.stillHaze === 0,
+    `Expected static haze and no separate softness controls: ${report}`);
   assert.deepEqual(result.reducedSize, [154, 96]);
+  assert.deepEqual(result.middleSize, [243, 152]);
   assert.deepEqual(result.intermediateSize, [269, 168]);
-  assert.ok(result.unchangedNear && result.renderedDistantPixels > 500 && result.downscaledPixels > 100 && result.fullResolution,
+  assert.ok(result.unchangedNear && result.renderedMiddlePixels > 500 && result.renderedDistantPixels > 500 &&
+    result.laterTransition > 100 && result.downscaledPixels > 100 && result.fullResolution,
     `Expected real reduced-resolution distant rendering without changing the foreground: ${report}`);
   assert.equal(result.particles, 1700);
   assert.deepEqual(result.scaled, [230, 144, 230, 144]);
