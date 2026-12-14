@@ -563,6 +563,13 @@ export class SettingsPanel {
       relief.append(reliefTitle, ...TREE_RELIEF_FIELDS.map(control));
       const actions = document.createElement('div');
       actions.className = 'kyzen-tree-actions';
+      const randomize = button('Randomize');
+      randomize.dataset.randomizeTree = '';
+      randomize.title = 'Randomize this tree shape, colour and seed';
+      randomize.addEventListener('click', () => {
+        this.settings.randomizeTreeProfile(profile);
+        this.refreshTreePanel(profile.name, focusBiome);
+      });
       const copy = button('Duplicate tree');
       copy.dataset.duplicateTree = '';
       copy.addEventListener('click', () => {
@@ -576,7 +583,7 @@ export class SettingsPanel {
         this.refreshTreePanel();
         panel.querySelector<HTMLButtonElement>('[data-add-tree]')?.focus();
       });
-      actions.append(copy, remove);
+      actions.append(randomize, copy, remove);
       row.append(relief, actions);
       panel.append(row);
       if (profile.name === focusName) focus.focus();

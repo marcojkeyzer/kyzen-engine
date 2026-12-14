@@ -33,11 +33,13 @@ const individualReach = (settings: Settings) => Math.min(GROVE_CARD_END,
   settings.get('forestDetailDistance', 1800), TERRAIN_RADIUS * settings.get('terrainRange', 1));
 // Stagger whole-tree mesh/card switches over a broad, size-relative band.
 // Sharing the same threshold preserves silhouettes without a forest-wide pop.
-const MESH_FADE_START = 30;
-const MESH_FADE_END = 96;
+const MESH_FADE_START = 36;
+const MESH_FADE_END = 120;
 const MESH_REFERENCE_SIZE = 22; // metres; keep the existing handoff for a typical tree
 const LOD_PACK_STEP = 32;
 const LOD_PACK_PADDING = Math.hypot(LOD_PACK_STEP / 2, LOD_PACK_STEP / 2);
+// Widest mesh handoff, independent of camera height or adaptive resolution.
+const MESH_REACH_MAX = MESH_FADE_END * SCALE_MAX / MESH_REFERENCE_SIZE;
 const capacity = (radius: number, step: number) => (2 * Math.ceil(radius / step) + 2) ** 2;
 const TREE_CAPACITY = BANDS.reduce((total, { step, radius, blend }) =>
   total + capacity(radius + blend, step), 0);
@@ -60,6 +62,8 @@ const VERTEX = /* glsl */ `
   varying vec2 vCardUv;
   #ifdef FOREST_CARD
     flat varying float vCardView;
+    flat varying float vCardFar;
+    flat varying float vCardFast;
     flat varying int vCardAsset;
     #ifndef FOREST_SHADOW
       flat varying vec3 vTreeTransform; // yaw axis, width-to-height normal scale
@@ -146,6 +150,8 @@ const VERTEX = /* glsl */ `
     vec3 local;
     #ifdef FOREST_CARD
       vCardAsset = type;
+      vCardFar = aFade.y < -0.5 ? 1.0 : 0.0;
+      vCardFast = aFade.y < 0.5 ? 1.0 : 0.0;
       #ifndef FOREST_SHADOW
         vTreeTransform = vec3(turn[0], treeWidth / treeHeight);
         vCardLayerRoll = fract(aFade.x * 163.79 + 0.37);
@@ -240,6 +246,8 @@ const FRAGMENT = /* glsl */ `
   #ifdef FOREST_CARD
     uniform highp sampler2DArray uTreeAtlas, uTreeAtlasDiagonal;
     flat varying float vCardView;
+    flat varying float vCardFar;
+    flat varying float vCardFast;
     flat varying int vCardAsset;
     #ifndef FOREST_SHADOW
       uniform highp sampler2DArray uTreeNormals, uTreeNormalsDiagonal;
@@ -270,9 +278,24 @@ const FRAGMENT = /* glsl */ `
       slope -= n * dot(slope, n);
       vec3 textured = normalize(n - slope * (leaf ? 0.19 : 0.28));
       float lighting = max(dot(textured, uLightDir), 0.0) - max(dot(n, uLightDir), 0.0);
-      vec3 tint = leaf ? mix(vec3(0.76, 0.83, 0.75), vec3(1.17, 1.13, 0.95), smoothstep(0.24, 0.89, grain.g))
-                       : vec3(mix(0.65, 1.23, smoothstep(0.25, 0.83, grain.g)));
-      return max(vec3(0.45), vec3(1.0) + strength * (tint - 1.0 + 0.44 * lighting));
+      vec3 tint;
+      if (leaf) {
+        // Veins and margins are part of the same SSDM leaf texture: bright
+        // veins, darker margins, and per-leaf age variation.
+        float leafTone = smoothstep(0.18, 0.90, grain.g);
+        float vein = smoothstep(0.58, 0.92, grain.g) * smoothstep(0.10, 0.72, grain.r);
+        float margin = 1.0 - smoothstep(0.10, 0.55, grain.r);
+        tint = mix(vec3(0.52, 0.67, 0.44), vec3(1.24, 1.17, 0.80), leafTone);
+        tint *= mix(0.78, 1.12, smoothstep(0.05, 0.82, grain.r));
+        tint += vec3(0.10, 0.13, 0.035) * vein - vec3(0.12, 0.10, 0.06) * margin;
+      } else {
+        tint = vec3(mix(0.65, 1.23, smoothstep(0.25, 0.83, grain.g)));
+      }
+      // Backlit leaves transmit a little sunlight. The view ray is world
+      // camera-relative, so this works for captured meshes and cards alike.
+      float back = leaf ? pow(max(0.0, dot(normalize(vRay), uLightDir)), 3.0) : 0.0;
+      vec3 sheen = vec3(0.28, 0.38, 0.11) * (back * 0.55);
+      return max(vec3(0.45), vec3(1.0) + strength * (tint - 1.0 + 0.52 * lighting) + sheen);
     }
   #endif
   layout(location = 0) out vec4 outColor;
@@ -297,6 +320,9 @@ const FRAGMENT = /* glsl */ `
     // rendered pixels across its shorter axis, before texture softness.
     const float TREE_VIEW_BLEND_START = 1.0 / 72.0;
     const float TREE_VIEW_BLEND_END = 1.0 / 48.0;
+    // Keep baked normals/relief until the crown is about 16-32 px across.
+    const float TREE_NORMAL_FULL = 1.0 / 32.0;
+    const float TREE_NORMAL_NONE = 1.0 / 16.0;
     bool diagonalView(int view){ return (view & 1) != 0; }
     vec3 cardSampleAt(int view){
       int layers = diagonalView(view) ? ${TREE_CARD_VIEWS} : ${TREE_CARD_LAYERS};
@@ -304,7 +330,13 @@ const FRAGMENT = /* glsl */ `
     }
     vec4 sampleCard(int view, vec2 dx, vec2 dy){
       vec3 at = cardSampleAt(view);
-      return diagonalView(view) ? textureGrad(uTreeAtlasDiagonal, at, dx, dy) : textureGrad(uTreeAtlas, at, dx, dy);
+      #ifdef FOREST_SHADOW
+        // The shadow map only needs the silhouette. A coarser mip keeps the
+        // caster cheap without changing the depth-tested card.
+        return diagonalView(view) ? textureLod(uTreeAtlasDiagonal, at, 1.0) : textureLod(uTreeAtlas, at, 1.0);
+      #else
+        return diagonalView(view) ? textureGrad(uTreeAtlasDiagonal, at, dx, dy) : textureGrad(uTreeAtlas, at, dx, dy);
+      #endif
     }
     #ifndef FOREST_SHADOW
       vec4 sampleCardSurface(int view, vec2 dx, vec2 dy){
@@ -367,7 +399,8 @@ const FRAGMENT = /* glsl */ `
         float cutoff = mix(${FOLIAGE_ALPHA_CUTOFF.toFixed(3)}, 1.0, smoothstep(0.16, 0.36, cardFootprint));
         if (card.a < cutoff) discard;
         float lodLighting = 0.61 + 0.28 * max(0.0, uLightDir.y);
-        float normalDetail = 1.0 - smoothstep(0.085, 0.19, cardFootprint);
+        float normalDetail = vCardFar > 0.5 ? 0.0
+          : 1.0 - smoothstep(TREE_NORMAL_FULL, TREE_NORMAL_NONE, cardFootprint);
         if (normalDetail > 0.0) {
           vec4 surface = sampleCardSurface(view, dx, dy);
           if (normalMix > 0.0) surface = mix(surface, sampleCardSurface(nextView, dx, dy), normalMix);
@@ -386,10 +419,18 @@ const FRAGMENT = /* glsl */ `
     #if defined(FOREST_MESH) && !defined(FOREST_SHADOW)
       rgb *= shadeTreeMaterial(vTreeFoliage > 0.5, normalize(vTreeMaterialNormal), restDx, restDy, 1.0);
     #endif
+    #if defined(FOREST_MESH) && !defined(FOREST_SHADOW)
+      rgb *= shadeTreeMaterial(vTreeFoliage > 0.5, normalize(vTreeMaterialNormal), restDx, restDy, 1.0);
+    #endif
     #ifdef FOREST_SHADOW
       outColor = vec4(1.0);
     #else
-      float shadow = sunVisibility(cameraPosition + vRay + uLightDir * 0.8);
+      vec3 shadowSample = cameraPosition + vRay + uLightDir * 0.8;
+      #ifdef FOREST_CARD
+        float shadow = vCardFast > 0.5 ? sunVisibilityFast(shadowSample) : sunVisibility(shadowSample);
+      #else
+        float shadow = sunVisibility(shadowSample);
+      #endif
       rgb *= mix(0.19, 0.62, sunDaylight(uLightDir)) * sunAmbient(shadow) + sunDirect(uLightDir) * (0.42 * shadow);
       vec3 hazed = mix(skyRadiance(normalize(vRay), uLightDir), rgb, hazeVisibility(vRay, cameraPosition.y));
       outColor = linearToOutputTexel(vec4(hazed, 1.0));
@@ -487,6 +528,7 @@ export class Forest {
               textures: ReturnType<typeof createTreeReliefTextures>) {
     this.uniforms = { ...terrain.surfaceUniforms(), ...this.reliefUniforms,
       uBarkReliefTexture: { value: textures.bark }, uLeafReliefTexture: { value: textures.leaf },
+      uLeafReliefTexture2: { value: textures.leaf2 }, uLeafReliefTexture3: { value: textures.leaf3 },
       uElevationRings: { value: terrain.elevationRings }, uForestGround: { value: null },
       uTreeLodEye: { value: this.eye }, uTreeLodScale: { value: 1 / MESH_REFERENCE_SIZE },
       uTreeWindTime: { value: 0 }, uTreeWind: { value: BIOMES.map(() => new THREE.Vector4()) },
@@ -829,12 +871,11 @@ export class Forest {
     this.cache!.setRoots(this.rootData, this.nextRootBlock * ROOT_BLOCK, updatedBlocks);
   }
 
-  private populate(batches: [Batch, Batch], scale: number, heightFactor: number, widthFactor: number, altitude: number, seed: number, range: number): void {
+  private populate(batches: [Batch, Batch], heightFactor: number, widthFactor: number, seed: number, range: number): void {
     for (const b of batches) { b.count = 0; b.dirty = false; }
     const { x: eyeX, y: eyeZ } = this.lodEye;
     const shortenHandoff = range < GROVE_CARD_END;
     const groveStart = groveFadeStart(range);
-    const meshRange = MESH_FADE_END * scale / MESH_REFERENCE_SIZE;
     this.localCardCount = 0;
     let cardSpanCount = 0;
     this.cardViewDirty = true;
@@ -842,6 +883,7 @@ export class Forest {
       const cardStart = batches[1].count;
       const { trees, band } = tile;
       const cardCut = Math.min(range, BAND_ENDS[band]);
+      const cardFlag = band === 0 ? 1 : band === 1 ? 0 : -1;
       for (let i = 0; i < trees.length; i += 4) {
         const wx = trees[i], wz = trees[i + 1];
         const dx = wx - eyeX, dz = wz - eyeZ;
@@ -863,13 +905,15 @@ export class Forest {
           Math.floor(wz / TREE_SITE_SPACING), seed + 5309) < THREE.MathUtils.smoothstep(d, groveStart, range)) continue;
         const height = trees[i + 2], width = trees[i + 3];
         // The CPU only knows a root's base size, not its planted profile.
-        // Submit potential meshes conservatively; the ground tag and real
-        // size decide on the GPU. Padding covers the unsnapped player eye.
-        const reach = meshRange * Math.max(height * heightFactor, width * widthFactor);
+        // Submit potential meshes with the widest scale and ground-level
+        // altitude; the vertex shader makes the real 3D decision. This keeps
+        // camera height and adaptive resolution out of the repack key.
+        const reach = MESH_REACH_MAX * Math.max(height * heightFactor, width * widthFactor);
         const minHorizontal = Math.max(0, d - LOD_PACK_PADDING);
-        const meshCandidate = band === 0 && minHorizontal * minHorizontal + altitude * altitude <= reach * reach;
+        const meshCandidate = band === 0 && minHorizontal <= reach;
         if (meshCandidate) this.push(batches[0], lx, lz, height, width, id, stable, 1);
-        this.push(batches[1], lx, lz, height, width, id, stable, Number(meshCandidate));
+        // -1 marks far cards so the fragment pass can take the cheap path.
+        this.push(batches[1], lx, lz, height, width, id, stable, cardFlag);
       }
       const end = batches[1].count;
       if (band === 0) this.localCardCount = end;
@@ -992,20 +1036,20 @@ export class Forest {
     // radius and the maximum side-card wind shear (10% at height 1.38).
     this.cardPadding = TREE_CARD_WIDTH * Math.SQRT1_2 * baseWidth * cardWidthFactor + 0.1 * TREE_CARD_TOP * this.cardHeight + 1;
     this.cardTreeline = treeline;
-    const tallestCenter = treeline + 0.5 * baseHeight * heightFactor;
-    const altitude = Math.max(0, Math.floor(this.eye.y / LOD_PACK_STEP) * LOD_PACK_STEP - tallestCenter);
-    const scale = this.scale;
     const key = `${x}:${z}:${density}:${range}:${seed}`;
     const moved = key !== this.layoutKey;
     if (moved) { this.layoutKey = key; this.layout(x, z, density, range, seed); }
     const lx = Math.round(this.eye.x / LOD_PACK_STEP) * LOD_PACK_STEP;
     const lz = Math.round(this.eye.z / LOD_PACK_STEP) * LOD_PACK_STEP;
-    const packingKey = `${lx}:${lz}:${heightFactor}:${widthFactor}:${altitude}:${scale}`;
+    // Card packing depends on the camera cell and tree-size settings only.
+    // Camera height and adaptive resolution stay out of the key: the vertex
+    // shader makes the final mesh/card decision from the current eye.
+    const packingKey = `${lx}:${lz}:${heightFactor}:${widthFactor}`;
     if (moved || reenabled || packingKey !== this.meshPackingKey || !this.populated) {
       this.meshPackingKey = packingKey;
       this.lodEye.set(lx, lz);
       this.populated = true;
-      this.populate(batches, scale, heightFactor, widthFactor, altitude, seed, range);
+      this.populate(batches, heightFactor, widthFactor, seed, range);
     }
     for (const [type, batch] of this.nearBatches.entries()) {
       batch.mesh.geometry.instanceCount = batches[0].count;

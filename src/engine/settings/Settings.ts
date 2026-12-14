@@ -157,6 +157,43 @@ export class Settings {
     return value;
   }
 
+  /** Randomize the visual shape of one profile without touching its name,
+   * spawn assignments or planting elevation rules. */
+  randomizeTreeProfile(profile: TreeProfile): void {
+    const range = (min: number, max: number) => min + Math.random() * (max - min);
+    const pick = <T>(values: readonly T[]): T => values[Math.floor(Math.random() * values.length)];
+    const foliage = [0x2f4f2a, 0x3a5b30, 0x466b32, 0x5b793b, 0x6a7f3a, 0x36563a, 0x4c6b32, 0x7b8a45];
+    const bark = [0x3e3329, 0x4b3b2e, 0x574330, 0x685542, 0x6f5a48, 0x8a7b68];
+    const values: [TreeField, number][] = [
+      ['HeightScale', range(0.65, 1.65)],
+      ['CrownScale', range(0.5, 1.4)],
+      ['Thickness', range(0.65, 1.6)],
+      ['Branches', Math.round(range(3, 11))],
+      ['BranchStart', range(0.2, 0.62)],
+      ['CrownTaper', range(0.08, 0.84)],
+      ['BranchRise', range(-0.1, 0.18)],
+      ['Bend', range(0.08, 1.65)],
+      ['Leaves', Math.floor(range(0, LEAF_STYLES.length - 1))],
+      ['FoliageSize', range(0.7, 1.35)],
+      ['FoliageStretch', range(0.5, 1.12)],
+      ['FoliageColor', pick(foliage)],
+      ['BarkColor', pick(bark)],
+      ['Seed', Math.floor(range(0, 10000))],
+    ];
+    // Apply the whole shape in one revision so live previews and high-res
+    // card bakes run once instead of once per field.
+    for (const [field, value] of values) {
+      const clamped = this.limitTreeField(field, value);
+      profile.values[field] = clamped;
+      for (const { biome, slot } of profile.assignments) {
+        this.setSilent(biomeSettingKey(biome, treeRuleKey(slot, field)), clamped);
+      }
+    }
+    this.revision++;
+    this.onChange();
+    this.save();
+  }
+
   assignTreeProfile(profile: TreeProfile, biome: number, enabled: boolean): boolean {
     const existing = profile.assignments.find(ref => ref.biome === biome);
     if (enabled) {
@@ -524,12 +561,25 @@ const baseSettings = (): SettingDef[] => [
       control('FoliageColor', 'Foliage color', 0, 0xffffff, 1, { color: true, commitOnly: true }),
       control('BarkColor', 'Bark color', 0, 0xffffff, 1, { color: true, commitOnly: true }),
       control('Seed', 'Shape seed', 0, 9999, 1, { commitOnly: true }),
-      control('LeafRelief', 'Leaf relief (m)', 0, 0.75, 0.01),
+      control('LeafRelief', 'Leaf extrusion (m)', 0, 5, 0.02),
       control('BarkRelief', 'Bark relief (m)', 0, 0.25, 0.01),
       control('ReliefDensity', 'Texture density (cells/m)', 1, 30, 0.5),
       control('ReliefShading', 'Relief shading', 0, 2, 0.05),
     ];
   }).flat(),
+  { key: 'bushAmount', tab: 'Bushes', label: 'Bush density', min: 0, max: 1, step: 0.01, value: 0.30 },
+  { key: 'bushScale', tab: 'Bushes', label: 'Bush size', min: 0.35, max: 2.2, step: 0.05, value: 1 },
+  { key: 'bushColor', tab: 'Bushes', label: 'Bush color', min: 0, max: 0xffffff, step: 1, color: true, value: 0x3f6035 },
+  { key: 'bushMaxSlope', tab: 'Bushes', label: 'Maximum slope (°)', min: 0, max: 75, step: 1, value: 42 },
+  { key: 'bushLeafRelief', tab: 'Bushes', label: 'SSDM leaf extrusion (m)', min: 0, max: 5, step: 0.02, value: 2.0 },
+  { key: 'bushReliefDensity', tab: 'Bushes', label: 'SSDM texture density (cells/m)', min: 1, max: 30, step: 0.5, value: 4.5 },
+  { key: 'bushReliefShading', tab: 'Bushes', label: 'SSDM shading', min: 0, max: 2, step: 0.05, value: 1.45 },
+  { key: 'litterAmount', tab: 'Litter', label: 'Ground litter density', min: 0, max: 1, step: 0.01, value: 0.55 },
+  { key: 'litterRocks', tab: 'Litter', label: 'Rocks', min: 0, max: 1, step: 0.01, value: 0.55 },
+  { key: 'litterSticks', tab: 'Litter', label: 'Sticks', min: 0, max: 1, step: 0.01, value: 0.38 },
+  { key: 'litterScale', tab: 'Litter', label: 'Litter size', min: 0.35, max: 2, step: 0.05, value: 0.85 },
+  { key: 'litterRockColor', tab: 'Litter', label: 'Rock color', min: 0, max: 0xffffff, step: 1, color: true, value: 0x77746c },
+  { key: 'litterStickColor', tab: 'Litter', label: 'Stick color', min: 0, max: 0xffffff, step: 1, color: true, value: 0x574330 },
   { key: 'forestFloor', tab: 'Trees', label: 'Minimum planting elevation (m)', min: -100, max: 6000, step: 25, sliderStops: [250, 1800], value: -100 },
   { key: 'forestTreeline', tab: 'Trees', label: 'Forest treeline (m)', min: 200, max: 6000, step: 25, sliderStops: [800, 1800], value: 650 },
   { key: 'forestMaxSlope', tab: 'Trees', label: 'Maximum planting slope (°)', min: 0, max: 75, step: 1, value: 37 },
@@ -556,6 +606,11 @@ const baseSettings = (): SettingDef[] => [
   { key: 'wildflowerVariation', tab: 'Wildflowers', label: 'Height variation', min: 0, max: 0.75, step: 0.01, value: 0.32 },
   { key: 'wildflowerStiffness', tab: 'Wildflowers', label: 'Stiffness', min: 0.2, max: 5, step: 0.05, value: 2.4 },
   ...contactSettings('Wildflowers', 'wildflower', 0.7, 2.1),
+  { key: 'mushroomAmount', tab: 'Mushrooms', label: 'Mushroom density', min: 0, max: 1, step: 0.01, value: 0.30 },
+  { key: 'mushroomHeight', tab: 'Mushrooms', label: 'Mushroom height (m)', min: 0.05, max: 0.8, step: 0.01, value: 0.28 },
+  { key: 'mushroomVariation', tab: 'Mushrooms', label: 'Height variation', min: 0, max: 0.75, step: 0.01, value: 0.30 },
+  { key: 'mushroomCapColor', tab: 'Mushrooms', label: 'Cap color', min: 0, max: 0xffffff, step: 1, color: true, value: 0x9a5238 },
+  { key: 'mushroomStemColor', tab: 'Mushrooms', label: 'Stem color', min: 0, max: 0xffffff, step: 1, color: true, value: 0xd8c8a6 },
   { key: 'particleDensity', tab: 'Particles', label: 'Density', min: 0, max: MAX_BIOME_PARTICLE_DENSITY, step: 0.05, value: 1 },
   { key: 'particleSize', tab: 'Particles', label: 'Size', min: 0.25, max: 4, step: 0.05, value: 1 },
   { key: 'particleOpacity', tab: 'Particles', label: 'Opacity', min: 0, max: 1, step: 0.05, value: 0.65 },

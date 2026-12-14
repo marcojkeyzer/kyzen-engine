@@ -7,8 +7,11 @@ import { HAZE_GLSL, SKY_GLSL } from '../AtmosphereGLSL';
 import { setSurfaceDetailPhase, SURFACE_DETAIL_GLSL } from '../SurfaceDetail';
 import { SURFACE_GRAIN_GLSL } from '../three/SurfaceGrainTexture';
 import { createTreeReliefTextures } from '../three/TreeReliefTextures';
+import { createLitterTexture } from '../three/LitterTextures';
+import { LITTER_RELIEF_GLSL } from './LitterRelief';
 import type { Forest } from '../three/Forest';
-import { TREE_CAPTURE_GLSL, TREE_RELIEF_GLSL, treeReliefUniforms } from './TreeRelief';
+import type { GroundScatter } from '../three/GroundScatter';
+import { TREE_CAPTURE_GLSL, TREE_RELIEF_COUNT, TREE_RELIEF_GLSL, treeReliefUniforms } from './TreeRelief';
 import { RELIEF_APPEARANCE_GLSL } from './ReliefAppearance';
 import { SAND_RELIEF_GLSL, sandReliefProfile } from './SandRelief';
 import { VIEW_WIND_SAMPLE_GLSL, ViewWindPass } from '../ViewWindPass';
@@ -107,10 +110,12 @@ const VERTEX_GLSL = /* glsl */ `
   uniform int uGuardPixels;
   uniform vec2 uGridNdcStep;
   uniform vec4 uTreeWind[${BIOMES.length}];
+  uniform vec4 uBushWind[${BIOMES.length}];
   uniform float uGlobalRelief, uSsdmRange, uSsdmCutoffDepth;
   uniform float uDistantWind[${BIOMES.length}];
   // Rows are biomes; each row holds grass, fescue, tall grass, wildflowers.
   uniform vec4 uPlantAmount[${BIOMES.length}], uPlantHeight[${BIOMES.length}], uPlantVariation[${BIOMES.length}];
+  uniform float uMushroomAmount[${BIOMES.length}], uMushroomHeight[${BIOMES.length}], uMushroomVariation[${BIOMES.length}];
   uniform vec4 uFoliageStiffness[${BIOMES.length}];
   uniform vec4 uPlantContact[${BIOMES.length}], uPlantRebound[${BIOMES.length}];
   uniform vec2 uSurfaceContact[${BIOMES.length}], uSurfaceRebound[${BIOMES.length}]; // snow, dirt
@@ -124,17 +129,20 @@ const VERTEX_GLSL = /* glsl */ `
   varying vec2 vBiome;
   varying vec3 vMeadowType;
   varying vec3 vBlossom; // xy: local petal coordinate; z: seed/palette
+  varying vec4 vMushroom; // xy: local cap coordinate; z: seed; w: coverage
   varying float vWindSheen;
   varying float vHeight;
   varying float vGrassTip;
   varying float vEyeDepth;
   varying float vHasSurface;
   varying vec4 vTreeKey, vTreeKeySq;
+  varying vec4 vLitter;
   #include <common>
   #include <logdepthbuf_pars_vertex>
 
   ${DEPTH_GLSL}
   ${NOISE_GLSL}
+  ${LITTER_RELIEF_GLSL}
   ${WIND_GLSL}
   ${VIEW_WIND_SAMPLE_GLSL}
   ${CONTACT_GLSL}
@@ -206,10 +214,12 @@ const VERTEX_GLSL = /* glsl */ `
   void main(){
     vBiome = vec2(0.0);
     vSand = vec2(0.0);
+    vLitter = vec4(0.0);
     vMeadowType = vec3(0.0);
     vBlossom = vec3(0.0);
+    vMushroom = vec4(0.0);
     vWindSheen = 0.0;
-    vTreeKey = vTreeKeySq = vec4(0.0);
+    vTreeKey = vTreeKeySq = vLitter = vMushroom = vec4(0.0);
     ivec2 size = textureSize(uDepth, 0), last = size - 1;
     vec2 texel = 1.0 / vec2(size);
     ivec2 px = min(ivec2(uv * vec2(size)), last);
@@ -268,9 +278,11 @@ const VERTEX_GLSL = /* glsl */ `
       vEyeDepth = depth;
       bool leaf = isLeafCapture(capture);
       int tag = capturedBiome(capture.r);
-      vec2 bend = uTreeWind[tag / ${TREE_SLOTS}].xy * decodeTreeBend(vMaterial.ba);
+      bool bush = tag >= ${TREE_RELIEF_COUNT};
+      int biome = bush ? tag - ${TREE_RELIEF_COUNT} : tag / ${TREE_SLOTS};
+      vec2 bend = (bush ? uBushWind[biome].xy : uTreeWind[biome].xy) * decodeTreeBend(vMaterial.ba);
       vec3 bendOffset = vec3(bend.x, 0.0, bend.y);
-      vec4 profile = uTreeRelief[tag];
+      vec4 profile = bush ? uBushRelief[biome] : uTreeRelief[tag];
       float height = leaf ? profile.x : profile.y;
       vec2 cell = depth * uGridNdcStep / vec2(uProjection[0][0], uProjection[1][1]);
       float footprint = max(cell.x, cell.y) * profile.z;
@@ -280,11 +292,15 @@ const VERTEX_GLSL = /* glsl */ `
         float incidence = abs(dot(normalize(gridRay), viewN));
         footprint /= max(0.35, incidence);
         weight = treeReliefWeight(footprint);
-        if (weight > 0.0 &&
+        bool neighborsMatch =
             sameTreeSurface(max(px - ivec2(1,0), ivec2(0)), capture, depth) &&
             sameTreeSurface(min(px + ivec2(1,0), last), capture, depth) &&
             sameTreeSurface(max(px - ivec2(0,1), ivec2(0)), capture, depth) &&
-            sameTreeSurface(min(px + ivec2(0,1), last), capture, depth)) {
+            sameTreeSurface(min(px + ivec2(0,1), last), capture, depth);
+        // Leaves are allowed to cross the captured silhouette. Their fragment
+        // pass rejects a destination that belongs to another tree, but permits
+        // sky/ground so long leaf extrusions can become new silhouette.
+        if (weight > 0.0 && (leaf || neighborsMatch)) {
           float plane = dot(viewN, gridRay);
           if (abs(plane) > 0.01) {
             float planeDepth = depth * dot(viewN, ray(center)) / plane;
@@ -292,9 +308,13 @@ const VERTEX_GLSL = /* glsl */ `
             displacedRel = cameraRotation * base;
           }
           vec2 point = treeReliefPoint(displacedRel - bendOffset, uCameraWorld[3].y, leaf, profile.z);
-          float shape = treeReliefSample(point, footprint, leaf).r;
+          float shape = treeReliefHeight(point, footprint, leaf);
           vHeight = height * shape * weight * rangeFade;
-          displacedRel += vBaseN * vHeight;
+          // Leaves grow outward from the low-poly core in every direction.
+          // The captured normal already follows the crown, so the same leaf
+          // field can break the silhouette on top, sides and underside.
+          vec3 leafLift = normalize(vBaseN);
+          displacedRel += leafLift * vHeight;
         }
       }
       vDisplacedRel = displacedRel;
@@ -312,7 +332,8 @@ const VERTEX_GLSL = /* glsl */ `
     vec2 sediment = sand > 0 ? sandProfile(sand) : vec2(0.0);
     vBiome = vec2(float(biome), float(biome * biome));
     bool plants = vMaterial.x > 0.5 && uPlantAmount[biome].x > 0.0;
-    if (sediment.x > 0.002 || dot(heights, vec4(1.0)) > 0.002 || (plants && (uMeadowEnabled || uPlantHeight[biome].x > 0.002))) {
+    bool litterCandidate = (vMaterial.x > 0.5 || vMaterial.w > 0.5) && uLitterAmount[biome].x > 0.0;
+    if (litterCandidate || sediment.x > 0.002 || dot(heights, vec4(1.0)) > 0.002 || (plants && (uMeadowEnabled || uPlantHeight[biome].x > 0.002))) {
       ivec2 l = max(px - ivec2(1, 0), ivec2(0)), r = min(px + ivec2(1, 0), last);
       ivec2 d = max(px - ivec2(0, 1), ivec2(0)), u = min(px + ivec2(0, 1), last);
       float zl = depthAt(l), zr = depthAt(r), zd = depthAt(d), zu = depthAt(u);
@@ -354,6 +375,14 @@ const VERTEX_GLSL = /* glsl */ `
       vec2 extent = -base.z * uGridNdcStep / vec2(uProjection[0][0], uProjection[1][1]);
       float cellWidth = max(extent.x, extent.y);
       float detail = 1.0 - smoothstep(0.50, 1.30, cellWidth);
+      LitterSample litter = litterAt(xz, vMaterial, biome, cellWidth, N.y);
+      bool litterHere = litter.mask > 0.0;
+      if (litterHere) {
+        // Litter replaces the terrain/grass relief at this point rather than
+        // stacking on top of it. One screen-grid cell has one surface.
+        heights = vec4(0.0);
+        plants = false;
+      }
       if (plants) {
         vec4 plantHeight = uPlantHeight[biome];
         vec4 amount = uPlantAmount[biome];
@@ -371,15 +400,21 @@ const VERTEX_GLSL = /* glsl */ `
           bladeHeight = plantHeight.x * tuftHeight * vGrassTip;
           lateral = vec2(0.23, roots - 0.5) * bladeHeight;
           if (uMeadowEnabled) {
-            MeadowSample meadow = meadowAt(xz, bladeHeight, amount, plantHeight, uPlantVariation[biome]);
+            MeadowSample meadow = meadowAt(xz, bladeHeight, amount, plantHeight, uPlantVariation[biome],
+              uMushroomAmount[biome], uMushroomHeight[biome], uMushroomVariation[biome]);
             if (meadow.kind >= 0) {
-              vMeadowType[meadow.kind] = detail;
-              vBlossom = vec3(meadow.local, meadow.seed);
+              if (meadow.kind == 3) {
+                vMushroom = vec4(meadow.local, meadow.seed, detail);
+                species = 0; // mushrooms share the grass stiffness/contact path
+              } else {
+                vMeadowType[meadow.kind] = detail;
+                vBlossom = vec3(meadow.local, meadow.seed);
+                species = meadow.kind + 1;
+              }
               vGrassTip = meadow.tip;
               bladeHeight = meadow.height;
               lateral = meadow.lateral;
               blade = meadow.seed;
-              species = meadow.kind + 1;
               lift = normalize(mix(N, up, mix(0.75, 0.93, detail)));
             }
           }
@@ -441,6 +476,12 @@ const VERTEX_GLSL = /* glsl */ `
         displacedRel += aggregate * normalize(mix(N, up, 0.48));
         h += aggregate;
       }
+      if (litterHere) {
+        float litterLift = litter.height * litter.mask;
+        displacedRel += N * litterLift;
+        h += litterLift;
+        vLitter = vec4(litter.type, litter.tint, litter.height, litter.mask);
+      }
       heightBoost = (displacedRel.y - rootY) * gain * ramp * ramp;
     }
 
@@ -448,7 +489,10 @@ const VERTEX_GLSL = /* glsl */ `
     vUv = anchor;
     vBaseN = N;
     vHeight = h * rangeFade;
+    vLitter.z *= rangeFade;
+    vLitter.a *= rangeFade;
     vMeadowType *= rangeFade;
+    vMushroom.w *= rangeFade;
     displacedRel = mix(contactRoot, displacedRel, rangeFade);
     heightBoost *= rangeFade;
     vEyeDepth = -base.z;
@@ -467,6 +511,7 @@ const FRAGMENT_GLSL = /* glsl */ `
   uniform vec4 uLayerHeight[${BIOMES.length}];
   uniform vec4 uLayerDensity[${BIOMES.length}];
   uniform vec3 uStaticContrast[${BIOMES.length}];
+  uniform vec3 uMushroomCapColor[${BIOMES.length}], uMushroomStemColor[${BIOMES.length}];
   uniform mat4 uCameraWorld;
   uniform vec3 uLightDir;
   varying vec2 vUv;
@@ -477,12 +522,14 @@ const FRAGMENT_GLSL = /* glsl */ `
   varying vec2 vBiome;
   varying vec3 vMeadowType;
   varying vec3 vBlossom;
+  varying vec4 vMushroom;
   varying float vWindSheen;
   varying float vHeight;
   varying float vGrassTip;
   varying float vEyeDepth;
   varying float vHasSurface;
   varying vec4 vTreeKey, vTreeKeySq;
+  varying vec4 vLitter;
   out vec4 fragColor;
   #include <logdepthbuf_pars_fragment>
 
@@ -495,6 +542,7 @@ const FRAGMENT_GLSL = /* glsl */ `
   ${BIOME_CAPTURE_GLSL}
   ${TREE_CAPTURE_GLSL}
   ${TREE_RELIEF_GLSL}
+  ${LITTER_RELIEF_GLSL}
   ${RELIEF_APPEARANCE_GLSL}
   ${SAND_RELIEF_GLSL}
 
@@ -519,16 +567,30 @@ const FRAGMENT_GLSL = /* glsl */ `
     float sourceDepth = eyeDepth(sourceZ);
     vec4 source = (treeCaptureEnabled || uBiomesEnabled) ? texture(uBiomeIds, vUv) : vec4(0.0);
     if (treeCaptureEnabled && vTreeKey.a > 0.0) {
+      bool leaf = isLeafCapture(source);
+      // Ignore the leaf/bark alpha code when matching. A leaf is allowed to
+      // cover a branch or trunk of the same tree, otherwise the branch shows
+      // through the extruded crown as an alpha hole.
+      vec3 keyDelta = leaf ? vTreeKey.xyz - source.xyz : vTreeKey.xyz - source.xyz;
       vec4 difference = vTreeKeySq - source * (2.0 * vTreeKey - source);
-      if (!isTreeCapture(source) || any(greaterThan(difference, vec4(0.000003))) ||
+      bool keyMismatch = leaf ? any(greaterThan(abs(keyDelta), vec3(0.001)))
+        : any(greaterThan(difference, vec4(0.000003)));
+      if (!isTreeCapture(source) || keyMismatch ||
           abs(sourceDepth - vEyeDepth) > 0.075 * sourceDepth + 0.03) discard;
-      // A displaced triangle must still land on the same visible tree and
-      // material. Otherwise it can hang outside a crown or across a leaf gap.
+      // A displaced triangle must still land on the same visible tree. For a
+      // leaf, any same-root part (leaf or bark) is valid; different trees are
+      // rejected. Sky and ground are valid because leaves can form silhouette.
       ivec2 destination = ivec2(gl_FragCoord.xy);
-      if (!all(equal(texelFetch(uBiomeIds, destination, 0), source))) discard;
+      vec4 destinationId = texelFetch(uBiomeIds, destination, 0);
       float destinationDepth = eyeDepth(texelFetch(uDepth, destination, 0).r);
-      if (abs(destinationDepth - sourceDepth) > 0.06 + 0.015 * sourceDepth + 2.0 * vHeight) discard;
-      vec4 profile = uTreeRelief[capturedBiome(source.r)];
+      if (leaf) {
+        if (isTreeCapture(destinationId) && !all(equal(destinationId.xyz, source.xyz))) discard;
+        if (destinationDepth < sourceDepth - 0.08) discard;
+      } else {
+        if (!all(equal(destinationId, source))) discard;
+        if (abs(destinationDepth - sourceDepth) > 0.06 + 0.015 * sourceDepth + 2.0 * vHeight) discard;
+      }
+      vec4 profile = captureReliefProfile(source);
       vec3 macro = normalize(vBaseN);
       vec3 geo = cross(dpdx, dpdy);
       vec3 n = geo * inversesqrt(max(dot(geo, geo), 1e-20));
@@ -554,6 +616,7 @@ const FRAGMENT_GLSL = /* glsl */ `
     if (matchMaterial < 0.999 || vBiome.y - b * (2.0 * vBiome.x - b) > 0.001) discard;
     if (sand == 0 && mask.x < 0.5 && dot(mask, uLayerHeight[biome]) <= 0.002) discard;
     vec3 ground = capturedColor(vUv);
+    vec3 litterColor = vLitter.x < 0.5 ? uLitterRockColor[biome] : uLitterStickColor[biome];
 
     vec3 macroN = normalize(vBaseN);
     vec3 geo = cross(dpdx, dpdy);
@@ -589,6 +652,20 @@ const FRAGMENT_GLSL = /* glsl */ `
       tint = vec3(1.0 + dot(mask.yzw, uStaticContrast[biome] * relief));
     }
     vec3 color = ground * mix(vec3(1.0), tint, visibleRelief);
+    if (vLitter.a > 0.0) {
+      float sun = max(dot(n, uLightDir), 0.0);
+      vec3 litterBase = mix(ground, litterColor * (0.86 + 0.28 * vLitter.y), 0.90);
+      vec3 litterLit = litterBase * (0.78 + 0.34 * sun + 0.30 * lighting);
+      color = mix(color, litterLit, vLitter.a);
+    }
+    if (vMushroom.w > 0.0) {
+      float r = length(vMushroom.xy);
+      float cap = smoothstep(0.10, 0.34, r);
+      vec3 mushroom = mix(uMushroomStemColor[biome], uMushroomCapColor[biome], cap);
+      mushroom *= 0.82 + 0.30 * vMushroom.z;
+      mushroom *= 0.80 + 0.32 * max(dot(n, uLightDir), 0.0) + 0.25 * lighting;
+      color = mix(color, mushroom, smoothstep(0.02, 0.20, vMushroom.w));
+    }
     if (mask.x > 0.5 && vMeadowType.z > 0.90 && vGrassTip > 0.79) {
       float r = length(vBlossom.xy);
       float rim = petalRim(vBlossom.xy, vBlossom.z);
@@ -626,6 +703,7 @@ export class FoliagePass {
   private readonly grids: ({ geometry: THREE.PlaneGeometry; width: number; height: number; cell: number;
     stride: number; cols: number; rows: number } | undefined)[] = [];
   readonly treeReliefTextures = createTreeReliefTextures();
+  private readonly litterTexture = createLitterTexture();
   private readonly copyQuad: THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial>;
   private readonly grid: THREE.Mesh;
   private readonly material: THREE.ShaderMaterial;
@@ -683,8 +761,11 @@ export class FoliagePass {
         uBiomesEnabled: { value: false },
         ...treeReliefUniforms(),
         uTreeWind: rows4(),
+        uBushWind: rows4(),
         uBarkReliefTexture: { value: this.treeReliefTextures.bark },
         uLeafReliefTexture: { value: this.treeReliefTextures.leaf },
+        uLeafReliefTexture2: { value: this.treeReliefTextures.leaf2 },
+        uLeafReliefTexture3: { value: this.treeReliefTextures.leaf3 },
         uFallbackBiome: { value: 0 },
         uDepth: { value: this.fbo.depthTexture },
         uProjection: { value: new THREE.Matrix4() },
@@ -696,6 +777,16 @@ export class FoliagePass {
         uGuardPixels: { value: 2 },
         uGridNdcStep: { value: new THREE.Vector2() },
         uGrassDensity: { value: new Float32Array(BIOMES.length) },
+        uLitterTexture: { value: this.litterTexture },
+        uLitterAmount: { value: BIOMES.map(() => new THREE.Vector4()) },
+        uLitterScale: { value: new Float32Array(BIOMES.length) },
+        uLitterRockColor: { value: BIOMES.map(() => new THREE.Color()) },
+        uLitterStickColor: { value: BIOMES.map(() => new THREE.Color()) },
+        uMushroomAmount: { value: new Float32Array(BIOMES.length) },
+        uMushroomHeight: { value: new Float32Array(BIOMES.length) },
+        uMushroomVariation: { value: new Float32Array(BIOMES.length) },
+        uMushroomCapColor: { value: BIOMES.map(() => new THREE.Color()) },
+        uMushroomStemColor: { value: BIOMES.map(() => new THREE.Color()) },
         uFoliageStiffness: rows4(),
         uPlantContact: rows4(),
         uPlantRebound: rows4(),
@@ -847,6 +938,21 @@ export class FoliagePass {
       u.uDistantWind.value[biome] = get('distantWind', 2);
       const covered = get('grassAmount', 0.85) > 0;
       u.uGrassDensity.value[biome] = get('grassDensity', 24);
+      const litterAmount = get('litterAmount', 0.55), litterRocks = get('litterRocks', 0.55);
+      const litterSticks = get('litterSticks', 0.38);
+      u.uLitterAmount.value[biome].set(litterAmount, litterRocks, litterSticks, 0);
+      u.uLitterScale.value[biome] = get('litterScale', 0.85);
+      u.uLitterRockColor.value[biome].setHex(get('litterRockColor', 0x77746c));
+      u.uLitterStickColor.value[biome].setHex(get('litterStickColor', 0x574330));
+      const mushroomAmount = get('mushroomAmount', 0.30), mushroomHeight = get('mushroomHeight', 0.28);
+      u.uMushroomAmount.value[biome] = mushroomAmount;
+      u.uMushroomHeight.value[biome] = mushroomHeight;
+      u.uMushroomVariation.value[biome] = get('mushroomVariation', 0.30);
+      u.uMushroomCapColor.value[biome].setHex(get('mushroomCapColor', 0x9a5238));
+      u.uMushroomStemColor.value[biome].setHex(get('mushroomStemColor', 0xd8c8a6));
+      meadow ||= mushroomAmount > 0 && mushroomHeight > 0.002;
+      this.hasRelief ||= litterAmount > 0 && litterRocks + litterSticks > 0;
+      this.hasRelief ||= mushroomAmount > 0 && mushroomHeight > 0.002;
       ['grass', ...MEADOW_SPECIES].forEach((prefix, slot) => {
         const amount = get(`${prefix}Amount`, slot === 0 ? 0.85 : 0), height = get(`${prefix}Height`, slot === 0 ? 0.35 : 0);
         u.uPlantAmount.value[biome].setComponent(slot, amount);
@@ -884,12 +990,12 @@ export class FoliagePass {
 
   /** Capture terrain and nearby trees once, then draw the shared SSDM grid. */
   renderToScreen(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.PerspectiveCamera,
-                 windDelta = 0, forest?: Forest, terrain?: Terrain, output: THREE.WebGLRenderTarget | null = null): boolean {
+                 windDelta = 0, forest?: Forest, terrain?: Terrain, output: THREE.WebGLRenderTarget | null = null, scatter?: GroundScatter): boolean {
     const scale = this.settings.get('distantRenderScale', 60) / 100;
     const start = this.settings.get('distantRenderStart', 1000);
     const end = Math.max(start + 200, this.settings.get('distantRenderEnd', 6000));
     const mid = Math.sqrt(start * end);
-    const captureTrees = forest?.hasSsdmCapture ?? false;
+    const captureTrees = scatter?.hasBushCapture ?? false;
     // Keep the terrain-only shader free of tree samples and varyings, e.g.
     // in meadow worlds or when all trees on screen are impostors.
     if (captureTrees !== ('SSDM_TREES' in this.material.defines)) {
@@ -901,7 +1007,11 @@ export class FoliagePass {
       this.material.uniforms.uTreeRelief.value = forest.reliefUniforms.uTreeRelief.value;
       this.material.uniforms.uTreeWind.value = forest.treeWind;
     }
-    const drawGrid = this.grid.visible && (this.updateProfiles() || forest?.hasSsdmRelief);
+    if (scatter) {
+      this.material.uniforms.uBushRelief.value = scatter.reliefUniforms.uBushRelief.value;
+      this.material.uniforms.uBushWind.value = scatter.bushWind;
+    }
+    const drawGrid = this.grid.visible && (this.updateProfiles() || (scatter?.hasBushCapture ?? false));
     const split = !!terrain?.ready && scale < 1 && start < camera.far;
     // In no-fade mode resolve geometry at each layer's own resolution.
     // The budgeted path keeps its cheap color/depth-only distant layers.
@@ -944,7 +1054,7 @@ export class FoliagePass {
           renderer.clear(true, true, false);
           renderer.render(terrain!.group, camera);
           if (capture) {
-            if (meshesReach) forest?.renderCapture(renderer, camera);
+            if (meshesReach) scatter?.renderCapture(renderer, camera);
             this.resolveCapture(renderer, camera, capture, output);
             this.drawRelief(renderer, camera, capture, layer - 1, cell);
           }
@@ -957,7 +1067,7 @@ export class FoliagePass {
       renderer.setClearColor(scene.background instanceof THREE.Color ? scene.background : 0xbcd2e6, 1);
       renderer.clear(true, true, false);
       renderer.render(scene, camera);
-      forest?.renderCapture(renderer, camera);
+      scatter?.renderCapture(renderer, camera);
 
       const near = this.nearResolved ?? this.fbo;
       if (this.nearResolved) {
@@ -998,6 +1108,9 @@ export class FoliagePass {
     this.copyQuad.material.dispose();
     this.treeReliefTextures.bark.dispose();
     this.treeReliefTextures.leaf.dispose();
+    this.treeReliefTextures.leaf2.dispose();
+    this.treeReliefTextures.leaf3.dispose();
+    this.litterTexture.dispose();
     (this.grids[0]?.geometry ?? this.grid.geometry).dispose();
     this.blitQuad.geometry.dispose();
   }

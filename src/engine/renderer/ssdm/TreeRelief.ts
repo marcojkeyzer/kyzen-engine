@@ -3,9 +3,13 @@ import { BIOMES } from '../../settings/Biomes';
 import { TREE_SLOTS } from '../../settings/TreeTypes';
 import { TREE_RELIEF_CELLS, TREE_RELIEF_SLOPE_SCALE, TREE_RELIEF_TEXELS_PER_CELL } from '../three/TreeReliefTextures';
 
+export const TREE_RELIEF_COUNT = BIOMES.length * TREE_SLOTS;
+export const BUSH_RELIEF_BASE = TREE_RELIEF_COUNT;
+
 export function treeReliefUniforms() {
   return {
-    uTreeRelief: { value: Array.from({ length: BIOMES.length * TREE_SLOTS }, () => new Vector4()) },
+    uTreeRelief: { value: Array.from({ length: TREE_RELIEF_COUNT }, () => new Vector4()) },
+    uBushRelief: { value: BIOMES.map(() => new Vector4()) },
   };
 }
 
@@ -42,8 +46,19 @@ export const TREE_CAPTURE_GLSL = /* glsl */ `
 /** Share a world-aligned, mipmapped material between geometric relief and
  * finer per-pixel tint/lighting. Bark compresses Y into long grooves. */
 export const TREE_RELIEF_GLSL = /* glsl */ `
-  uniform vec4 uTreeRelief[${BIOMES.length * TREE_SLOTS}]; // leaf height, bark height, density, shading
-  uniform sampler2D uBarkReliefTexture, uLeafReliefTexture;
+  uniform vec4 uTreeRelief[${TREE_RELIEF_COUNT}]; // leaf height, bark height, density, shading
+  uniform vec4 uBushRelief[${BIOMES.length}]; // leaf height, unused, density, shading
+  uniform sampler2D uBarkReliefTexture, uLeafReliefTexture, uLeafReliefTexture2, uLeafReliefTexture3;
+
+  vec4 captureReliefProfile(vec4 capture){
+    int tag = int(round(capture.r * 255.0));
+    return tag >= ${BUSH_RELIEF_BASE} ? uBushRelief[tag - ${BUSH_RELIEF_BASE}] : uTreeRelief[tag];
+  }
+  int captureReliefBiome(vec4 capture){
+    int tag = int(round(capture.r * 255.0));
+    return tag >= ${BUSH_RELIEF_BASE} ? tag - ${BUSH_RELIEF_BASE} : tag / ${TREE_SLOTS};
+  }
+  bool captureIsBush(vec4 capture){ return int(round(capture.r * 255.0)) >= ${BUSH_RELIEF_BASE}; }
 
   mat3x2 treeReliefProjection(bool leaf){
     // Both projections include Y so a vertical surface never samples an
@@ -57,7 +72,28 @@ export const TREE_RELIEF_GLSL = /* glsl */ `
   vec4 treeReliefSample(vec2 point, float footprint, bool leaf){
     vec2 uv = point / ${TREE_RELIEF_CELLS}.0;
     float mip = log2(max(1.0, footprint * ${TREE_RELIEF_TEXELS_PER_CELL}.0));
-    return leaf ? textureLod(uLeafReliefTexture, uv, mip) : textureLod(uBarkReliefTexture, uv, mip);
+    if (!leaf) return textureLod(uBarkReliefTexture, uv, mip);
+    // Three leaf species stack in the same crown. Different scales and
+    // offsets break the single-stamp look and give every direction its own
+    // leaf silhouette.
+    vec4 a = textureLod(uLeafReliefTexture, uv, mip);
+    vec4 b = textureLod(uLeafReliefTexture2, point / ${TREE_RELIEF_CELLS}.0 * 1.37 + vec2(0.19, 0.41), mip * 1.08);
+    vec4 c = textureLod(uLeafReliefTexture3, point / ${TREE_RELIEF_CELLS}.0 * 1.83 - vec2(0.29, 0.17), mip * 1.16);
+    float wa = a.r + 0.001, wb = b.r + 0.001, wc = c.r + 0.001;
+    return (a * wa + b * wb + c * wc) / (wa + wb + wc);
+  }
+
+  // Height keeps a sharper mip than colour: averaging the leaf field away
+  // shortens extrusions at exactly the distance where the crown needs a
+  // broken silhouette. The three stacked species contribute their own max.
+  float treeReliefHeight(vec2 point, float footprint, bool leaf){
+    vec2 uv = point / ${TREE_RELIEF_CELLS}.0;
+    float mip = min(1.5, log2(max(1.0, footprint * ${TREE_RELIEF_TEXELS_PER_CELL}.0)));
+    if (!leaf) return textureLod(uBarkReliefTexture, uv, mip).r;
+    float a = textureLod(uLeafReliefTexture, uv, mip).r;
+    float b = textureLod(uLeafReliefTexture2, uv * 1.37 + vec2(0.19, 0.41), mip * 1.08).r;
+    float c = textureLod(uLeafReliefTexture3, uv * 1.83 - vec2(0.29, 0.17), mip * 1.16).r;
+    return max(a, max(b, c));
   }
 
   // Switch to wider motifs before individual veins and cracks average to a
@@ -72,7 +108,7 @@ export const TREE_RELIEF_GLSL = /* glsl */ `
   }
 
   vec3 treeReliefSlope(vec4 grain, bool leaf){
-    vec2 slope = (grain.ba * 255.0 - 128.0) * (${TREE_RELIEF_SLOPE_SCALE}.0 / 127.0);
+    vec2 slope = (grain.ba * 255.0 - 128.0) * (${TREE_RELIEF_SLOPE_SCALE} / 127.0);
     return transpose(treeReliefProjection(leaf)) * slope;
   }
 
@@ -81,5 +117,5 @@ export const TREE_RELIEF_GLSL = /* glsl */ `
     return treeReliefProject(vec3(xz.x, relative.y + eyeY, xz.y), leaf) * density;
   }
 
-  float treeReliefWeight(float cells){ return 1.0 - smoothstep(0.45, 1.35, cells); }
+  float treeReliefWeight(float cells){ return 1.0 - smoothstep(1.20, 3.00, cells); }
 `;

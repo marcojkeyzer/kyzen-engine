@@ -25,12 +25,18 @@ export const MEADOW_GLSL = /* glsl */ `
 
   // Height, shape and species are sampled at the undisplaced, captured grass
   // point. Jittered clumps occupy world-space cells, not screen-grid cells.
-  MeadowSample meadowAt(vec2 xz, float grassHeight, vec4 amount, vec4 heights, vec4 variation){
+  // Kind 3 is the mushroom patch; it shares the same grid, contact and wind
+  // path as grass but uses its own amounts, heights and colours.
+  MeadowSample meadowAt(vec2 xz, float grassHeight, vec4 amount, vec4 heights, vec4 variation,
+                        float mushroomAmount, float mushroomHeight, float mushroomVariation){
     MeadowSample best = MeadowSample(-1, grassHeight, 0.0, 0.0, vec2(0.0), vec2(0.0));
-    const vec3 spacing = vec3(0.79, 1.14, 0.95);
-    for (int kind = 0; kind < 3; kind++) {
+    const vec4 spacing = vec4(0.79, 1.14, 0.95, 1.32);
+    for (int kind = 0; kind < 4; kind++) {
       int slot = kind + 1;
-      if (amount[slot] <= 0.0 || heights[slot] <= 0.002) continue;
+      float amt = kind == 3 ? mushroomAmount : amount[slot];
+      float hgt = kind == 3 ? mushroomHeight : heights[slot];
+      float vary = kind == 3 ? mushroomVariation : variation[slot];
+      if (amt <= 0.0 || hgt <= 0.002) continue;
       vec2 cell = floor(xz / spacing[kind]);
       vec2 key = cell + vec2(161.0, 749.0) * float(kind + 1) + uMeadowSeedOffset;
       vec2 jitter = vec2(hash(key + vec2(35.5, 9.1)), hash(key + vec2(12.2, 58.1)));
@@ -41,11 +47,18 @@ export const MEADOW_GLSL = /* glsl */ `
       if (r >= 1.0) continue;
       float patchDensity = mix(0.30, 1.0,
         smoothstep(0.23, 0.73, noise(center * 0.21 + vec2(5.7, 3.1) * float(kind) + uMeadowSeedOffset)));
-      if (hash(key + vec2(39.2, 52.8)) >= amount[slot] * patchDensity) continue;
+      if (hash(key + vec2(39.2, 52.8)) >= amt * patchDensity) continue;
       float seed = hash(key + vec2(2.21, 19.73));
       float tip;
       vec2 lateral;
-      if (kind == 2) {
+      if (kind == 3) {
+        // A narrow stalk and a broad cap in one height field. The cap is
+        // lower than the stem crown so the silhouette reads as a mushroom.
+        float stalk = 1.0 - smoothstep(0.09, 0.16, r);
+        float cap = (1.0 - smoothstep(0.38, 0.58, r)) * smoothstep(0.0, 0.11, r) * 0.72;
+        tip = max(stalk, cap);
+        lateral = vec2(0.0);
+      } else if (kind == 2) {
         // Lift a nearly flat petal cap and squeeze the sloping shoulder
         // inward. This makes a stem-shaped fold in the same SSDM grid.
         float rim = petalRim(p, seed);
@@ -62,7 +75,7 @@ export const MEADOW_GLSL = /* glsl */ `
         tip = crown * mix(0.26, 1.0, smoothstep(0.21, 0.78, reeds));
         lateral = (kind == 1 ? 0.25 : 0.17) * leafAxis * tip * tip;
       }
-      float height = heights[slot] * (1.0 + variation[slot] * (2.0 * seed - 1.0)) * tip;
+      float height = hgt * (1.0 + vary * (2.0 * seed - 1.0)) * tip;
       if (height > best.height) best = MeadowSample(kind, height, tip, seed, p, lateral);
     }
     return best;

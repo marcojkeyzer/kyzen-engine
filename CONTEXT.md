@@ -2,8 +2,8 @@
 
 ## Current task
 
-Review custom biome placement and camera performance at maximum terrain range on
-hardware-accelerated browsers.
+Impostor performance pass: distance-tiered card shading, relaxed normal cutoff,
+camera-independent packing, and a cheaper shadow caster. Validate on hardware next.
 
 ## Status
 
@@ -15,6 +15,10 @@ hardware-accelerated browsers.
 
 ## Recently done
 
+- Tree cards now carry a band tier: far cards skip baked normals/relief and use a
+  one-tap shadow lookup. Normal/relief detail now fades out between 32 and 16 px.
+  Shadow casters sample a coarser atlas mip. Card packing no longer depends on
+  camera height or adaptive render scale.
 - Meadow, Dry Steppe, Wetland, and Highland are seeded regions with neighbor buffers.
   Biomes interleave across warped edges. The camera's dominant biome drives wind for the whole view.
 - Up to eight active biome slots support named additions and removals. Grass tint and
@@ -35,14 +39,16 @@ hardware-accelerated browsers.
 
 ## Next step
 
-1. Fly low across LOD boundaries in a hardware-accelerated browser; review palette
-   and grain near the ground and watch for remaining height pops at transitions.
-2. Profile and classify empty tiles using the material attachment and depth.
-   Skip displacement without pulling active tiles' shared edges out of the screen.
+1. Measure the impostor pass on a hardware GPU with `scripts/profile-impostors.mjs`;
+   compare far/near and shadow-on/off cases before changing thresholds again.
+2. Split cards into per-band draws and add a depth/stencil prepass for overdraw.
+3. Profile and classify empty tiles using the material attachment and depth.
 
 ## Blockers
 
 - Hardware GPU appearance and frame time not measured this session; SwiftShader is slow.
+- The full benchmark times out on the headless hardware path here; use `--software`
+  for validation until a hardware profile run is available.
 
 ## Notes
 

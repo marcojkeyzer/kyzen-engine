@@ -10,6 +10,7 @@ import { ViewWindPass } from '../ViewWindPass';
 import { FrameBudget, GpuFrameTimer } from './FrameBudget';
 import { OpaqueReflectionSource } from './OpaqueReflectionSource';
 import { CloudLayer } from './CloudLayer';
+import type { GroundScatter } from './GroundScatter';
 
 /**
  * Three.js-backed renderer (WebGL2 today; Three supports a WebGPU backend
@@ -52,7 +53,7 @@ export class ThreeRenderer implements Renderer {
   private playerHeight = 1.8;
   private frameFence: WebGLSync | null = null;
 
-  constructor(container: HTMLElement, private readonly settings: Settings, private readonly foliage?: FoliagePass, private readonly forest?: Forest, private readonly terrain?: Terrain) {
+  constructor(container: HTMLElement, private readonly settings: Settings, private readonly foliage?: FoliagePass, private readonly forest?: Forest, private readonly terrain?: Terrain, private readonly scatter?: GroundScatter) {
     this.renderer = new THREE.WebGLRenderer({
       antialias: true,
       powerPreference: 'high-performance',
@@ -164,6 +165,7 @@ export class ThreeRenderer implements Renderer {
     const atmosphereTime = this.foliage?.windElapsed ?? this.elapsed;
     this.forest?.prepare(this.camera, this.viewport.y, this.drawSize.y, atmosphereTime);
     this.forest?.update(this.renderer, this.camera);
+    this.scatter?.update(this.renderer, this.camera, atmosphereTime);
     this.sunlight?.update(this.renderer, this.camera, this.forest);
     const water = this.terrain?.water;
     const reflectWater = water?.needsReflection;
@@ -175,7 +177,7 @@ export class ThreeRenderer implements Renderer {
     if (!this.clouds.enabled) this.clouds.release();
     let split = false;
     if (this.foliage) {
-      split = this.foliage.renderToScreen(this.renderer, this.scene, this.camera, this.windDelta, this.forest, this.terrain, opaque);
+      split = this.foliage.renderToScreen(this.renderer, this.scene, this.camera, this.windDelta, this.forest, this.terrain, opaque, this.scatter);
       if (opaque) this.renderer.setRenderTarget(opaque);
     } else {
       this.viewWind.update(this.renderer, this.camera, this.windDelta);
@@ -184,7 +186,7 @@ export class ThreeRenderer implements Renderer {
     }
     this.windDelta = 0;
     if (split) this.terrain!.setDistanceLayer(1);
-    try { this.forest?.render(this.renderer, this.camera, !!this.foliage); }
+    try { this.forest?.render(this.renderer, this.camera, false); }
     finally { if (split) this.terrain!.setDistanceLayer(0); }
     if (this.player.visible) {
       // Render after SSDM: the player never enters the terrain capture.
@@ -221,6 +223,7 @@ export class ThreeRenderer implements Renderer {
     if (this.foliage) this.foliage.dispose();
     else this.viewWind.dispose();
     this.forest?.dispose();
+    this.scatter?.dispose();
     this.atmosphere.dispose();
     this.sunlight?.dispose();
     this.capsule.geometry.dispose();

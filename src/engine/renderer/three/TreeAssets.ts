@@ -56,40 +56,7 @@ function assemble(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
   return mesh;
 }
 
-function leafSprays(at: THREE.Vector3, radius: number, angle: number, color: number, style: typeof LEAF_STYLES[number], rand: () => number): THREE.BufferGeometry {
-  const vertices: number[] = [];
-  for (let i = 0; i < 7; i++) {
-    const heading = angle + i * 2.39996 + 0.36 * rand();
-    const x = Math.cos(heading), z = Math.sin(heading);
-    const distance = radius * (0.62 + 0.2 * rand()), length = radius * (0.30 + 0.24 * rand());
-    const y = radius * (0.1 - 0.52 * rand());
-    const width = length * (0.18 + 0.11 * rand()) * (style === 'Needles' ? 0.25 : style === 'Fan' ? 1.65 : style === 'Rounded' ? 1.3 : 1);
-    // Sink the blade stem into the crown even for narrow or vertically
-    // compressed clusters.
-    const base = at.clone().add(new THREE.Vector3(x * distance * 0.30, y * 0.10, z * distance * 0.30));
-    const center = style === 'Fan' ? 0.81 : style === 'Rounded' ? 0.61 : 0.54;
-    const mid = base.clone().add(new THREE.Vector3(x * length * center, length * 0.08, z * length * center));
-    const ridge = mid.clone().add(new THREE.Vector3(0, length * 0.12, 0));
-    const tip = base.clone().add(new THREE.Vector3(x * length, -length * 0.21, z * length));
-    const a = mid.clone().add(new THREE.Vector3(-z * width, 0, x * width));
-    const b = mid.clone().add(new THREE.Vector3(z * width, 0, -x * width));
-    // Folded blades instead of a solid sphere edge. Both faces matter when
-    // viewed from the forest floor and in the orthographic card bake.
-    const faces = style === 'Fan' || style === 'Rounded'
-      ? [[base, a, ridge], [ridge, a, tip.clone().add(a.clone().sub(mid).multiplyScalar(0.50))],
-        [base, ridge, b], [ridge, tip.clone().add(b.clone().sub(mid).multiplyScalar(0.50)), b],
-        [ridge, tip.clone().add(a.clone().sub(mid).multiplyScalar(0.50)), tip],
-        [ridge, tip, tip.clone().add(b.clone().sub(mid).multiplyScalar(0.50))]]
-      : [[base, a, ridge], [ridge, a, tip], [base, ridge, b], [ridge, tip, b]];
-    for (const [u, v, w] of faces) {
-      vertices.push(...u.toArray(), ...v.toArray(), ...w.toArray(), ...w.toArray(), ...v.toArray(), ...u.toArray());
-    }
-  }
-  const g = new THREE.BufferGeometry();
-  g.setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3));
-  g.computeVertexNormals();
-  return paint(g, color, 0.23, true);
-}
+
 
 function limb(start: THREE.Vector3, end: THREE.Vector3, base: number, tip: number, sides: number, bark = 0x685542): THREE.BufferGeometry {
   const axis = end.clone().sub(start);
@@ -160,23 +127,46 @@ function addCluster(parts: THREE.BufferGeometry[], at: THREE.Vector3, radius: nu
   if (style === 'Bare') return;
   const shape = style === 'Rounded' ? [0.94, 0.92, 0.90] : style === 'Pointed' ? [0.68, 1, 0.68] :
     style === 'Needles' ? [0.78, 0.64, 0.78] : style === 'Fan' ? [1.02, 0.64, 0.69] : [1, 1, 0.83];
-  const g = style === 'Pointed' ? new THREE.OctahedronGeometry(1) : roundCrown(1);
+  const g = style === 'Pointed' ? new THREE.OctahedronGeometry(1) : roundCrown(0);
   const positions = g.getAttribute('position');
   for (let v = 0; v < positions.count; v++) {
     const x = positions.getX(v), y = positions.getY(v), z = positions.getZ(v);
-    const lobes = 0.89 + 0.12 * Math.sin(9 * x + 7 * z + angle) + 0.12 * Math.cos(7 * y - 5 * z);
+    const lobes = 0.74 + 0.22 * Math.sin(9 * x + 7 * z + angle) + 0.19 * Math.cos(7 * y - 5 * z)
+      + 0.11 * Math.sin(15 * x - 11 * y + 13 * z + angle);
     positions.setXYZ(v, x * lobes, y * lobes, z * lobes);
   }
-  g.scale(radius * shape[0], radius * stretch * (shape[1] + rand() * 0.12), radius * shape[2]).rotateY(angle).translate(at.x, at.y, at.z);
-  parts.push(paint(g, color, 0.21, true), leafSprays(at, radius, angle, color, style, rand));
+  const volume = style === 'Needles' ? 0.94 : 0.86;
+  g.scale(radius * shape[0] * volume, radius * stretch * (shape[1] + rand() * 0.12), radius * shape[2] * volume).rotateY(angle);
+  // Flat facets and a lumpy silhouette are the low-poly cage. The SSDM leaf
+  // texture supplies the leaves, veins and broken edge rather than geometry.
+  g.computeVertexNormals();
+  g.translate(at.x, at.y, at.z);
+  parts.push(paint(g, color, 0.21, true));
 }
 
 function roundCrown(detail: number): THREE.BufferGeometry {
-  const crown = new THREE.IcosahedronGeometry(1, detail);
-  // Smooth normals within each lobe without welding unrelated limbs.
-  const p = crown.getAttribute('position'), n = crown.getAttribute('normal');
-  for (let i = 0; i < p.count; i++) n.setXYZ(i, p.getX(i), p.getY(i), p.getZ(i));
-  return crown;
+  // Non-indexed icosahedra stay faceted after the lobe displacement. This is
+  // the whole crown cage; SSDM carries the leaf detail.
+  return new THREE.IcosahedronGeometry(1, detail);
+}
+
+/** A low, wide cluster of the same leaf clusters used by tree crowns. The
+ * geometry is neutral so the renderer can tint it per biome at runtime. */
+export function buildBushMesh(seed = 5150): THREE.BufferGeometry {
+  const rand = randomSequence(seed);
+  const parts: THREE.BufferGeometry[] = [];
+  for (let i = 0; i < 6; i++) {
+    const angle = i * 2.39996 + rand() * 0.75;
+    const radius = 0.72 + 0.48 * rand();
+    const distance = radius * (0.24 + 0.34 * rand());
+    const at = new THREE.Vector3(Math.cos(angle) * distance, 0.32 + 0.34 * rand(), Math.sin(angle) * distance);
+    addCluster(parts, at, radius, angle, 0xffffff, 'Rounded', 0.86, rand);
+  }
+  const bush = assemble(parts);
+  bush.computeBoundingBox();
+  const box = bush.boundingBox;
+  if (box) bush.translate(0, -box.min.y, 0);
+  return bush;
 }
 
 export function buildTreeCard(): THREE.BufferGeometry {
@@ -187,7 +177,7 @@ export function buildTreeCard(): THREE.BufferGeometry {
  * Four samples per pixel preserve thin silhouettes without stroking branches. */
 export function bakeTreeCard(tree: THREE.BufferGeometry, angle: number, overhead = false,
                              span = TREE_CARD_WIDTH, grove = false) {
-  const width = 128, size = 2 * width;
+  const width = 256, size = 2 * width;
   const position = tree.getAttribute('position'), normals = tree.getAttribute('normal'), colors = tree.getAttribute('color');
   const foliage = tree.getAttribute('aFoliage');
   const index = tree.index!;

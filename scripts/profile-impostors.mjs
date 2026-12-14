@@ -87,7 +87,7 @@ try {
         renderer.render();
         const batch = forest.batches[1], source = batch.mesh;
         source.updateWorldMatrix(true, false);
-        const cases = [], distant = [], half = [], halfFar = [];
+        const cases = [], distant = [], half = [], halfFar = [], far = [];
         const make = (material = source.material, subset = null) => {
           const mesh = source.clone();
           mesh.material = material;
@@ -108,6 +108,7 @@ try {
         };
         for (let i = 0; i < batch.count; i++) {
           const x = batch.trees.array[4 * i] + forest.origin.x, z = batch.trees.array[4 * i + 1] + forest.origin.y;
+          if (batch.fade.array[3 * i + 1] < -0.5) far.push(i);
           if (Math.hypot(x - forest.eye.x, z - forest.eye.z) >= distantFrom) {
             distant.push(i);
             // Use a separate roll; aFade already controls density at band seams.
@@ -134,6 +135,11 @@ try {
         oldBlend.fragmentShader = oldBlend.fragmentShader.replace(blendCondition, 'vCardView < 8.0 && cardFootprint < 0.12')
           .replace('mix(0.50, 0.01, smoothstep(TREE_VIEW_BLEND_START, TREE_VIEW_BLEND_END, cardFootprint))',
             'mix(0.50, 0.04, smoothstep(0.055, 0.12, cardFootprint))');
+        const fastShadow = source.material.clone();
+        fastShadow.uniforms = source.material.uniforms;
+        const shadowBranch = 'vCardFast > 0.5 ? sunVisibilityFast(shadowSample) : sunVisibility(shadowSample)';
+        if (!fastShadow.fragmentShader.includes(shadowBranch)) throw new Error('Card shadow branch changed; update profiling hook');
+        fastShadow.fragmentShader = fastShadow.fragmentShader.replace(shadowBranch, 'sunVisibilityFast(shadowSample)');
         const coverageMaterial = (material) => {
           const diagnostic = material.clone();
           diagnostic.uniforms = material.uniforms;
@@ -186,7 +192,8 @@ try {
         camera.updateMatrixWorld(true);
         forest.visibleCards(camera);
         const timedCases = { clearOnly: null, full: originalDraw, frustumCulled: culled, oldBlend: make(oldBlend),
-          halfDistant: make(source.material, half), nearestView: make(nearest), fixedView: make(locked) };
+          halfDistant: make(source.material, half), nearestView: make(nearest), fixedView: make(locked),
+          fastShadow: make(fastShadow), farTier: make(source.material, far) };
         const samples = Object.fromEntries(Object.keys(timedCases).map(name => [name, []]));
         try {
           for (const mesh of Object.values(timedCases)) { draw(mesh); draw(mesh); }
@@ -201,12 +208,12 @@ try {
           }));
           const farCoverage = countLayers(make(layers, distant));
           results.push({ terrainRange: range, submitted: batch.count, distantSubmitted: distant.length, halfDistantSubmitted: half.length,
-            culledSubmitted, matchingPixels, rotatingCullCpuMs, timings, overlap: { allCutouts: countLayers(make(layers)).cutouts, distantCutouts: farCoverage.cutouts,
+            farSubmitted: far.length, culledSubmitted, matchingPixels, rotatingCullCpuMs, timings, overlap: { allCutouts: countLayers(make(layers)).cutouts, distantCutouts: farCoverage.cutouts,
               halfDistantCutouts: countLayers(make(layers, halfFar)).cutouts, fixedViewCutouts: countLayers(make(fixedLayers)).cutouts,
               distantQuads: farCoverage.quads } });
         } finally {
           for (const mesh of cases) if (mesh.geometry !== source.geometry && mesh.geometry !== culled.geometry) mesh.geometry.dispose();
-          for (const material of [locked, nearest, oldBlend, layers, fixedLayers]) material.dispose();
+          for (const material of [locked, nearest, oldBlend, fastShadow, layers, fixedLayers]) material.dispose();
         }
       }
       return { gpuName, timerQuery: !!timer, width, height, distantFrom, results };

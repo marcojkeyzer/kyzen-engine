@@ -2,6 +2,7 @@ import { Engine } from '../engine/Engine';
 import { FreeCamera } from '../engine/camera/FreeCamera';
 import { FoliagePass } from '../engine/renderer/ssdm/FoliagePass';
 import { Forest } from '../engine/renderer/three/Forest';
+import { GroundScatter } from '../engine/renderer/three/GroundScatter';
 import { createSurfaceGrainTexture } from '../engine/renderer/three/SurfaceGrainTexture';
 import { ThreeRenderer } from '../engine/renderer/three/ThreeRenderer';
 import { Settings, DEFAULT_SETTINGS } from '../engine/settings/Settings';
@@ -28,7 +29,8 @@ const surfaceGrain = createSurfaceGrainTexture();
 const terrain = new Terrain(settings, surfaceGrain);
 const surfaceRelief = new FoliagePass(settings, surfaceGrain);
 const forest = new Forest(settings, terrain, surfaceRelief.treeReliefTextures);
-const renderer = new ThreeRenderer(app, settings, surfaceRelief, forest, terrain);
+const groundScatter = new GroundScatter(settings, terrain, surfaceRelief.treeReliefTextures);
+const renderer = new ThreeRenderer(app, settings, surfaceRelief, forest, terrain, groundScatter);
 renderer.scene.add(terrain.group);
 
 // Free-fly camera drives the renderer's camera.

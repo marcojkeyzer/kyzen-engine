@@ -113,7 +113,8 @@ player/camera pose. Loading it does not replace the biome-default library. The l
 See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the full architectural decisions log.
 After `npm run build`, run `node scripts/profile-impostors.mjs` to compare the isolated
 Jungle Overlook card pass with the current and previous blend cutoffs, half the distant
-submissions, nearest-view selection without blending, and a fixed baked side view. The
+submissions, nearest-view selection without blending, a fixed baked side view, the
+far-card tier, and fast single-tap shadows. The
 benchmark also checks that frustum culling reduces submissions without changing visible
 pixels. Overlap counts ignore scene occlusion; the timings are pass costs, not frame times. Check the reported GPU adapter; `--software` explicitly uses SwiftShader.
 
@@ -179,7 +180,8 @@ handoff scales with each planted tree's height and width, so larger trees keep t
 visible farther out. Each tree switches as a whole at a staggered distance, avoiding
 speckled gaps between mesh and card silhouettes. Cards at least about 48 rendered pixels
 across can blend adjacent baked views; smaller cards still select from the full set of
-angles but only sample the nearest one. Four world-distance impostor bands feed into
+angles but only sample the nearest one. Baked normals and relief fade out between about
+32 and 16 rendered pixels, and far cards use a single-tap shadow lookup. Four world-distance impostor bands feed into
 stand snapshots farther out. **Terrain → Individual tree reach (m)** adjusts how far
 meshes and cards are drawn; lowering it leaves the distant forest in place. Reducing
 render resolution favors cheaper cards without changing planting or the density bands.

@@ -66,6 +66,13 @@ export const SUN_SHADOW_GLSL = /* glsl */ `
   }
   float sunVisibility(vec3 world){ return sunVisibility(world, 1.0); }
 
+  // Distant cards only need the broad shadow shape. One tap per cascade
+  // avoids the four-tap PCF footprint on every far-card fragment.
+  float sunVisibilityFast(vec3 world){
+    if (uShadowStrength <= 0.0) return 1.0;
+    return mix(1.0, sunOcclusion(world, false, 1.0), min(1.0, uShadowStrength));
+  }
+
   float sunAmbient(float visibility){
     // Above 100%, keep direct sunlight at zero but lower the sky fill in
     // shadow as well. Never subtract radiance or dim fully lit surfaces.
