@@ -67,6 +67,7 @@ export class Settings {
       this.parkedTrees = this.parseParkedTrees(parsed?.parkedTrees);
       const saved = this.parseSnapshot(parsed);
       if (saved) for (const [key, value] of Object.entries(saved)) this.setSilent(key, value);
+      this.migrateTreeLeafRelief();
     } catch {
       /* ignore corrupt/unavailable storage */
     }
@@ -75,6 +76,32 @@ export class Settings {
   get biomes(): readonly BiomeSlot[] { return this.roster; }
   get treeLabels(): readonly (readonly string[])[] { return this.labels; }
   get unassignedTrees(): readonly ParkedTree[] { return this.parkedTrees; }
+
+  /** The first bush-parity leaf pass used the old 2 m canopy relief and a
+   * 16 texel/cell density. Persisted profiles from that build would still
+   * show the disconnected extrusion style, so migrate only those exact legacy
+   * values once; deliberate custom values are left alone. */
+  private migrateTreeLeafRelief(): void {
+    const key = 'kyzen.treeRelief.bushParity.v1';
+    try {
+      if (localStorage.getItem(key)) return;
+      const legacy: Record<string, [number, number]> = {
+        LeafRelief: [2, 0.78], ReliefDensity: [16, 11], ReliefShading: [1.55, 1.25],
+      };
+      const migrate = (values: Record<string, number>) => {
+        for (const [name, value] of Object.entries(values)) {
+          const field = name.slice(name.lastIndexOf('.') + 1);
+          const replace = legacy[field];
+          if (replace && value === replace[0]) values[name] = replace[1];
+        }
+      };
+      const snap = this.snapshot();
+      migrate(snap);
+      for (const [name, value] of Object.entries(snap)) this.setSilent(name, value);
+      for (const tree of this.parkedTrees) migrate(tree.values as Record<string, number>);
+      localStorage.setItem(key, '1');
+    } catch { /* storage may be unavailable */ }
+  }
 
   private parseParkedTrees(raw: unknown): ParkedTree[] {
     if (!Array.isArray(raw)) return [];
@@ -535,7 +562,7 @@ const baseSettings = (): SettingDef[] => [
   { key: 'cloudSteps', tab: 'Clouds', label: 'Volume steps', min: 8, max: 30, step: 1, value: 16 },
   { key: 'alpineRock', tab: 'Terrain', label: 'Force bare rock at high altitude', min: 0, max: 1, step: 1, toggle: true, value: 0 },
   { key: 'forestEnabled', tab: 'Terrain', label: 'Forest', min: 0, max: 1, step: 1, toggle: true, value: 0 },
-  { key: 'forestDetailDistance', tab: 'Terrain', label: 'Individual tree reach (m)', min: 800, max: 3500, step: 50, value: 1800 },
+  { key: 'forestDetailDistance', tab: 'Terrain', label: 'Individual/mesh tree reach (m)', min: 400, max: 6000, step: 50, value: 1800 },
   { key: 'forestDensity', tab: 'Trees', label: 'Forest density', min: 0, max: 1, step: 0.01, value: 0.88 },
   ...Array.from({ length: TREE_SLOTS }, (_, slot) => {
     const defaults = treeDefaults(slot < STARTER_TREE_COUNT ? slot : 0);
@@ -663,6 +690,7 @@ const baseSettings = (): SettingDef[] => [
   { key: 'gridCell', tab: 'View', label: 'Screen grid (px)', min: 1, max: 8, step: 1, value: 1 },
   { key: 'renderScale', tab: 'View', label: 'Render resolution (%)', min: 50, max: 100, step: 5, value: 100 },
   { key: 'autoRenderScale', tab: 'View', label: 'Adaptive render resolution', min: 0, max: 1, step: 1, toggle: true, value: 1 },
+  { key: 'treeDepthPrepass', tab: 'View', label: 'Tree card depth prepass', min: 0, max: 1, step: 1, toggle: true, value: 0 },
   { key: 'ssdmRange', tab: 'View', label: 'SSDM range (m; 0 = no fade)', min: 0, max: 3000, step: 25, value: 700 },
   { key: 'globalDistantRelief', tab: 'View', label: 'Global SSDM height boost', min: 0, max: 200, step: 0.05,
     sliderStops: [4, 20], value: 1 },

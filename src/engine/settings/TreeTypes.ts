@@ -30,7 +30,7 @@ export function treeDefaults(starter = 0): Record<TreeField, number> {
     HeightScale: type.height, CrownScale: type.width, Branches: type.branches, Bend: type.bend, Leaves: type.leaves,
     Thickness: 1, Seed: 7385 + starter * 41, BranchStart: type.start, CrownTaper: type.taper, BranchRise: type.rise,
     FoliageSize: type.fullness, FoliageStretch: type.stretch, FoliageColor: type.foliage, BarkColor: type.bark,
-    LeafRelief: 2.00, BarkRelief: 0.07, ReliefDensity: 16, ReliefShading: 1.55 };
+    LeafRelief: 0.78, BarkRelief: 0.07, ReliefDensity: 11, ReliefShading: 1.25 };
 }
 
 export interface TreeShape {

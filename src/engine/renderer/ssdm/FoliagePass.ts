@@ -575,8 +575,12 @@ const FRAGMENT_GLSL = /* glsl */ `
       vec4 difference = vTreeKeySq - source * (2.0 * vTreeKey - source);
       bool keyMismatch = leaf ? any(greaterThan(abs(keyDelta), vec3(0.001)))
         : any(greaterThan(difference, vec4(0.000003)));
+      // Extruded leaves and the captured canopy move toward/away from the
+      // camera by up to the relief height. Keep the source-depth validation
+      // generous enough that these connected leaf triangles are not mistaken
+      // for a different surface (which shows up as transparent crown holes).
       if (!isTreeCapture(source) || keyMismatch ||
-          abs(sourceDepth - vEyeDepth) > 0.075 * sourceDepth + 0.03) discard;
+          (!leaf && abs(sourceDepth - vEyeDepth) > 0.075 * sourceDepth + 0.03 + 0.55 * vHeight)) discard;
       // A displaced triangle must still land on the same visible tree. For a
       // leaf, any same-root part (leaf or bark) is valid; different trees are
       // rejected. Sky and ground are valid because leaves can form silhouette.
@@ -584,8 +588,10 @@ const FRAGMENT_GLSL = /* glsl */ `
       vec4 destinationId = texelFetch(uBiomeIds, destination, 0);
       float destinationDepth = eyeDepth(texelFetch(uDepth, destination, 0).r);
       if (leaf) {
+        // A leaf can legitimately protrude toward the camera and form the
+        // canopy silhouette. Do not depth-reject it against its own captured
+        // crown; only reject a different tree that is actually in front.
         if (isTreeCapture(destinationId) && !all(equal(destinationId.xyz, source.xyz))) discard;
-        if (destinationDepth < sourceDepth - 0.08) discard;
       } else {
         if (!all(equal(destinationId, source))) discard;
         if (abs(destinationDepth - sourceDepth) > 0.06 + 0.015 * sourceDepth + 2.0 * vHeight) discard;
@@ -995,7 +1001,7 @@ export class FoliagePass {
     const start = this.settings.get('distantRenderStart', 1000);
     const end = Math.max(start + 200, this.settings.get('distantRenderEnd', 6000));
     const mid = Math.sqrt(start * end);
-    const captureTrees = scatter?.hasBushCapture ?? false;
+    const captureTrees = (scatter?.hasBushCapture ?? false) || (forest?.hasSsdmCapture ?? false);
     // Keep the terrain-only shader free of tree samples and varyings, e.g.
     // in meadow worlds or when all trees on screen are impostors.
     if (captureTrees !== ('SSDM_TREES' in this.material.defines)) {
@@ -1054,7 +1060,7 @@ export class FoliagePass {
           renderer.clear(true, true, false);
           renderer.render(terrain!.group, camera);
           if (capture) {
-            if (meshesReach) scatter?.renderCapture(renderer, camera);
+            if (meshesReach) { scatter?.renderCapture(renderer, camera); forest?.renderCapture(renderer, camera); }
             this.resolveCapture(renderer, camera, capture, output);
             this.drawRelief(renderer, camera, capture, layer - 1, cell);
           }
@@ -1068,6 +1074,7 @@ export class FoliagePass {
       renderer.clear(true, true, false);
       renderer.render(scene, camera);
       scatter?.renderCapture(renderer, camera);
+      forest?.renderCapture(renderer, camera);
 
       const near = this.nearResolved ?? this.fbo;
       if (this.nearResolved) {

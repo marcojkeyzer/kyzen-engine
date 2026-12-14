@@ -96,6 +96,18 @@ export const TREE_RELIEF_GLSL = /* glsl */ `
     return max(a, max(b, c));
   }
 
+  // Two-layer sampler for screen-space tree shading. Geometry relief keeps
+  // the full three-layer stack for silhouette; leaf tint only needs enough
+  // variation to avoid a repeating stamp and is a much hotter path.
+  vec4 treeReliefMaterialLite(vec2 point, float footprint, bool leaf){
+    vec2 uv = point / ${TREE_RELIEF_CELLS}.0;
+    float mip = log2(max(1.0, footprint * ${TREE_RELIEF_TEXELS_PER_CELL}.0));
+    if (!leaf) return textureLod(uBarkReliefTexture, uv, mip);
+    vec4 a = textureLod(uLeafReliefTexture, uv, mip);
+    vec4 b = textureLod(uLeafReliefTexture2, uv * 1.37 + vec2(0.19, 0.41), mip * 1.08);
+    return mix(a, b, 0.34);
+  }
+
   // Switch to wider motifs before individual veins and cracks average to a
   // flat color. The positions of both bands are fixed in the rest surface.
   vec4 treeReliefMaterial(vec2 point, float footprint, bool leaf){
