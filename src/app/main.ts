@@ -14,7 +14,6 @@ import './style.css';
 
 const app = document.getElementById('app');
 if (!app) throw new Error('#app not found');
-
 let cameraController: FreeCamera | undefined;
 let settingsPanel: SettingsPanel | undefined;
 const syncPlayer = () => {
@@ -24,7 +23,7 @@ const syncPlayer = () => {
     height: settings.get('collisionHeight'), fov: settings.get('cameraFov'), thirdPerson: settings.get('thirdPerson') > 0,
   });
 };
-const settings: Settings = new Settings(DEFAULT_SETTINGS(), syncPlayer);
+const settings = new Settings(DEFAULT_SETTINGS(), syncPlayer);
 const surfaceGrain = createSurfaceGrainTexture();
 const terrain = new Terrain(settings, surfaceGrain);
 const surfaceRelief = new FoliagePass(settings, surfaceGrain);
@@ -32,113 +31,86 @@ const forest = new Forest(settings, terrain, surfaceRelief.treeReliefTextures);
 const groundScatter = new GroundScatter(settings, terrain, surfaceRelief.treeReliefTextures);
 const renderer = new ThreeRenderer(app, settings, surfaceRelief, forest, terrain, groundScatter);
 renderer.scene.add(terrain.group);
-
-// Free-fly camera drives the renderer's camera.
 const cam = cameraController = new FreeCamera(renderer.camera, renderer.domElement,
   (x, z, radius) => renderer.sampleGround(terrain, x, z, radius),
-  (speed) => { settings.set('flySpeed', speed); settingsPanel?.refreshSetting('flySpeed'); },
-  (enabled) => { settings.set('thirdPerson', Number(enabled)); settingsPanel?.refreshSetting('thirdPerson'); });
+  speed => { settings.set('flySpeed', speed); settingsPanel?.refreshSetting('flySpeed'); },
+  enabled => { settings.set('thirdPerson', Number(enabled)); settingsPanel?.refreshSetting('thirdPerson'); },
+  (x, z, radius) => terrain.sampleGroundNow(x, z, radius));
 if (settings.get('flySpeed') !== cam.getPose().speed) settings.set('flySpeed', cam.getPose().speed);
 syncPlayer();
-
-// Tweakable settings UI (D5) — reads the same store terrain/shader use.
-const sceneActions = createBuiltInSceneActions(settings, cam);
-const panel = settingsPanel = new SettingsPanel(settings, sceneActions, createSceneLibrary(settings, cam));
+cam.startKinematics();
+const updatePlayer = () => renderer.updatePlayer(cam.playerPosition, cam.eyeHeight, cam.capsuleRadius, cam.capsuleHeight,
+  cam.isThirdPerson(), settings.get('playerDebug') > 0, cam.isGrounded());
+renderer.sampleLatestInput = () => {
+  const input = cam.sampleKinematics();
+  updatePlayer();
+  return input;
+};
+// Keep the interface in the browser's compositor, not the scaled world framebuffer.
+const scenes = createSceneLibrary(settings, cam);
+const sceneLibrary = { ...scenes, load(name: string) {
+  if (!scenes.load(name)) return false;
+  renderer.presentation.invalidate();
+  return true;
+} };
+const sceneActions = createBuiltInSceneActions(settings, cam).map(scene => ({ ...scene, apply() {
+  scene.apply();
+  renderer.presentation.invalidate();
+} }));
+const panel = settingsPanel = new SettingsPanel(settings, sceneActions, sceneLibrary);
 app.appendChild(panel.el);
 
-// Top-left toolbar: reset camera + fullscreen toggle.
+const events = new AbortController();
 const toolbar = document.createElement('div');
 toolbar.className = 'kyzen-toolbar';
-
-const resetBtn = document.createElement('button');
-resetBtn.className = 'kyzen-btn';
-resetBtn.textContent = '⟲ Reset camera';
-resetBtn.addEventListener('click', () => cam.reset());
-toolbar.appendChild(resetBtn);
-
-const fsBtn = document.createElement('button');
-fsBtn.className = 'kyzen-btn';
-fsBtn.textContent = '⛶ Fullscreen';
-const syncFSText = () => {
-  fsBtn.textContent = document.fullscreenElement ? '⛶ Exit fullscreen' : '⛶ Fullscreen';
+const button = (label: string, run: () => void) => {
+  const control = document.createElement('button');
+  control.type = 'button';
+  control.className = 'kyzen-btn';
+  control.textContent = label;
+  control.addEventListener('click', run);
+  toolbar.appendChild(control);
+  return control;
 };
-fsBtn.addEventListener('click', async () => {
-  if (document.fullscreenElement) {
-    await document.exitFullscreen().catch(() => {});
-  } else {
-    await document.documentElement.requestFullscreen().catch(() => {});
-  }
-  syncFSText();
+button('⟲ Reset camera', () => { cam.reset(); renderer.presentation.invalidate(); });
+const fsBtn = button('⛶ Fullscreen', () => {
+  const operation = document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+  void operation.catch(() => {});
 });
-document.addEventListener('fullscreenchange', syncFSText);
-toolbar.appendChild(fsBtn);
-
-const modeBtn = document.createElement('button');
-modeBtn.className = 'kyzen-btn';
-modeBtn.title = 'Toggle fly / walk mode (F)';
-const updateMode = () => {
-  const label = cam.isWalking() ? 'Walk [F]' : 'Fly [F]';
-  if (modeBtn.textContent !== label) modeBtn.textContent = label;
-};
-modeBtn.addEventListener('click', () => { cam.toggleFlyMode(); updateMode(); });
-updateMode();
-toolbar.appendChild(modeBtn);
-
+document.addEventListener('fullscreenchange', () => {
+  fsBtn.textContent = document.fullscreenElement ? '⛶ Exit fullscreen' : '⛶ Fullscreen';
+}, { signal: events.signal });
+const modeBtn = button('Fly [F]', () => cam.toggleFlyMode());
 app.appendChild(toolbar);
 
-// Block browser hotkeys (Ctrl+S/D/W…) while the game runs.
-initShortcutGuard();
-
-// Keep the canvas sized to its container.
-const resize = () => {
-  const rect = app.getBoundingClientRect();
-  renderer.resize(rect.width, rect.height);
-};
-window.addEventListener('resize', resize);
-
-let fpsAccum = 0;
-let fpsFrames = 0;
-let lastFpsUpdate = performance.now();
-
-const engine = new Engine(
-  renderer,
-  {},
-  (delta, elapsed) => {
-    surfaceRelief.setTime(elapsed);
-    renderer.updateAtmosphere(delta, elapsed);
-    cam.update(delta);
-    surfaceRelief.setWalker(cam.isGrounded() ? cam.playerPosition : null, elapsed);
-    renderer.updatePlayer(cam.playerPosition, cam.eyeHeight, cam.capsuleRadius, cam.capsuleHeight, cam.isThirdPerson(),
-      settings.get('playerDebug') > 0, cam.isGrounded());
-    updateMode();
-    terrain.update(renderer.camera);
-
-    // Update FPS + speed readouts ~4x/sec.
-    fpsAccum += delta;
-    fpsFrames++;
-    const now = performance.now();
-    if (now - lastFpsUpdate >= 250) {
-      panel.setFps(fpsAccum > 0 ? fpsFrames / fpsAccum : 0);
-      panel.setSpeed(cam.getSpeed());
-      fpsAccum = 0;
-      fpsFrames = 0;
-      lastFpsUpdate = now;
-    }
-  },
-  () => settings.get('fpsUncapped') === 1 && !(settings.get('smoothNavigation') && cam.isNavigating()),
-);
+const stopGuard = initShortcutGuard();
+const resize = () => { const rect = app.getBoundingClientRect(); renderer.resize(rect.width, rect.height); };
+window.addEventListener('resize', resize, { signal: events.signal });
+let lastStatsUpdate = -Infinity;
+const engine = new Engine(renderer, {}, (delta, elapsed) => {
+  surfaceRelief.setTime(elapsed);
+  renderer.updateAtmosphere(delta, elapsed);
+  cam.sampleKinematics();
+  surfaceRelief.setWalker(cam.isGrounded() ? cam.playerPosition : null, elapsed);
+  updatePlayer();
+  const modeLabel = cam.isWalking() ? 'Walk [F]' : 'Fly [F]';
+  if (modeBtn.textContent !== modeLabel) modeBtn.textContent = modeLabel;
+  const now = performance.now();
+  if (now - lastStatsUpdate >= 250) {
+    lastStatsUpdate = now;
+    const t = renderer.presentation.telemetry;
+    panel.setFps(t.fps);
+    panel.setSpeed(cam.getSpeed());
+    panel.setPresentationStats(`${t.gpuTiming ? 'GPU' : 'CPU submit'}: base ${t.baseMs.toFixed(1)} ms · warp ${t.warpMs.toFixed(1)} ms · input age ${t.inputAgeMs.toFixed(1)} ms`);
+  }
+}); // Presentation is always display-paced: no uncapped heavy submissions between rAFs.
 engine.start();
 
-// Debug/playtest hook.
-(window as unknown as { __kyzen: unknown }).__kyzen = { engine, renderer, terrain, cam, forest };
-
-// Basic cleanup for HMR-friendly dev.
+(window as unknown as { __kyzen: unknown }).__kyzen = { engine, renderer, terrain, cam, forest, settings, sceneLibrary };
 if (import.meta.hot) {
   import.meta.hot.dispose(() => {
-    engine.stop();
-    terrain.dispose();
-    surfaceGrain.dispose();
-    renderer.dispose();
-    window.removeEventListener('resize', resize);
+    engine.stop(); cam.dispose(); events.abort(); stopGuard();
+    panel.el.remove(); toolbar.remove();
+    terrain.dispose(); surfaceGrain.dispose(); renderer.dispose();
   });
 }

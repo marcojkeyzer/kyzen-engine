@@ -6,7 +6,7 @@ import { sunlightUniforms, SUN_SHADOW_GLSL } from '../renderer/SunlightGLSL';
 import { setSurfaceDetailPhase, SURFACE_DETAIL_GLSL } from '../renderer/SurfaceDetail';
 import { SURFACE_GRAIN_GLSL } from '../renderer/three/SurfaceGrainTexture';
 import { TREE_CARD_LAYERS, TREE_CARD_VIEWS, TREE_CARD_WIDTH } from '../renderer/three/TreeAssets';
-import { DEFAULT_FOG_DENSITY, MAX_TERRAIN_RANGE, type Settings } from '../settings/Settings';
+import { DEFAULT_FOG_DENSITY, DEFAULT_HORIZON_HAZE, MAX_TERRAIN_RANGE, type Settings } from '../settings/Settings';
 import { BIOMES, biomeSettingKey } from '../settings/Biomes';
 import { BIOME_GLSL, biomeUniforms, updateBiomeUniforms } from './BiomeField';
 import { MOUNTAIN_FIELD_GLSL } from './MountainField';
@@ -1041,7 +1041,7 @@ export class Terrain {
     });
     u.uSsdmRange.value = terrainReliefRange(s);
     u.uFogDensity.value = s.get('fogDensity', DEFAULT_FOG_DENSITY);
-    u.uHorizonHaze.value = s.get('horizonHaze', 100) / 100;
+    u.uHorizonHaze.value = s.get('horizonHaze', DEFAULT_HORIZON_HAZE) / 100;
     u.uFogRange.value = terrainFogRange(this.range, this.horizonEnabled, this.horizonKm);
 
     // Sun direction is a live setting (azimuth/elevation in degrees).
@@ -1100,7 +1100,7 @@ export class Terrain {
         uBiomeGrassTint: { value: BIOMES.map(() => new THREE.Color()) },
         uBiomeGrass: { value: BIOMES.map(() => new THREE.Vector3(0.85, 24, 1.1)) },
         uFogDensity: { value: DEFAULT_FOG_DENSITY },
-        uHorizonHaze: { value: 1 },
+        uHorizonHaze: { value: DEFAULT_HORIZON_HAZE / 100 },
         uFogRange: { value: TERRAIN_RADIUS },
         uGrassColor: { value: new THREE.Color(0x758657) },
         uGrassColor2: { value: new THREE.Color(0x44583c) },
@@ -1298,7 +1298,12 @@ export class Terrain {
   sampleGround(renderer: THREE.WebGLRenderer, camera: THREE.Camera, x: number, z: number, radius: number): Promise<number | null> {
     this.update(camera);
     this.probe ??= new GroundProbe(TERRAIN_FIELD_GLSL, this.material.uniforms);
-    return this.probe.sample(renderer, camera, x, z, radius);
+    return this.probe.sample(renderer, camera, x, z, radius, this.settings.revision);
+  }
+
+  /** Exact cached one-meter heightfield triangles; no GL commands or readback. */
+  sampleGroundNow(x: number, z: number, radius: number): number | null {
+    return this.probe?.sampleNow(x, z, radius, this.settings.revision) ?? null;
   }
 
   dispose(): void {

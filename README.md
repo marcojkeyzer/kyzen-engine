@@ -4,6 +4,20 @@ A cross-compatible 3D game engine. The goal: **one codebase, runs everywhere** �
 desktop, mobile, and console browsers — while leaving the door open to native/WASM
 performance when needed.
 
+## Low-latency presentation
+
+The default renderer now alternates heavy SSDM frames with half-motion-vector generated
+frames and applies a camera-relative 6-DoF reprojection grid before presenting.
+**Kyzen → View → Presentation** offers base, warp-only, and 2×–32× frame-gen modes,
+prediction strength, overscan, draw-ahead, and timing readouts. Navigation/cached
+heightfield collision run on an independent 240 Hz fixed-step accumulator.
+
+See [PRESENTATION.md](PRESENTATION.md) for controls, resource flow, validation commands,
+and important timing/visibility limitations. In particular, this is forward prediction,
+not future-frame interpolation; exact animated-deformation motion is not yet tracked.
+The browser-composited settings panel stays sharp regardless of render scale. Built-in
+scenes and **Manage named scene presets** are available in the Kyzen panel.
+
 ## Architecture philosophy
 
 The core is **renderer-agnostic**. Engine systems (loop, clock, scene, future ECS/physics)
@@ -44,7 +58,7 @@ Up to eight biomes can be active; **Remove biome** takes a profile out of the wo
 changing a previously saved custom scene.
 
 Each biome tab has collapsible **Grass**, **Fescue**, **Tall Grass**, **Wildflowers**,
-**Trees**, **Snow**, **Stone**, **Dirt**, **Wind**, and **Particles** sections. Plants share the SSDM grid,
+**Trees**, **Snow**, **Stone**, **Dirt**, and **Particles** sections. Plants share the SSDM grid,
 but each type's density, height, variation, and stiffness are editable per biome. Open **Grass → Grass
 tint** or **Particles → Color** for the live-preview colour wheel, brightness, RGB, and hex controls.
 Apply keeps the colour; Cancel restores the previous one. Particles also
@@ -52,9 +66,10 @@ have local density, size, opacity, and swirl speed. **View → Airborne particle
 their overall amount; the local density can go up to 60, allowing up to 102,000 candidates.
 Off-screen particles skip biome and motion calculations.
 
-The dominant biome at the camera supplies the wind for all visible foliage and airborne
-particles. Their other properties still follow their local biome. Snow, stone, and dirt
-stay still. **View → Global SSDM height boost** changes the distant relief height without
+The top-level **Wind** tab controls wind across biomes, including foliage, clouds, and
+airborne particle drift. An existing scene's unprefixed wind settings carry over;
+old biome-specific wind overrides are ignored. Plant stiffness and particle appearance
+still follow their local biome. Snow, stone, and dirt stay still. **View → Global SSDM height boost** changes the distant relief height without
 changing lighting. **View → SSDM range** fades the effect out before 700 m by default and
 skips displacement work farther away. Mipmapped material shading takes over at distance,
 so tufts, snow drifts, stone fractures, and soil grain stay textured without displacement.
@@ -86,9 +101,10 @@ geometric SSDM when **SSDM range = 0**.
 **Terrain → Terrain & forest horizon (km)** extends the horizon out to 96 km without
 increasing nearby geometry density. Long views switch to a stitched outer ring with
 1,024 m vertex spacing, so the farthest terrain uses 1/16 as many tiles per square kilometre.
-Reduce **View → Horizon haze (%)** to reveal distant ridges without changing the haze
-in the first kilometre.
-**Farthest render scale (%)** is the minimum resolution for terrain and trees. The renderer
+**View → Horizon haze (%)** defaults to 20%; lower it to reveal distant ridges without
+changing the haze in the first kilometre.
+**Farthest render scale (%)** defaults to 100% for a sharp horizon. Lower it to reduce
+the resolution of distant terrain and trees. The renderer
 crossfades from full resolution through an intermediate resolution, beginning at
 **Downscaling starts at (m)** and reaching the minimum at **Farthest scale reached at (m)**.
 Set the scale to 100% to disable both reduced-resolution passes.
@@ -153,8 +169,8 @@ not a fluid simulation. Collision follows the carved bed; there is no swimming p
 
 The **Clouds** tab controls the volumetric layer's coverage, density, height, thickness,
 blob size, and march steps. Clouds render at half width and height and are clipped by
-scene depth. They drift with the fallback biome's wind speed and direction; **Wind
-influence** scales that motion without changing the biome wind. Set it to 0 to hold
+scene depth. They drift with global wind speed and direction; **Wind influence**
+scales that motion without changing the wind elsewhere. Set it to 0 to hold
 the clouds still.
 
 ## Forest and tree profiles
@@ -209,7 +225,7 @@ Resolved impostors use the same material shading with a baked bark/leaf mask. Ge
 relief stays within the captured tree silhouette instead of growing loose fragments.
 Nearby trees share the grass capture and displacement grid,
 so this adds no separate fullscreen pass. Fine detail fades as it becomes too small to
-resolve; distant impostors retain the baked silhouettes. The biome’s **Wind** settings
+resolve; distant impostors retain the baked silhouettes. The global **Wind** settings
 sway both mesh trees and impostors while keeping their roots fixed. Trunk collisions and separate
 jungle understory meshes are not implemented.
 

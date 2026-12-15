@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import type { Settings } from '../../settings/Settings';
-import { BIOMES, biomeSettingKey } from '../../settings/Biomes';
+import { BIOMES } from '../../settings/Biomes';
 import { CANOPY_START_DISTANCE, elevationKey, type Terrain } from '../../world/Terrain';
 import { FOREST_FIELD_GLSL, GROVE_CARD_START, GROVE_CARD_END, GROVE_VARIANTS, groveNoise as groves, TREE_HEIGHT_GROVE, TREE_HEIGHT_RANDOM, TREE_MIN_HEIGHT, TREE_SITE_SPACING, TREE_WIDTH_BASE, TREE_WIDTH_GROVE, TREE_WIDTH_RANDOM, treeRandom as random, treeSiteProbability } from '../../world/ForestField';
 import { HAZE_GLSL, SKY_GLSL } from '../AtmosphereGLSL';
@@ -65,8 +65,8 @@ const VERTEX = /* glsl */ `
   attribute vec3 aFade; // stable handoff roll, mesh candidate, ground-cache texel index
   uniform vec3 uLightDir, uTreeLodEye;
   uniform float uTreeLodScale, uTreeWindTime;
-  uniform vec4 uTreeWind[${BIOMES.length}]; // direction, gust, reciprocal wavelength
-  uniform vec2 uTreeWindMotion[${BIOMES.length}]; // flexibility-adjusted strength, gust phase speed
+  uniform vec4 uTreeWind; // direction, gust, reciprocal wavelength
+  uniform vec2 uTreeWindMotion; // flexibility-adjusted strength, gust phase speed
   uniform vec2 uTreeMeshExtent[${BIOMES.length * TREE_SLOTS}]; // height and diameter in mesh units
   varying vec3 vRay;
   varying vec3 vTint;
@@ -148,9 +148,9 @@ const VERTEX = /* glsl */ `
     float bendHeight = clamp(position.y, 0.0, 1.2);
     vec2 sway = vec2(0.0);
     float swayAmount = 0.0;
-    vec2 motion = uTreeWindMotion[biome];
+    vec2 motion = uTreeWindMotion;
     if (motion.x > 0.0) {
-      vec4 wind = uTreeWind[biome];
+      vec4 wind = uTreeWind;
       float phase = dot(rootWorld.xz, wind.xy) * wind.w - uTreeWindTime * motion.y;
       // One travelling gust per root. The shared mesh/card shear keeps the
       // root planted and avoids doing leaf wind simulations at distance.
@@ -210,7 +210,7 @@ const VERTEX = /* glsl */ `
       local.xz += meshOffset;
     #else
       float meshBend = swayAmount * bendHeight * bendHeight;
-      vec2 meshOffset = uTreeWind[biome].xy * meshBend;
+      vec2 meshOffset = uTreeWind.xy * meshBend;
       local.xz += meshOffset;
       #ifdef FOREST_CAPTURE
         vCaptureBend = meshBend;
@@ -457,7 +457,8 @@ const FAR_VERTEX = /* glsl */ `
   uniform vec3 uLightDir;
   uniform float uTreeWindTime;
   uniform vec4 uTreeSize[${BIOMES.length * TREE_SLOTS}];
-  uniform vec4 uTreeWind[${BIOMES.length}];
+  uniform vec4 uTreeWind;
+  uniform vec2 uTreeWindMotion;
   varying vec3 vRay;
   varying vec3 vTint;
   varying vec2 vCardUv;
@@ -507,9 +508,9 @@ const FAR_VERTEX = /* glsl */ `
     }
     // One shared, low-frequency sway. Far cards deliberately skip per-tree
     // normal/shear reconstruction; the motion is below a few pixels there.
-    vec4 wind = uTreeWind[biome];
-    float phase = dot(rootWorld.xz, wind.xy) * wind.w - uTreeWindTime * 0.78;
-    local.xz += wind.xy * (treeHeight * 0.018 * sin(phase));
+    vec4 wind = uTreeWind;
+    float phase = dot(rootWorld.xz, wind.xy) * wind.w - uTreeWindTime * uTreeWindMotion.y;
+    local.xz += wind.xy * (treeHeight * uTreeWindMotion.x * 0.38 * sin(phase));
     vCardAsset = int(size.z);
     vCardUv = uv;
     vCardLayerRoll = fract(aFade.x * 163.79 + 0.37);
@@ -714,8 +715,8 @@ export class Forest {
       uLeafReliefTexture2: { value: textures.leaf2 }, uLeafReliefTexture3: { value: textures.leaf3 },
       uElevationRings: { value: terrain.elevationRings }, uForestGround: { value: null },
       uTreeLodEye: { value: this.eye }, uTreeLodScale: { value: 1 / MESH_REFERENCE_SIZE },
-      uTreeWindTime: { value: 0 }, uTreeWind: { value: BIOMES.map(() => new THREE.Vector4()) },
-      uTreeWindMotion: { value: BIOMES.map(() => new THREE.Vector2()) },
+      uTreeWindTime: { value: 0 }, uTreeWind: { value: new THREE.Vector4() },
+      uTreeWindMotion: { value: new THREE.Vector2() },
       uTreeMeshExtent: { value: Array.from({ length: BIOMES.length * TREE_SLOTS }, () => new THREE.Vector2(1, 1)) } };
     this.depthCard = new THREE.Mesh(this.depthBase, new THREE.ShaderMaterial({
       vertexShader: VERTEX, fragmentShader: DEPTH_FRAGMENT, uniforms: this.uniforms, glslVersion: THREE.GLSL3,
@@ -788,21 +789,19 @@ export class Forest {
     this.uniforms.uTreeWindTime.value = time;
     if (this.windRevision === this.settings.revision) return;
     this.windRevision = this.settings.revision;
-    for (let biome = 0; biome < BIOMES.length; biome++) {
-      const get = (key: string, fallback: number) => this.settings.get(biomeSettingKey(biome, key), fallback);
-      const angle = THREE.MathUtils.degToRad(get('windDirection', 65));
-      const speed = get('windSpeed', 0), spatialRate = 2 * Math.PI / get('windGustScale', 23);
-      const strength = 0.11 * (speed / (speed + 14)) / Math.sqrt(get('windStiffness', 1));
-      this.uniforms.uTreeWind.value[biome].set(Math.sin(angle), Math.cos(angle), get('windGust', 0.75), spatialRate);
-      this.uniforms.uTreeWindMotion.value[biome].set(strength, spatialRate * speed * 0.78);
-    }
+    const s = this.settings;
+    const angle = THREE.MathUtils.degToRad(s.get('windDirection', 65));
+    const speed = s.get('windSpeed'), spatialRate = 2 * Math.PI / s.get('windGustScale', 23);
+    const strength = 0.11 * (speed / (speed + 14)) / Math.sqrt(s.get('windStiffness', 1));
+    this.uniforms.uTreeWind.value.set(Math.sin(angle), Math.cos(angle), s.get('windGust', 0.75), spatialRate);
+    this.uniforms.uTreeWindMotion.value.set(strength, spatialRate * speed * 0.78);
   }
 
   meshesReach(depth: number): boolean { return depth < this.meshDepthBound; }
 
   get hasSsdmCapture(): boolean { return this.wasEnabled && this.terrain.ready && (this.batches?.[0].count ?? 0) > 0; }
   get hasSsdmRelief(): boolean { return this.hasSsdmCapture && this.reliefActive; }
-  get treeWind(): THREE.Vector4[] { return this.uniforms.uTreeWind.value; }
+  get treeWind(): THREE.Vector4 { return this.uniforms.uTreeWind.value; }
 
   private syncAssets(): void {
     if (this.appearanceRevision === this.settings.revision) return;

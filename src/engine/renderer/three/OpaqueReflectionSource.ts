@@ -38,11 +38,11 @@ export class OpaqueReflectionSource {
     });
   }
 
-  present(renderer: THREE.WebGLRenderer, camera: THREE.Camera, target: THREE.WebGLRenderTarget): void {
+  present(renderer: THREE.WebGLRenderer, camera: THREE.Camera, target: THREE.WebGLRenderTarget, output: THREE.WebGLRenderTarget | null = null): void {
     const u = this.material.uniforms;
     u.uOpaqueColor.value = target.texture;
     u.uOpaqueDepth.value = target.depthTexture;
-    renderer.setRenderTarget(null);
+    renderer.setRenderTarget(output);
     const autoClear = renderer.autoClear;
     renderer.autoClear = false;
     try { renderer.render(this.triangle, camera); }

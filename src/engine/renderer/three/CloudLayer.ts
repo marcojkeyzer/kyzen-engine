@@ -1,5 +1,4 @@
 import * as THREE from 'three';
-import { biomeSettingKey } from '../../settings/Biomes';
 import type { Settings } from '../../settings/Settings';
 import { CLOUD_GLSL } from '../CloudGLSL';
 import { SKY_GLSL } from '../AtmosphereGLSL';
@@ -94,18 +93,15 @@ export class CloudLayer {
       this.sceneUniforms.uLightDir.value.set(Math.cos(el) * Math.sin(az), Math.sin(el), Math.cos(el) * Math.cos(az));
     }
     if (!this.enabled || delta <= 0) return;
-    // Prevailing wind comes from the fallback biome rather than changing
-    // abruptly as the camera crosses a biome boundary. Integrate phase so
-    // editing speed or direction never teleports the cloud field.
-    const wind = (key: string) => s.get(biomeSettingKey(s.fallbackBiome, key));
-    const angle = THREE.MathUtils.degToRad(wind('windDirection'));
-    const travel = delta * wind('windSpeed') * s.get('cloudWindInfluence') / (100 * this.uniforms.uCloudShape.value.z);
+    // Integrate global wind so editing speed or direction never teleports the cloud field.
+    const angle = THREE.MathUtils.degToRad(s.get('windDirection'));
+    const travel = delta * s.get('windSpeed') * s.get('cloudWindInfluence') / (100 * this.uniforms.uCloudShape.value.z);
     const phase = this.uniforms.uCloudTravel.value;
     const wrap = (n: number) => n - 8192 * Math.round(n / 8192);
     phase.set(wrap(phase.x + Math.sin(angle) * travel), wrap(phase.y + Math.cos(angle) * travel));
   }
 
-  render(renderer: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera, scene: THREE.WebGLRenderTarget): void {
+  render(renderer: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera, scene: THREE.WebGLRenderTarget, output: THREE.WebGLRenderTarget | null = null): void {
     if (!this.enabled) return;
     const width = Math.ceil(scene.width / 2), height = Math.ceil(scene.height / 2);
     if (this.target?.width !== width || this.target.height !== height) {
@@ -120,12 +116,12 @@ export class CloudLayer {
       renderer.setRenderTarget(this.target);
       this.triangle.material = this.volume;
       renderer.render(this.triangle, camera);
-      renderer.setRenderTarget(null);
+      renderer.setRenderTarget(output);
       this.triangle.material = this.composite;
       this.sceneUniforms.uCloudVolume.value = this.target.texture;
       renderer.render(this.triangle, camera);
     } finally {
-      renderer.setRenderTarget(null);
+      renderer.setRenderTarget(output);
       renderer.autoClear = autoClear;
     }
   }

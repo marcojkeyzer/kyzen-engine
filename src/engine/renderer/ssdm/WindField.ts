@@ -1,12 +1,10 @@
-import { BIOMES } from '../../settings/Biomes';
-
 /** Coherent, advected grass wind. Analytic and stateless: no per-blade meshes
  * or simulation meshes. Compiled only into the SSDM displacement stage. */
 export const WIND_GLSL = /* glsl */ `
   uniform float uWindTime;
-  uniform vec2 uWindDirection[${BIOMES.length}];
-  uniform vec4 uWind[${BIOMES.length}];         // speed, gust amount, gust length, turbulence
-  uniform vec3 uWindResponse[${BIOMES.length}]; // shelter/shear, biome stiffness multiplier, flutter
+  uniform vec2 uWindDirection;
+  uniform vec4 uWind;         // speed, gust amount, gust length, turbulence
+  uniform vec3 uWindResponse; // shelter/shear, global stiffness multiplier, flutter
 
   vec2 curlEddy(vec2 p){
     vec2 i = floor(p), f = fract(p);
@@ -18,10 +16,10 @@ export const WIND_GLSL = /* glsl */ `
   }
 
   vec3 grassWind(vec2 xz, vec3 normal, vec3 lift, float height, float tip, float fiber,
-                 float stiffness, float farWind, int biome, out float sheen){
-    vec2 windDir = uWindDirection[biome];
-    vec4 wind = uWind[biome];
-    vec3 response = uWindResponse[biome];
+                 float stiffness, float farWind, out float sheen){
+    vec2 windDir = uWindDirection;
+    vec4 wind = uWind;
+    vec3 response = uWindResponse;
     vec2 crosswind = vec2(-windDir.y, windDir.x);
     // Stretch gust fronts across the field and advect them at wind speed.
     vec2 air = vec2(dot(xz, windDir) - uWindTime*wind.x*0.78,

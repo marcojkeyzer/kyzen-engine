@@ -51,10 +51,11 @@ export const HAZE_GLSL = /* glsl */ `
     float travel = max(length(ray) - 25.0, 0.0);
     float fogTravel = min(travel, 1000.0) + uHorizonHaze * max(travel - 1000.0, 0.0);
     float opticalDepth = density * fogTravel * (0.52 + 0.72 * lowAir);
-    // Feather the edge of the square LOD grid only as much as the chosen
-    // haze allows. Very clear air leaves the edge visible at short ranges.
-    float edge = smoothstep(0.74, 0.99, max(abs(ray.x), abs(ray.z)) / uFogRange);
-    float edgeFade = edge * smoothstep(0.0, 0.00045, density);
+    // Clearer air narrows the edge feather too, so it doesn't wash out
+    // distant ridges before the outermost terrain tiles end.
+    float featherStart = mix(0.94, 0.74, uHorizonHaze);
+    float edge = smoothstep(featherStart, 0.99, max(abs(ray.x), abs(ray.z)) / uFogRange);
+    float edgeFade = edge * smoothstep(0.0, 0.00045, density) * uHorizonHaze;
     return exp(-opticalDepth) * (1.0 - edgeFade);
   }
 

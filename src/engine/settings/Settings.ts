@@ -6,6 +6,7 @@
  * binds controls to entries; anything else can also read/set them programmatically.
  */
 
+import { PRESENTATION_MODES } from '../renderer/PresentationModes';
 import { BIOMES, BIOME_CLIMATE_COUNT, BIOME_TABS, biomeSettingKey, cleanBiomeLabel, defaultBiomeRoster, parseBiomeRoster, type BiomeSlot } from './Biomes';
 import { cleanTreeLabel, defaultTreeLabels, parseTreeLabels, LEAF_STYLES, STARTER_TREE_COUNT, TREE_RULE_FIELDS, TREE_SLOTS, treeDefaults, treeRuleKey, type TreeField, type TreeShape } from './TreeTypes';
 
@@ -18,7 +19,7 @@ export interface TreeProfile extends ParkedTree {
   parked?: ParkedTree;
 }
 
-export const SETTING_TABS = ['Terrain', 'Water', 'Clouds', ...BIOME_TABS, 'Player', 'View'] as const;
+export const SETTING_TABS = ['Terrain', 'Water', 'Clouds', 'Wind', ...BIOME_TABS, 'Player', 'View'] as const;
 export type SettingTab = typeof SETTING_TABS[number];
 
 export interface SettingDef {
@@ -404,7 +405,7 @@ export class Settings {
       // Older scenes shared these controls across biomes. Keep their old
       // appearance only where the scene hasn't saved an explicit local value.
       for (const { key, tab, biome } of this.defs) {
-        if (!biome || values[key] !== undefined || !['Snow', 'Stone', 'Dirt', 'Wind'].some((name) => name === tab)) continue;
+        if (!biome || values[key] !== undefined || !['Snow', 'Stone', 'Dirt'].some((name) => name === tab)) continue;
         const shared = values[key.slice(key.indexOf('.') + 1)];
         if (shared !== undefined) values[key] = shared;
       }
@@ -493,6 +494,7 @@ export class Settings {
 export const MAX_FLY_SPEED = 100_000;
 export const MAX_TERRAIN_RANGE = 4;
 export const DEFAULT_FOG_DENSITY = 0.0006;
+export const DEFAULT_HORIZON_HAZE = 20;
 export const DEFAULT_AIRBORNE_PARTICLES = 0.85;
 export const MAX_AIRBORNE_PARTICLES = 10;
 export const MAX_BIOME_PARTICLE_DENSITY = 60;
@@ -663,11 +665,12 @@ const baseSettings = (): SettingDef[] => [
   { key: 'windGustScale', tab: 'Wind', label: 'Gust length (m)', min: 2, max: 90, step: 1, value: 23 },
   { key: 'windTurbulence', tab: 'Wind', label: 'Turbulence', min: 0, max: 1, step: 0.05, value: 0.55 },
   { key: 'windShear', tab: 'Wind', label: 'Near-ground shelter', min: 0, max: 1, step: 0.05, value: 0.65 },
-  { key: 'windStiffness', tab: 'Wind', label: 'Biome stiffness multiplier', min: 0.25, max: 3, step: 0.05, value: 1 },
+  { key: 'windStiffness', tab: 'Wind', label: 'Global stiffness multiplier', min: 0.25, max: 3, step: 0.05, value: 1 },
   { key: 'distantWind', tab: 'Wind', label: 'Distant wind emphasis', min: 0, max: 5, step: 0.05, value: 2 },
   { key: 'windFlutter', tab: 'Wind', label: 'Blade flutter', min: 0, max: 1, step: 0.05, value: 0.45 },
   { key: 'fogDensity', tab: 'View', label: 'Atmospheric haze', min: 0, max: 0.02, step: 0.000001,
     sliderStops: [0.0002, 0.002], value: DEFAULT_FOG_DENSITY },
+  { key: 'horizonHaze', tab: 'View', label: 'Horizon haze (%)', min: 0, max: 100, step: 1, value: DEFAULT_HORIZON_HAZE },
   { key: 'globalFogColor', tab: 'View', label: 'Ocean / airborne fog color', min: 0, max: 0xffffff, step: 1, color: true, value: 0xbcd2e6 },
   { key: 'fogColor', tab: 'Fog', label: 'Distance fog color', min: 0, max: 0xffffff, step: 1, color: true, value: 0xbcd2e6 },
   { key: 'fogStrength', tab: 'Fog', label: 'Distance fog strength (multiplier)', min: 0, max: 2, step: 0.01, value: 1 },
@@ -681,8 +684,16 @@ const baseSettings = (): SettingDef[] => [
   { key: 'cameraFov', tab: 'Player', label: 'Camera FOV (°)', min: 25, max: 125, step: 1, value: 60 },
   { key: 'thirdPerson', tab: 'Player', label: 'Third person (T)', min: 0, max: 1, step: 1, toggle: true, value: 0 },
   { key: 'playerDebug', tab: 'Player', label: 'Debug capsule', min: 0, max: 1, step: 1, toggle: true, value: 0 },
+  { key: 'presentationMode', tab: 'View', label: 'Mode', min: 0, max: PRESENTATION_MODES.length - 1, step: 1, value: 2,
+    choices: PRESENTATION_MODES.map(cadence => cadence === 0 ? 'Base unwarped' : cadence === 1 ? 'Warp only' : `${cadence}× frame gen + warp`) },
+  { key: 'frameGenPrediction', tab: 'View', label: 'Frame gen prediction (%)', min: 0, max: 100, step: 1, value: 100 },
+  { key: 'presentationOverscan', tab: 'View', label: 'Warp overscan (%)', min: 0, max: 25, step: 1, value: 20 },
+  { key: 'presentationDrawAhead', tab: 'View', label: 'Draw-ahead (ms)', min: 0, max: 30, step: 1, value: 0 },
   { key: 'gridCell', tab: 'View', label: 'Screen grid (px)', min: 1, max: 8, step: 1, value: 1 },
   { key: 'renderScale', tab: 'View', label: 'Render resolution (%)', min: 50, max: 100, step: 5, value: 100 },
+  { key: 'distantRenderScale', tab: 'View', label: 'Farthest render scale (%)', min: 40, max: 100, step: 5, value: 100 },
+  { key: 'distantRenderStart', tab: 'View', label: 'Downscaling starts at (m)', min: 200, max: 6000, step: 100, value: 1000 },
+  { key: 'distantRenderEnd', tab: 'View', label: 'Farthest scale reached at (m)', min: 400, max: 16000, step: 100, value: 6000 },
   { key: 'ssdmRange', tab: 'View', label: 'SSDM range (m; 0 = no fade)', min: 0, max: 3000, step: 25, value: 700 },
   { key: 'globalDistantRelief', tab: 'View', label: 'Global SSDM height boost', min: 0, max: 200, step: 0.05,
     sliderStops: [4, 20], value: 1 },

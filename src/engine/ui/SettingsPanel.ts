@@ -25,6 +25,7 @@ const MINUS_ICON =
 const TYPE_CONTROLS = new Set(Array.from({ length: TREE_SLOTS }, (_, slot) => TREE_RULE_FIELDS.map((field) => treeRuleKey(slot, field))).flat());
 const SUN_CONTROLS = new Set(['sunAzimuth', 'sunElevation', 'sunShadows', 'sunShadowQuality', 'sunShadowStrength',
   'sunShadowRange', 'sunShadowTrees', 'sunShadowTerrain', 'sunShafts']);
+const PRESENTATION_CONTROLS = new Set(['presentationMode', 'frameGenPrediction', 'presentationOverscan', 'presentationDrawAhead']);
 const SHADOW_CONTROLS = new Set(['sunShadows', 'sunShadowQuality', 'sunShadowStrength', 'sunShadowRange',
   'sunShadowTrees', 'sunShadowTerrain']);
 const PLUS_ICON =
@@ -42,6 +43,7 @@ export class SettingsPanel {
   private readonly toggle: HTMLButtonElement;
   private readonly fpsValue: HTMLSpanElement;
   private readonly speedValue: HTMLSpanElement;
+  private readonly presentationStats = document.createElement('div');
   private readonly syncControls = new Map<string, () => void>();
   private readonly tabRoot = document.createElement('div');
   private activeTabId = 'terrain';
@@ -105,6 +107,7 @@ export class SettingsPanel {
     if (library) this.body.appendChild(this.buildSceneLibrary(library));
     this.tabRoot.className = 'kyzen-tab-root';
     this.body.append(this.tabRoot);
+    this.presentationStats.className = 'kyzen-hint';
     this.buildTabs();
     this.el.appendChild(this.body);
   }
@@ -118,6 +121,8 @@ export class SettingsPanel {
   setSpeed(speed: number): void {
     this.speedValue.textContent = speed.toFixed(0);
   }
+
+  setPresentationStats(text: string): void { this.presentationStats.textContent = text; }
 
   refreshSetting(key: string): void { this.syncControls.get(key)?.(); }
 
@@ -280,6 +285,7 @@ export class SettingsPanel {
       { id: 'terrain', name: 'Terrain', biome: -1 },
       { id: 'water', name: 'Water', biome: -1 },
       { id: 'clouds', name: 'Clouds', biome: -1 },
+      { id: 'wind', name: 'Wind', biome: -1 },
       { id: 'trees', name: 'Trees', biome: -1 },
       ...this.settings.biomes.flatMap(({ active, label }, biome) => active ? [{ id: `biome-${BIOMES[biome].id}`, name: label, biome }] : []),
       { id: 'player', name: 'Player', biome: -1 },
@@ -306,12 +312,25 @@ export class SettingsPanel {
         if (id === 'clouds') {
           const note = document.createElement('p');
           note.className = 'kyzen-biome-description';
-          note.textContent = `Clouds drift with the prevailing wind from ${this.settings.biomes[this.settings.fallbackBiome].label}.`;
+          note.textContent = 'Cloud drift follows the global Wind tab. Wind influence scales that motion.';
           panel.append(note);
         }
-        if (name === 'View') panel.appendChild(this.buildSunControls());
+        if (id === 'view') {
+          const presentation = document.createElement('fieldset');
+          presentation.className = 'kyzen-presentation';
+          const legend = document.createElement('legend');
+          legend.textContent = 'Presentation';
+          presentation.append(legend);
+          for (const def of this.settings.defs) {
+            if (PRESENTATION_CONTROLS.has(def.key)) presentation.append(this.buildControl(def));
+          }
+          presentation.append(this.presentationStats);
+          panel.append(presentation, this.buildSunControls());
+        }
         for (const def of this.settings.defs) {
-          if (def.tab === name && def.biome === undefined && !SUN_CONTROLS.has(def.key)) panel.appendChild(this.buildControl(def));
+          if (def.tab === name && def.biome === undefined && !SUN_CONTROLS.has(def.key) && !PRESENTATION_CONTROLS.has(def.key)) {
+            panel.append(this.buildControl(def));
+          }
         }
       }
       list.appendChild(tab);

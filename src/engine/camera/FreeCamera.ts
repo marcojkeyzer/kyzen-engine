@@ -45,6 +45,37 @@ export class FreeCamera {
   private readonly startSpeed: number;
   private static readonly STORAGE_KEY = 'kyzen.engine.camera.v1';
 
+  /** Last consumed input event, not the time rendering happened to sample it. */
+  lastInputTime = performance.now();
+  private readonly events = new AbortController();
+  private kinematicTimer: ReturnType<typeof setInterval> | null = null;
+  private kinematicTime = performance.now();
+  private accumulator = 0;
+
+  /** Independent fixed 240 Hz simulation, with a bounded catch-up after stalls. */
+  startKinematics(): void {
+    if (this.kinematicTimer !== null) return;
+    this.kinematicTime = performance.now();
+    this.kinematicTimer = setInterval(() => this.sampleKinematics(), 1000 / 240);
+  }
+
+  sampleKinematics(now = performance.now()): number {
+    if (document.hidden) { this.accumulator = 0; this.kinematicTime = now; return this.lastInputTime; }
+    this.accumulator += Math.min(.1, Math.max(0, (now - this.kinematicTime) / 1000));
+    this.kinematicTime = now;
+    const step = 1 / 240;
+    while (this.accumulator >= step) { this.update(step); this.accumulator -= step; }
+    this.applyOrientation();
+    return this.lastInputTime;
+  }
+
+  dispose(): void {
+    if (this.kinematicTimer !== null) clearInterval(this.kinematicTimer);
+    this.kinematicTimer = null;
+    this.events.abort();
+    this.walkEpoch++;
+  }
+
   private yaw = 0;
   private pitch = -0.46;
   private lastX = 0;
@@ -55,6 +86,7 @@ export class FreeCamera {
   private speed = 16;
   private walking = false;
   private grounded = false;
+  private cachedGroundInitialized = false;
   private walkPending = false;
   private walkEpoch = 0;
   private probeDelay = 0;
@@ -81,6 +113,7 @@ export class FreeCamera {
     private readonly groundHeight?: (x: number, z: number, radius: number) => Promise<number | null>,
     private readonly onFlySpeedChange?: (speed: number) => void,
     private readonly onThirdPersonChange?: (enabled: boolean) => void,
+    private readonly groundHeightNow?: (x: number, z: number, radius: number) => number | null,
   ) {
     camera.rotation.order = 'YXZ';
     this.startPos = camera.position.clone();
@@ -183,6 +216,7 @@ export class FreeCamera {
   private setWalking(walking: boolean): void {
     this.walking = walking && !!this.groundHeight;
     this.grounded = false;
+    this.cachedGroundInitialized = false;
     this.walkPending = false;
     this.probeDelay = 0;
     this.movingOnGround = false;
@@ -270,6 +304,7 @@ export class FreeCamera {
                      (this.keys.has('ControlLeft') || this.keys.has('ControlRight') ? 1 : 0);
 
     if (this.walking) {
+      if (this.groundHeightNow) { this.updateWalkCached(delta, forward, strafe); return; }
       this.updateWalk(delta, forward, strafe);
       return;
     }
@@ -287,6 +322,49 @@ export class FreeCamera {
       this.applyOrientation();
       this.saveWhileMoving();
     }
+  }
+
+  /** Collision runs synchronously against a CPU cache of terrain vertices. GPU
+   * refreshes happen ahead of the capsule, never in the fixed-step critical path. */
+  private updateWalkCached(dt: number, forward: number, strafe: number): void {
+    const pos = this.playerPosition;
+    const speed = this.walkSpeed(), length = Math.max(1, Math.hypot(forward, strafe));
+    const cos = Math.cos(this.yaw), sin = Math.sin(this.yaw);
+    const dx = (cos * strafe - sin * forward) / length * speed * dt;
+    const dz = -(cos * forward + sin * strafe) / length * speed * dt;
+    this.probeDelay -= dt;
+    if (this.probeDelay <= 0 && !this.walkPending) {
+      this.probeDelay = .025;
+      this.walkPending = true;
+      const epoch = this.walkEpoch;
+      void this.groundHeight?.(pos.x, pos.z, this.radius).catch(() => null).finally(() => {
+        if (epoch === this.walkEpoch) this.walkPending = false;
+      });
+    }
+    const floor = this.groundHeightNow!(pos.x, pos.z, this.radius);
+    if (floor === null) return; // Never extrapolate through an uncached ledge.
+    if (!this.cachedGroundInitialized) {
+      this.cachedGroundInitialized = true;
+      pos.y = floor + this.eyeHeight;
+      this.grounded = true;
+    }
+    let nextFloor = this.groundHeightNow!(pos.x + dx, pos.z + dz, this.radius);
+    const feet = pos.y - this.eyeHeight;
+    const stepUp = this.grounded && this.jumpVelocity === 0;
+    if (nextFloor !== null && nextFloor <= feet + (stepUp ? .45 : .05)) {
+      pos.x += dx; pos.z += dz;
+      if (stepUp && nextFloor > feet) pos.y = nextFloor + this.eyeHeight;
+    } else { nextFloor = floor; }
+    this.jumpVelocity -= FreeCamera.gravity * dt;
+    pos.y += this.jumpVelocity * dt;
+    this.floorHeight = this.floorTarget = nextFloor;
+    if (pos.y - this.eyeHeight <= nextFloor) {
+      pos.y = nextFloor + this.eyeHeight;
+      this.jumpVelocity = 0; this.grounded = true;
+    } else this.grounded = false;
+    this.jumpOffset = 0;
+    this.applyOrientation();
+    if (dx || dz || !this.grounded) this.saveWhileMoving();
   }
 
   private updateWalk(delta: number, forward: number, strafe: number): void {
@@ -379,8 +457,10 @@ export class FreeCamera {
   private bind(): void {
     this.dom.style.cursor = this.dragging ? 'grabbing' : 'grab';
 
-    const onDown = (e: MouseEvent) => {
+    const onDown = (e: PointerEvent) => {
       if (e.button !== 0 && e.button !== 2) return;
+      this.lastInputTime = performance.now();
+      this.dom.setPointerCapture(e.pointerId);
       if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
       this.dragging = true;
       this.lastX = e.clientX;
@@ -388,15 +468,18 @@ export class FreeCamera {
       this.dom.style.cursor = 'grabbing';
       e.preventDefault();
     };
-    const onMove = (e: MouseEvent) => {
+    const onMove = (e: PointerEvent) => {
       if (!this.dragging) return;
-      const dx = e.clientX - this.lastX;
-      const dy = e.clientY - this.lastY;
-      this.lastX = e.clientX;
-      this.lastY = e.clientY;
-      this.yaw -= dx * 0.003;
-      this.pitch -= dy * 0.003;
-      this.pitch = Math.max(-1.35, Math.min(1.35, this.pitch));
+      const coalesced = e.getCoalescedEvents?.() ?? [];
+      for (const sample of coalesced.length ? coalesced : [e]) {
+        const dx = sample.clientX - this.lastX;
+        const dy = sample.clientY - this.lastY;
+        this.lastX = sample.clientX;
+        this.lastY = sample.clientY;
+        this.yaw -= dx * 0.003;
+        this.pitch = Math.max(-1.35, Math.min(1.35, this.pitch - dy * 0.003));
+        this.lastInputTime = sample.timeStamp;
+      }
       this.applyOrientation();
       this.saveWhileMoving();
     };
@@ -407,6 +490,7 @@ export class FreeCamera {
       if (e.button === 2) e.preventDefault();
     };
     const onKeyDown = (e: KeyboardEvent) => {
+      this.lastInputTime = performance.now();
       // Don't hijack keyboard activation of presets or slider adjustment.
       if (e.target instanceof HTMLElement && (
         e.target.closest('dialog') ||
@@ -434,6 +518,7 @@ export class FreeCamera {
       if (['Space', 'ArrowUp', 'ArrowDown'].includes(e.code)) e.preventDefault();
     };
     const onKeyUp = (e: KeyboardEvent) => {
+      this.lastInputTime = performance.now();
       if (this.keys.delete(e.code) && MOVE_KEYS.has(e.code)) this.save();
     };
     const onBlur = () => {
@@ -448,13 +533,20 @@ export class FreeCamera {
       if (this.assignFlySpeed(next, true)) this.save();
     };
 
-    this.dom.addEventListener('mousedown', onDown);
-    window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
-    this.dom.addEventListener('contextmenu', (e) => e.preventDefault());
-    this.dom.addEventListener('wheel', onWheel, { passive: false });
-    window.addEventListener('keydown', onKeyDown);
-    window.addEventListener('keyup', onKeyUp);
-    window.addEventListener('blur', onBlur);
+    const { signal } = this.events;
+    this.dom.style.touchAction = 'none';
+    this.dom.addEventListener('pointerdown', onDown as EventListener, { signal });
+    window.addEventListener('pointermove', onMove, { signal });
+    window.addEventListener('pointerup', onUp, { signal });
+    window.addEventListener('pointercancel', onBlur, { signal });
+    this.dom.addEventListener('contextmenu', (e) => e.preventDefault(), { signal });
+    this.dom.addEventListener('wheel', onWheel, { passive: false, signal });
+    window.addEventListener('keydown', onKeyDown, { signal });
+    window.addEventListener('keyup', onKeyUp, { signal });
+    window.addEventListener('blur', onBlur, { signal });
+    document.addEventListener('visibilitychange', () => {
+      this.kinematicTime = performance.now(); this.accumulator = 0;
+      if (document.hidden) onBlur();
+    }, { signal });
   }
 }

@@ -635,7 +635,7 @@ export async function checkSsdm(page) {
       // Look down on a flat outer ring and sample just inside its edge. The
       // old forced horizon fade painted this pixel sky blue even at zero fog.
       const beforeHaze = settings.snapshot();
-      settings.apply({ terrainRange: 0.25, terrainAmplitude: 0, mountainHeight: 0, snowCoverage: 0 });
+      settings.apply({ terrainRange: 0.25, terrainAmplitude: 0, mountainHeight: 0, snowCoverage: 0, horizonHaze: 100 });
       survey.position.y = 700;
       survey.fov = 150;
       survey.updateProjectionMatrix();
@@ -721,23 +721,22 @@ export async function checkSsdm(page) {
       }
       // Check local profile sampling with two captures that differ only in biome ID.
       settings.apply({ biomesEnabled: 1, 'wetland.grassHeight': 1, 'wetland.fescueAmount': 0,
-        'wetland.tallGrassAmount': 0, 'wetland.wildflowerAmount': 0, 'wetland.windSpeed': 0, globalDistantRelief: 0 });
+        'wetland.tallGrassAmount': 0, 'wetland.wildflowerAmount': 0, windSpeed: 0, globalDistantRelief: 0 });
       render(0, ridgeScene, ridgeCamera);
       const meadowOnly = pixels();
       ridge.material.uniforms.uFixtureBiome.value = 2;
       render(0, ridgeScene, ridgeCamera);
       const wetlandCalm = pixels();
       const localProfileChange = changed(meadowOnly, wetlandCalm);
-      // The fixture is Wetland, but the eye is still in the starting Meadow.
+      // Old per-biome wind keys are ignored; the global setting bends the Wetland surface.
       settings.set('wetland.windSpeed', 13);
       render(0, ridgeScene, ridgeCamera);
-      const surfaceWindChange = changed(wetlandCalm, pixels());
+      const legacyWindChange = changed(wetlandCalm, pixels());
       settings.set('windSpeed', 13);
       render(0, ridgeScene, ridgeCamera);
-      const viewWindChange = changed(wetlandCalm, pixels());
+      const globalWindChange = changed(wetlandCalm, pixels());
 
-      // Particle drift is integrated in the same GPU lookup, not reset when
-      // the camera switches profiles. Read the two packed texels for a test.
+      // Particle travel remains continuous across camera moves and changes in global wind.
       const windPass = foliage.viewWind;
       const windCamera = ridgeCamera.clone();
       const readWind = (seconds) => {
@@ -745,24 +744,21 @@ export async function checkSsdm(page) {
         const packed = new Uint8Array(8);
         renderer.readRenderTargetPixels(windPass.targets[windPass.current], 0, 0, 2, 1, packed);
         const meters = (i) => (packed[i] * 65536 + packed[i + 1] * 256 + packed[i + 2]) / 262144;
-        return { biome: packed[3], x: meters(0), z: meters(4) };
+        return { x: meters(0), z: meters(4) };
       };
       settings.apply({ windSpeed: 10, windDirection: 90 });
       const originWind = readWind(0);
-      const meadowDrift = readWind(1);
-      let crossed = meadowDrift;
-      for (let i = 0; i < 25 && crossed.biome === 0; i++) {
-        windCamera.position.set(550 + (i % 5) * 360, 8, 550 + Math.floor(i / 5) * 360);
-        crossed = readWind(0);
-      }
-      const otherBiome = ['meadow', 'steppe', 'wetland', 'highland'][crossed.biome];
-      if (crossed.biome > 0 && otherBiome) settings.apply({
-        [`${otherBiome}.windSpeed`]: 15, [`${otherBiome}.windDirection`]: 0,
-      });
-      const crossedDrift = readWind(1);
+      const eastDrift = readWind(1);
+      windCamera.position.set(3000, 8, 3000);
+      const moved = readWind(0);
+      const continuedDrift = readWind(1);
+      settings.apply({ windSpeed: 15, windDirection: 0 });
+      const turned = readWind(0);
+      const northDrift = readWind(1);
       const travelDelta = (end, start) => (end - start + 64) % 64;
-      const windTravel = { originWind, meadowDrift, crossed, crossedDrift,
-        meadowX: travelDelta(meadowDrift.x, originWind.x), otherZ: travelDelta(crossedDrift.z, crossed.z) };
+      const windTravel = { eastDrift, moved, continuedDrift, turned,
+        eastX: travelDelta(eastDrift.x, originWind.x), movedX: travelDelta(continuedDrift.x, moved.x),
+        northZ: travelDelta(northDrift.z, turned.z) };
 
       // The global boost must also lift each non-foliage material.
       ridgeCamera.fov = 0.8;
@@ -832,7 +828,7 @@ export async function checkSsdm(page) {
         bladeRidge, densitySilhouetteChanges, coarseRidge, coarseDensityChanges, canopyPixels, canopyContrast, canopyBrightnessShift,
         baseMotion, boostedMotion, nearEmphasis, grassStiffness, facetFlat, facetGrass,
         staticMaterials, windMotion, windDepth, regions, alpineSnow, seededPeakChange, invalidMasks, materialCounts,
-        horizonHaze, species, speciesBoost, coverOnDirt, localProfileChange, viewWindChange, surfaceWindChange, windTravel,
+        horizonHaze, species, speciesBoost, coverOnDirt, localProfileChange, globalWindChange, legacyWindChange, windTravel,
         materialBoosts, biomeCounts, seedBiomeChanges, overlapPixels, neighborPatches, tintedGrass, addedBiomePixels, removedBiomeDifferences,
       };
     } finally {
@@ -904,12 +900,13 @@ export async function checkSsdm(page) {
   }
   assert.equal(depth.coverOnDirt, 0, `Meadow plants should not grow on bare dirt: ${result}`);
   assert.ok(depth.localProfileChange > 1000, `The captured biome ID must select its own foliage preset: ${result}`);
-  assert.ok(depth.viewWindChange > 1000 && depth.surfaceWindChange === 0,
-    `Wind must use the camera's Meadow profile even over a Wetland surface: ${result}`);
-  const { originWind, meadowDrift, crossed, meadowX, otherZ } = depth.windTravel;
-  assert.ok(originWind.biome === 0 && Math.abs(meadowX - 2.95) < 0.0001 && crossed.biome !== 0 &&
-    crossed.x === meadowDrift.x && crossed.z === meadowDrift.z && Math.abs(otherZ - 4.15) < 0.0001,
-  `Particles should share the camera's wind and keep continuous travel across biomes: ${result}`);
+  assert.ok(depth.globalWindChange > 1000 && depth.legacyWindChange === 0,
+    `Wetland foliage must respond to global wind, not stale per-biome wind settings: ${result}`);
+  const { eastDrift, moved, continuedDrift, turned, eastX, movedX, northZ } = depth.windTravel;
+  assert.deepEqual(eastDrift, moved);
+  assert.deepEqual(continuedDrift, turned);
+  assert.ok(Math.abs(eastX - 2.95) < 0.0001 && Math.abs(movedX - eastX) < 0.0001 && Math.abs(northZ - 4.425) < 0.0001,
+    `Particles should follow global wind without jumps when the camera moves or wind changes: ${result}`);
   assert.ok(depth.overlapPixels > 1000 && depth.neighborPatches > 100,
     `Biome borders should include interleaved patches of neighboring profiles: ${result}`);
   assert.ok(depth.tintedGrass > 1000, `Grass tint must recolor the terrain capture: ${result}`);

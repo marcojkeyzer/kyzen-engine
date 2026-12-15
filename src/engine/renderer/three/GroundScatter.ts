@@ -17,7 +17,8 @@ const BUSH_VERTEX = /* glsl */ `
   uniform int uSiteBase;
   uniform vec3 uBushColor[${BIOMES.length}];
   uniform float uBushScale[${BIOMES.length}];
-  uniform vec4 uBushWind[${BIOMES.length}];
+  uniform vec4 uBushWind;
+  uniform vec2 uBushWindMotion;
   uniform float uTreeWindTime;
   varying vec3 vTint, vRay, vTreeRestRay, vTreeNormal;
   varying float vCaptureBend;
@@ -47,10 +48,10 @@ const BUSH_VERTEX = /* glsl */ `
     mat2 turn = mat2(cos(angle), sin(angle), -sin(angle), cos(angle));
     vec3 local = position * scale;
     local.xz = turn * local.xz;
-    vec4 wind = uBushWind[biome];
-    float phase = dot(root.xz, wind.xy) * wind.w - uTreeWindTime * wind.w * 0.9;
+    vec4 wind = uBushWind;
+    float phase = dot(root.xz, wind.xy) * wind.w - uTreeWindTime * uBushWindMotion.y;
     float gust = 0.58 + 0.27 * wind.z + (0.18 + 0.18 * wind.z) * sin(phase);
-    float swayAmount = min(0.14, 0.075 * scale * gust);
+    float swayAmount = min(0.14, uBushWindMotion.x * scale * gust);
     float bendHeight = clamp(position.y * scale, 0.0, 1.2);
     vec2 sway = wind.xy * swayAmount * bendHeight;
     local.xz += sway;
@@ -119,7 +120,8 @@ const BUSH_FRAGMENT = /* glsl */ `
 
 export class GroundScatter {
   readonly reliefUniforms = treeReliefUniforms();
-  readonly bushWind: THREE.Vector4[] = BIOMES.map(() => new THREE.Vector4());
+  readonly bushWind = new THREE.Vector4();
+  private readonly bushWindMotion = new THREE.Vector2();
   readonly bushGroup = new THREE.Group();
   private readonly bushCache: ScatterGroundCache;
   private readonly bushMesh: THREE.Mesh<THREE.InstancedBufferGeometry, THREE.ShaderMaterial>;
@@ -147,7 +149,7 @@ export class GroundScatter {
         ...terrain.surfaceUniforms(),
         uScatterSites: { value: null }, uScatterGround: { value: this.bushCache.target.texture },
         uSiteBase: { value: 0 }, uBushColor: { value: this.bushColor }, uBushScale: { value: this.bushScale },
-        uBushWind: { value: this.bushWind }, uTreeWindTime: { value: 0 },
+        uBushWind: { value: this.bushWind }, uBushWindMotion: { value: this.bushWindMotion }, uTreeWindTime: { value: 0 },
         uTreeRelief: this.reliefUniforms.uTreeRelief, uBushRelief: this.reliefUniforms.uBushRelief,
         uBarkReliefTexture: { value: textures.bark }, uLeafReliefTexture: { value: textures.leaf },
         uLeafReliefTexture2: { value: textures.leaf2 }, uLeafReliefTexture3: { value: textures.leaf3 },
@@ -188,7 +190,11 @@ export class GroundScatter {
   private syncSettings(): void {
     if (this.settingsRevision === this.settings.revision) return;
     this.settingsRevision = this.settings.revision;
-    const u = this.reliefUniforms.uBushRelief.value;
+    const u = this.reliefUniforms.uBushRelief.value, s = this.settings;
+    const angle = THREE.MathUtils.degToRad(s.get('windDirection', 65));
+    const speed = s.get('windSpeed'), spatialRate = 2 * Math.PI / s.get('windGustScale', 23);
+    this.bushWind.set(Math.sin(angle), Math.cos(angle), s.get('windGust', 0.75), spatialRate);
+    this.bushWindMotion.set(0.13 * speed / (speed + 8) / Math.sqrt(s.get('windStiffness', 1)), spatialRate * speed * 0.78);
     for (let biome = 0; biome < BIOMES.length; biome++) {
       const get = (key: string, fallback: number) => this.settings.get(biomeSettingKey(biome, key), fallback);
       this.bushCache.bushAmount[biome] = get('bushAmount', 0.3);
@@ -196,9 +202,6 @@ export class GroundScatter {
       this.bushColor[biome].setHex(get('bushColor', 0x3f6035));
       this.bushScale[biome] = get('bushScale', 1);
       u[biome].set(get('bushLeafRelief', 0.62), 0, get('bushReliefDensity', 11), get('bushReliefShading', 1.25));
-      const angle = THREE.MathUtils.degToRad(get('windDirection', 65));
-      const spatialRate = 2 * Math.PI / get('windGustScale', 23);
-      this.bushWind[biome].set(Math.sin(angle), Math.cos(angle), get('windGust', 0.75), spatialRate);
     }
     this.dirty = true;
   }

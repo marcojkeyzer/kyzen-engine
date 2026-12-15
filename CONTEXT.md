@@ -2,16 +2,11 @@
 
 ## Current task
 
-Impostor performance pass: distance-tiered card shading, relaxed normal cutoff,
-camera-independent packing, and a cheaper shadow caster. Validate on hardware next.
+
 
 ## Status
 
-- M1/M1.5 terrain tiling and M2/M2.1 displaced-grid SSDM: done (D1 and D3).
-- Seeded terrain, separate material displacement, grass wind, and tabbed controls:
-  implemented and checked in Chromium/SwiftShader.
-- Distant SSDM uses one global height-only boost (0–200). M3 tiled classification is pending.
-- Player and camera persistence across reloads: done. Named scenes capture every setting.
+
 
 ## Recently done
 
@@ -20,7 +15,7 @@ camera-independent packing, and a cheaper shadow caster. Validate on hardware ne
   Shadow casters sample a coarser atlas mip. Card packing no longer depends on
   camera height or adaptive render scale.
 - Meadow, Dry Steppe, Wetland, and Highland are seeded regions with neighbor buffers.
-  Biomes interleave across warped edges. The camera's dominant biome drives wind for the whole view.
+  Biomes interleave across warped edges. Wind is global; local plant stiffness is biome-specific.
 - Up to eight active biome slots support named additions and removals. Grass tint and
   particle color share a centered live-preview wheel, brightness, RGB, and hex editor.
 - Terrain rings use immutable GPU-instanced tiles, so flying no longer rebuilds geometry.

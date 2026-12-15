@@ -109,7 +109,8 @@ body {
   padding: 6px 8px;
 }
 
-.kyzen-presets {
+.kyzen-presets,
+.kyzen-presentation {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 5px;
@@ -125,7 +126,17 @@ body {
   gap: 5px;
 }
 
-.kyzen-presets legend {
+.kyzen-presentation {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.kyzen-presentation select {
+  min-width: 0;
+  color-scheme: dark;
+}
+
+.kyzen-presets legend,
+.kyzen-presentation legend {
   padding: 0 4px;
   color: rgba(223, 230, 240, 0.8);
   font-weight: 600;

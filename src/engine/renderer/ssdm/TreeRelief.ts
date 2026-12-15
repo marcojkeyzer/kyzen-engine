@@ -20,7 +20,7 @@ export function treeReliefUniforms() {
 export const TREE_CAPTURE_GLSL = /* glsl */ `
   bool isTreeCapture(vec4 id){ return id.a > 0.20 && id.a < 0.80; }
   bool isLeafCapture(vec4 id){ return id.a > 0.38; }
-  // Trees bend in their biome's wind direction; one 16-bit distance is
+  // Trees bend in the global wind direction; one 16-bit distance is
   // enough to encode up to 16 m of bend with submillimetre precision.
   vec2 encodeTreeBend(float meters){
     uint bits = uint(round(clamp(meters / 16.0, 0.0, 1.0) * 65535.0));

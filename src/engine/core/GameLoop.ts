@@ -53,6 +53,9 @@ export class GameLoop {
     } else {
       this.frameId = this.raf((now) => {
         this.frameId = null;
+        // The fixed-step input/kinematic timer continues while a GPU fence is
+        // pending. Skip submission rather than adding latency to the queue.
+        if (!this.canSubmitFrame()) { this.schedule(); return; }
         this.frame(now);
       });
     }

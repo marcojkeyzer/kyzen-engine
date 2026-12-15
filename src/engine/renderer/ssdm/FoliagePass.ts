@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { BIOMES, biomeSettingKey } from '../../settings/Biomes';
 import { TREE_SLOTS } from '../../settings/TreeTypes';
-import { DEFAULT_FOG_DENSITY, type Settings } from '../../settings/Settings';
+import { DEFAULT_FOG_DENSITY, DEFAULT_HORIZON_HAZE, type Settings } from '../../settings/Settings';
 import { MAX_HORIZON_KM, TERRAIN_RADIUS, terrainFogRange, terrainReliefRange, usesTerrainProxy, type Terrain } from '../../world/Terrain';
 import { HAZE_GLSL, SKY_GLSL } from '../AtmosphereGLSL';
 import { setSurfaceDetailPhase, SURFACE_DETAIL_GLSL } from '../SurfaceDetail';
@@ -15,7 +15,7 @@ import { TREE_CAPTURE_GLSL, TREE_RELIEF_COUNT, TREE_RELIEF_GLSL, treeReliefUnifo
 import { fogUniforms, updateFogUniforms } from '../FogSettings';
 import { RELIEF_APPEARANCE_GLSL } from './ReliefAppearance';
 import { SAND_RELIEF_GLSL, sandReliefProfile } from './SandRelief';
-import { VIEW_WIND_SAMPLE_GLSL, ViewWindPass } from '../ViewWindPass';
+import { ViewWindPass } from '../ViewWindPass';
 import { BLOSSOM_GLSL, MEADOW_GLSL, MEADOW_SPECIES } from './MeadowField';
 import { WIND_GLSL } from './WindField';
 import { CONTACT_GLSL, ContactTrail } from './ContactTrail';
@@ -110,10 +110,10 @@ const VERTEX_GLSL = /* glsl */ `
   uniform mat4 uCameraWorld;
   uniform int uGuardPixels;
   uniform vec2 uGridNdcStep;
-  uniform vec4 uTreeWind[${BIOMES.length}];
-  uniform vec4 uBushWind[${BIOMES.length}];
+  uniform vec4 uTreeWind;
+  uniform vec4 uBushWind;
   uniform float uGlobalRelief, uSsdmRange, uSsdmCutoffDepth;
-  uniform float uDistantWind[${BIOMES.length}];
+  uniform float uDistantWind;
   // Rows are biomes; each row holds grass, fescue, tall grass, wildflowers.
   uniform vec4 uPlantAmount[${BIOMES.length}], uPlantHeight[${BIOMES.length}], uPlantVariation[${BIOMES.length}];
   uniform float uMushroomAmount[${BIOMES.length}], uMushroomHeight[${BIOMES.length}], uMushroomVariation[${BIOMES.length}];
@@ -145,7 +145,6 @@ const VERTEX_GLSL = /* glsl */ `
   ${NOISE_GLSL}
   ${LITTER_RELIEF_GLSL}
   ${WIND_GLSL}
-  ${VIEW_WIND_SAMPLE_GLSL}
   ${CONTACT_GLSL}
   ${MEADOW_GLSL}
   ${BIOME_CAPTURE_GLSL}
@@ -280,10 +279,9 @@ const VERTEX_GLSL = /* glsl */ `
       bool leaf = isLeafCapture(capture);
       int tag = capturedBiome(capture.r);
       bool bush = tag >= ${TREE_RELIEF_COUNT};
-      int biome = bush ? tag - ${TREE_RELIEF_COUNT} : tag / ${TREE_SLOTS};
-      vec2 bend = (bush ? uBushWind[biome].xy : uTreeWind[biome].xy) * decodeTreeBend(vMaterial.ba);
+      vec2 bend = (bush ? uBushWind.xy : uTreeWind.xy) * decodeTreeBend(vMaterial.ba);
       vec3 bendOffset = vec3(bend.x, 0.0, bend.y);
-      vec4 profile = bush ? uBushRelief[biome] : uTreeRelief[tag];
+      vec4 profile = bush ? uBushRelief[tag - ${TREE_RELIEF_COUNT}] : uTreeRelief[tag];
       float height = leaf ? profile.x : profile.y;
       vec2 cell = depth * uGridNdcStep / vec2(uProjection[0][0], uProjection[1][1]);
       float footprint = max(cell.x, cell.y) * profile.z;
@@ -438,11 +436,10 @@ const VERTEX_GLSL = /* glsl */ `
           lateral *= 1.0 - 0.55 * press;
         }
         displacedRel += lift * bladeHeight + vec3(lateral.x, 0.0, lateral.y);
-        int windBiome = viewWindBiome();
-        if (uWind[windBiome].x > 0.0) {
+        if (uWind.x > 0.0) {
           float windWeight = smoothstep(32.0, 200.0, eyeDistance);
           displacedRel += grassWind(xz, N, lift, bladeHeight, vGrassTip, blade,
-            uFoliageStiffness[biome][species], uDistantWind[windBiome] * windWeight, windBiome, vWindSheen);
+            uFoliageStiffness[biome][species], uDistantWind * windWeight, vWindSheen);
         }
         gain = 0.24 * uGlobalRelief;
         h = bladeHeight;
@@ -774,12 +771,11 @@ export class FoliagePass {
         uColor: { value: this.fbo.texture },
         uMasks: { value: this.fbo.textures[1] },
         uBiomeIds: { value: this.fbo.textures[2] },
-        uViewWind: { value: this.viewWind.texture },
         uBiomesEnabled: { value: false },
         ...treeReliefUniforms(),
         ...fogUniforms(),
-        uTreeWind: rows4(),
-        uBushWind: rows4(),
+        uTreeWind: { value: new THREE.Vector4() },
+        uBushWind: { value: new THREE.Vector4() },
         uBarkReliefTexture: { value: this.treeReliefTextures.bark },
         uLeafReliefTexture: { value: this.treeReliefTextures.leaf },
         uLeafReliefTexture2: { value: this.treeReliefTextures.leaf2 },
@@ -814,7 +810,7 @@ export class FoliagePass {
         uGlobalRelief: { value: 1 },
         uSsdmRange: { value: 700 },
         uSsdmCutoffDepth: { value: 1 },
-        uDistantWind: { value: new Float32Array(BIOMES.length) },
+        uDistantWind: { value: 0 },
         uPlantAmount: rows4(),
         uPlantHeight: rows4(),
         uPlantVariation: rows4(),
@@ -825,11 +821,11 @@ export class FoliagePass {
         uStaticContrast: rows3(),
         uSandRelief: { value: new THREE.Vector4() },
         uWindTime: { value: 0 },
-        uWindDirection: { value: BIOMES.map(() => new THREE.Vector2()) },
-        uWind: rows4(),
-        uWindResponse: rows3(),
+        uWindDirection: { value: new THREE.Vector2() },
+        uWind: { value: new THREE.Vector4() },
+        uWindResponse: { value: new THREE.Vector3() },
         uFogDensity: { value: DEFAULT_FOG_DENSITY },
-        uHorizonHaze: { value: 1 },
+        uHorizonHaze: { value: DEFAULT_HORIZON_HAZE / 100 },
         uFogRange: { value: TERRAIN_RADIUS },
         uLightDir: { value: this.lightDir },
       },
@@ -913,7 +909,7 @@ export class FoliagePass {
     u.uWindTime.value = this.windElapsed;
     u.uFogDensity.value = s.get('fogDensity', DEFAULT_FOG_DENSITY);
     updateFogUniforms(s, u);
-    u.uHorizonHaze.value = s.get('horizonHaze', 100) / 100;
+    u.uHorizonHaze.value = s.get('horizonHaze', DEFAULT_HORIZON_HAZE) / 100;
     u.uFogRange.value = terrainFogRange(s.get('terrainRange', 1), usesTerrainProxy(s), MAX_HORIZON_KM);
 
     // Same live sun angles as the terrain, for differential lighting.
@@ -931,6 +927,11 @@ export class FoliagePass {
     const s = this.settings, u = this.material.uniforms;
     if (this.profileRevision === s.revision) return this.hasRelief;
     this.profileRevision = s.revision;
+    const angle = THREE.MathUtils.degToRad(s.get('windDirection', 65));
+    u.uWindDirection.value.set(Math.sin(angle), Math.cos(angle));
+    u.uWind.value.set(s.get('windSpeed'), s.get('windGust', 0.75), s.get('windGustScale', 23), s.get('windTurbulence', 0.55));
+    u.uWindResponse.value.set(s.get('windShear', 0.65), s.get('windStiffness', 1), s.get('windFlutter', 0.45));
+    u.uDistantWind.value = s.get('distantWind', 2);
     sandReliefProfile(s, u.uSandRelief.value);
     const { x: beach, z: inland } = u.uSandRelief.value;
     this.hasRelief = s.get('waterEnabled') > 0 && ((beach > 0.002 && s.get('waterOcean') > 0) ||
@@ -950,11 +951,6 @@ export class FoliagePass {
       u.uStaticContrast.value[biome].set(get('snowContrast', 0.85), get('stoneContrast', 1), get('dirtContrast', 0.8));
       u.uSurfaceContact.value[biome].set(get('snowContact', 0.9), get('dirtContact', 0.75));
       u.uSurfaceRebound.value[biome].set(get('snowRebound', 0.35), get('dirtRebound', 0.15));
-      const angle = THREE.MathUtils.degToRad(get('windDirection', 65));
-      u.uWindDirection.value[biome].set(Math.sin(angle), Math.cos(angle));
-      u.uWind.value[biome].set(get('windSpeed'), get('windGust', 0.75), get('windGustScale', 23), get('windTurbulence', 0.55));
-      u.uWindResponse.value[biome].set(get('windShear', 0.65), get('windStiffness', 1), get('windFlutter', 0.45));
-      u.uDistantWind.value[biome] = get('distantWind', 2);
       const covered = get('grassAmount', 0.85) > 0;
       u.uGrassDensity.value[biome] = get('grassDensity', 24);
       const litterAmount = get('litterAmount', 0.55), litterRocks = get('litterRocks', 0.55);
@@ -1010,7 +1006,7 @@ export class FoliagePass {
   /** Capture terrain and nearby trees once, then draw the shared SSDM grid. */
   renderToScreen(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.PerspectiveCamera,
                  windDelta = 0, forest?: Forest, terrain?: Terrain, output: THREE.WebGLRenderTarget | null = null, scatter?: GroundScatter): boolean {
-    const scale = this.settings.get('distantRenderScale', 60) / 100;
+    const scale = this.settings.get('distantRenderScale', 100) / 100;
     const start = this.settings.get('distantRenderStart', 1000);
     const end = Math.max(start + 200, this.settings.get('distantRenderEnd', 6000));
     const mid = Math.sqrt(start * end);
@@ -1053,7 +1049,6 @@ export class FoliagePass {
     renderer.autoClear = false;
     try {
       this.viewWind.update(renderer, camera, windDelta);
-      this.material.uniforms.uViewWind.value = this.viewWind.texture;
       if (split) {
         this.middle = this.distanceTarget(Math.sqrt(scale), this.middle);
         this.distant = this.distanceTarget(scale, this.distant);
@@ -1108,7 +1103,7 @@ export class FoliagePass {
       if (drawGrid && !layerRelief) this.drawRelief(renderer, camera, this.fbo, 0, cell);
     } finally {
       if (split) terrain!.setDistanceLayer(0);
-      renderer.setRenderTarget(null);
+      renderer.setRenderTarget(output);
       renderer.setClearColor(this.savedClear, prevAlpha);
       renderer.autoClear = prevAutoClear;
     }

@@ -188,9 +188,9 @@ everything from terrain amplitude to LOD density to fog distance to foliage colo
 
 **Implementation:** a minimal dependency-free DOM panel bound to a typed `Settings` object
 ([`src/engine/settings/Settings.ts`](src/engine/settings/Settings.ts)). Backends read the
-same object every frame (cheap), so UI changes take effect immediately. Terrain and
-biome tabs group foliage, surface materials, wind, and particles. Terrain and View hold
-global controls; the Player tab holds movement, collision, and camera controls. Walking
+same object every frame (cheap), so UI changes take effect immediately. Biome tabs group
+foliage, surface materials, and particles. Terrain, View, and Wind hold global controls;
+the Player tab holds movement, collision, and camera controls. Walking
 updates XZ every frame and eases toward async ground samples of the same finest terrain
 triangles, including a rounded capsule footprint. The uncapped loop queues one render task at a time, without waiting for display refresh.
 A non-blocking WebGL fence prevents a backlog when the GPU is busy. Smooth navigation uses
