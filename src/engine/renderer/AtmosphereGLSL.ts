@@ -1,3 +1,5 @@
+import { BIOMES } from '../settings/Biomes';
+
 // Use the same scattering color for the background and for obscured terrain.
 export const SKY_GLSL = /* glsl */ `
   float sunDaylight(vec3 sun){ return smoothstep(-0.20, 0.17, sun.y); }
@@ -29,9 +31,14 @@ export const HAZE_GLSL = /* glsl */ `
   uniform float uFogDensity;
   uniform float uFogRange;
   uniform float uHorizonHaze;
+  uniform vec3 uGlobalFogColor;
+  uniform vec3 uFogColor[${BIOMES.length}];
+  uniform float uFogStrength[${BIOMES.length}];
 
-  float hazeVisibility(vec3 ray, float eyeHeight){
-    if (uFogDensity <= 0.0) return 1.0;
+  vec3 fogColorAt(int biome){ return biome >= 0 ? uFogColor[biome] : uGlobalFogColor; }
+
+  float hazeVisibilityDensity(vec3 ray, float eyeHeight, float density){
+    if (density <= 0.0) return 1.0;
     // Average an exponential height profile along the sightline. A thinner
     // layer of distant haze persists above the denser air in valleys.
     float a = max(eyeHeight, 0.0) / 85.0;
@@ -43,11 +50,20 @@ export const HAZE_GLSL = /* glsl */ `
     // clearer with distance just because the horizon slider is turned down.
     float travel = max(length(ray) - 25.0, 0.0);
     float fogTravel = min(travel, 1000.0) + uHorizonHaze * max(travel - 1000.0, 0.0);
-    float opticalDepth = uFogDensity * fogTravel * (0.52 + 0.72 * lowAir);
+    float opticalDepth = density * fogTravel * (0.52 + 0.72 * lowAir);
     // Feather the edge of the square LOD grid only as much as the chosen
     // haze allows. Very clear air leaves the edge visible at short ranges.
     float edge = smoothstep(0.74, 0.99, max(abs(ray.x), abs(ray.z)) / uFogRange);
-    float edgeFade = edge * smoothstep(0.0, 0.00045, uFogDensity);
+    float edgeFade = edge * smoothstep(0.0, 0.00045, density);
     return exp(-opticalDepth) * (1.0 - edgeFade);
+  }
+
+  float hazeVisibility(vec3 ray, float eyeHeight){
+    return hazeVisibilityDensity(ray, eyeHeight, uFogDensity);
+  }
+
+  float hazeVisibilityBiome(vec3 ray, float eyeHeight, int biome){
+    float strength = biome >= 0 ? uFogStrength[biome] : 1.0;
+    return hazeVisibilityDensity(ray, eyeHeight, uFogDensity * strength);
   }
 `;

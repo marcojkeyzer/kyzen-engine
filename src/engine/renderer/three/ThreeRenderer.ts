@@ -133,10 +133,10 @@ export class ThreeRenderer implements Renderer {
   }
 
   /** @inheritdoc */
-  render(world?: unknown, trackGpuCompletion = false): void {
+  render(_world?: unknown, trackGpuCompletion = false): void {
     const limit = this.settings.get('renderScale', 100) / 100;
     // Direct renders used by probes and offline captures stay deterministic.
-    const adaptive = world !== undefined && this.settings.get('autoRenderScale', 1) > 0;
+    const adaptive = false;
     if (adaptive !== this.adaptive || limit !== this.scaleLimit) {
       this.adaptive = adaptive;
       this.scaleLimit = limit;
@@ -186,8 +186,10 @@ export class ThreeRenderer implements Renderer {
     }
     this.windDelta = 0;
     if (split) this.terrain!.setDistanceLayer(1);
-    try { this.forest?.render(this.renderer, this.camera, false); }
-    finally { if (split) this.terrain!.setDistanceLayer(0); }
+    try {
+      this.forest?.render(this.renderer, this.camera, false);
+      this.scatter?.render(this.renderer, this.camera);
+    } finally { if (split) this.terrain!.setDistanceLayer(0); }
     if (this.player.visible) {
       // Render after SSDM: the player never enters the terrain capture.
       const autoClear = this.renderer.autoClear;

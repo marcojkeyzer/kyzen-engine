@@ -15,7 +15,6 @@ interface ScenePreset {
 // previous preset or any manual slider changes. IDs match gallery filenames.
 const PRESET_DEFAULTS = Object.fromEntries(DEFAULT_SETTINGS().map(({ key, value }) => [key, value]));
 
-const CUSTOM_PRESET_KEY = 'kyzen.engine.custom-preset.v1';
 const NAMED_SCENES_KEY = 'kyzen.engine.named-scenes.v1';
 
 function isCameraPose(value: unknown): value is CameraPose {
@@ -42,33 +41,6 @@ function applyScene(settings: Settings, camera: FreeCamera, scene: NonNullable<R
   settings.apply({ ...PRESET_DEFAULTS, ...settings.savedBiomePresets(), ...scene.values }, scene.roster,
     scene.treeLabels ?? settings.savedTreeLabels(), scene.parkedTrees);
   camera.setPose(scene.pose);
-}
-
-export function createCustomPreset(settings: Settings, camera: FreeCamera) {
-  const read = () => {
-    try { return decodeScene(settings, JSON.parse(localStorage.getItem(CUSTOM_PRESET_KEY) ?? 'null')); }
-    catch { return null; }
-  };
-  return {
-    hasSaved: () => read() !== null,
-    save(): boolean {
-      try {
-        // One write ties the view to the settings, separate from live saves.
-        localStorage.setItem(CUSTOM_PRESET_KEY, JSON.stringify(captureScene(settings, camera)));
-        return true;
-      } catch {
-        return false;
-      }
-    },
-    load(): boolean {
-      const saved = read();
-      if (!saved) return false;
-      // Old slots may predate some controls. Restore their defaults rather
-      // than inheriting unrelated values from the currently active scene.
-      applyScene(settings, camera, saved);
-      return true;
-    },
-  };
 }
 
 export function createSceneLibrary(settings: Settings, camera: FreeCamera) {
@@ -154,7 +126,7 @@ const SCENE_OVERRIDES: readonly ScenePreset[] = [
     id: 'jungle-overlook',
     label: 'Jungle overlook',
     view: { position: [-102, 560, 92], target: [-40, 320, -2400], speed: 28 },
-    settings: { ...JUNGLE_SETTINGS, terrainRange: 0.25, terrainHorizonDistance: 10, fogDensity: 0.00008, horizonHaze: 20 },
+    settings: { ...JUNGLE_SETTINGS, terrainRange: 0.25, fogDensity: 0.00008 },
   },
   {
     id: 'jungle-ground',
@@ -168,8 +140,8 @@ const SCENE_OVERRIDES: readonly ScenePreset[] = [
     view: { position: [6480, 1130, 2680], target: [2930, 35, 4190], speed: 115 },
     settings: {
       terrainSeed: 3, waterEnabled: 1, waterRiverWidth: 190, waterLakeRadius: 510,
-      terrainRange: 0.5, terrainHorizonDistance: 18, mountainHeight: 335, mountainDensity: 0.59,
-      forestEnabled: 1, forestDensity: 0.62, fogDensity: 0.000095, horizonHaze: 70,
+      terrainRange: 0.5, mountainHeight: 335, mountainDensity: 0.59,
+      forestEnabled: 1, forestDensity: 0.62, fogDensity: 0.000095,
       sunAzimuth: 299, sunElevation: 35,
     },
   },

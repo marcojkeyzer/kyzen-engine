@@ -111,33 +111,11 @@ async function run() {
   await withTimeout(page.waitForSelector('canvas', { timeout: 15000 }), 20000, 'canvas');
   await sleep(1200);
   cp('booted');
-  await page.evaluate(() => window.__kyzen.terrain.settings.set('autoRenderScale', 0));
   const pacing = await page.evaluate(async () => {
     const { engine, terrain, cam } = window.__kyzen;
-    const defaultMode = terrain.settings.get('fpsUncapped');
     const defaultGrid = terrain.settings.get('gridCell');
-    const idleUncapped = engine.loop.isUncapped();
-    window.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyW' }));
-    const movingUncapped = engine.loop.isUncapped();
-    window.dispatchEvent(new KeyboardEvent('keyup', { code: 'KeyW' }));
     engine.stop();
     try {
-      const requests = await new Promise((resolve) => {
-        let uncapped = true, frames = 0, displayCalls = 0, uncappedDisplayCalls = 0, readinessChecks = 0;
-        const trial = new engine.loop.constructor(() => {
-          if (++frames === 3) {
-            uncappedDisplayCalls = displayCalls;
-            uncapped = false;
-          } else if (frames === 4) {
-            trial.stop();
-            resolve([uncappedDisplayCalls, displayCalls, readinessChecks]);
-          }
-        }, () => uncapped, () => ++readinessChecks > 1);
-        trial.start((cb) => {
-          displayCalls++;
-          return requestAnimationFrame(cb);
-        });
-      });
       const original = cam.getPose();
       cam.setPose({ ...original, speed: 1000000 });
       const speedCap = cam.getSpeed();
@@ -147,14 +125,13 @@ async function run() {
       cam.update(0.01);
       const sprintSpeed = Math.round(start.distanceTo(cam.camera.position) / 0.01);
       cam.setPose(original);
-      return { defaultMode, defaultGrid, idleUncapped, movingUncapped, requests, speedCap, sprintSpeed };
+      return { defaultGrid, speedCap, sprintSpeed };
     } finally {
       engine.start();
     }
   });
-  assert.deepEqual(pacing, { defaultMode: 1, defaultGrid: 1, idleUncapped: true, movingUncapped: false,
-    requests: [0, 1, 4], speedCap: 100000, sprintSpeed: 100000 });
-  logs.push('Frame pacing: uncapped idle, display-paced navigation, one-pixel grid by default');
+  assert.deepEqual(pacing, { defaultGrid: 1, speedCap: 100000, sprintSpeed: 100000 });
+  logs.push('Frame pacing: display-paced navigation, one-pixel grid by default');
   await page.keyboard.press('f');
   await page.waitForFunction(() => window.__kyzen.cam.isGrounded());
   assert.equal(await page.evaluate(() => window.__kyzen.cam.getSpeed()), 3.6);
@@ -512,11 +489,8 @@ async function run() {
   assert.ok(tall.direction[0] > 0.3 && tall.direction[2] < -0.8, 'Tall grass camera must aim at its preset target');
   assert.deepEqual([tall.height, tall.tallHeight, tall.tallAmount, tall.density, tall.range, tall.speed], [0.3, 1.65, 0.85, 36, 1, 6]);
   assert.deepEqual(tall.sliderMismatches, []);
-  const customLoad = '[data-custom-preset="load"]';
-  const customStatus = () => page.$eval('.kyzen-preset-status', (status) => status.textContent);
   const liveSettings = () => page.evaluate(() =>
     Object.fromEntries(window.__kyzen.terrain.settings.defs.map(({ key, value }) => [key, value])));
-  assert.equal(await page.$eval(customLoad, (button) => button.disabled), true);
   await setSlider('Snow relief (m)', 0.47);
   await setSlider('Gust strength', 0.95);
   await page.click('[data-settings-tab="Wetland"]');
@@ -593,28 +567,8 @@ async function run() {
       input.dispatchEvent(new Event('input', { bubbles: true }));
     }
   });
-  const uncappedToggle = 'input[name="fpsUncapped"]';
-  assert.equal(await page.$eval(uncappedToggle, (input) => input.checked), true);
-  await page.focus(uncappedToggle);
-  await page.keyboard.press('Space');
   await page.evaluate(() => window.__kyzen.cam.setView({ position: [8.5, 3, 17], target: [2, 0, -4], speed: 9 }));
-  const customSettings = await liveSettings();
   const savedView = await presetSnapshot();
-  await page.click('[data-custom-preset="save"]');
-  assert.equal(await customStatus(), 'Custom preset saved.');
-  assert.equal(customSettings.fpsUncapped, 0);
-  const savedControls = await page.evaluate(() => {
-    const { settings } = window.__kyzen.terrain;
-    const saved = JSON.parse(localStorage.getItem('kyzen.engine.custom-preset.v1'));
-    return {
-      keys: Array.from(document.querySelectorAll('.kyzen-settings input'), (input) => input.name).sort(),
-      active: settings.defs.filter(({ biome }) => biome === undefined || settings.biomes[biome].active).map(({ key }) => key).sort(),
-      settings: saved.settings, roster: saved.biomeRoster,
-    };
-  });
-  assert.deepEqual(savedControls.keys, savedControls.active, 'Every active setting should be in the menu');
-  assert.deepEqual(savedControls.settings, customSettings, 'The saved slot must store exact values for all controls');
-  assert.deepEqual(savedControls.roster, savedView.biomeRoster, 'Custom scenes should store their biome roster');
   // A new tab in the same browser context loads the same saved settings
   // and pose without reloading a live SwiftShader context in place.
   cp('reopen for preset persistence');
@@ -648,29 +602,7 @@ async function run() {
   assert.deepEqual([...ground.sliderMismatches, ...overview.sliderMismatches], []);
   logs.push('Scene presets: settings, sliders, camera orientation and reload passed');
 
-  assert.equal(await page.$eval(customLoad, (button) => button.disabled), false);
-  assert.notDeepEqual(await liveSettings(), customSettings, 'Switching scenes changes the live settings');
-  await page.click(customLoad);
-  assert.equal(await customStatus(), 'Custom preset loaded.');
-  assert.deepEqual(await liveSettings(), customSettings, 'Custom snapshot survives reopening and switching scenes');
-  assert.deepEqual(await presetSnapshot(), savedView, 'Load restores settings, camera pose, and the removed biome');
-  assert.ok(await page.$('[data-settings-tab="Silver marsh"]'));
   logs.push('Biome editor: roster snapshots and viewport-safe live color wheels (including cancel) passed');
-  await page.evaluate(() => {
-    const key = 'kyzen.engine.custom-preset.v1';
-    const preset = JSON.parse(localStorage.getItem(key));
-    delete preset.settings.fpsUncapped;
-    preset.settings.grassDistantRelief = 2.35;
-    delete preset.settings['highland.windSpeed'];
-    localStorage.setItem(key, JSON.stringify(preset));
-  });
-  await page.click(customLoad);
-  assert.equal(await page.$eval(uncappedToggle, (input) => input.checked), true,
-    'Older saves should restore defaults for missing controls');
-  const migrated = await liveSettings();
-  assert.equal(migrated.globalDistantRelief, customSettings.globalDistantRelief + 2.35);
-  assert.equal(migrated['highland.windSpeed'], customSettings.windSpeed);
-  logs.push('Custom preset: exact menu settings, camera, and backwards-compatible defaults passed');
   const named = await page.evaluate(() => {
     const { terrain, cam } = window.__kyzen;
     const el = (selector) => document.querySelector(selector);

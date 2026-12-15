@@ -1,4 +1,4 @@
-export const BIOME_TABS = ['Grass', 'Fescue', 'Tall Grass', 'Wildflowers', 'Mushrooms', 'Bushes', 'Trees', 'Litter', 'Snow', 'Stone', 'Dirt', 'Wind', 'Particles'] as const;
+export const BIOME_TABS = ['Grass', 'Fescue', 'Tall Grass', 'Wildflowers', 'Mushrooms', 'Bushes', 'Trees', 'Litter', 'Snow', 'Stone', 'Dirt', 'Fog', 'Wind', 'Particles'] as const;
 
 interface BiomeDefinition {
   id: string;

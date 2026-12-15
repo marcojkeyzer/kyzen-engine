@@ -77,12 +77,9 @@ const BUSH_FRAGMENT = /* glsl */ `
   flat varying int vBushBiome;
   flat varying vec4 vCaptureId;
   layout(location = 0) out vec4 outColor;
-  layout(location = 1) out vec4 outTreeNormal;
-  layout(location = 2) out vec4 outTreeId;
   #include <logdepthbuf_pars_fragment>
   ${SURFACE_DETAIL_GLSL}
   ${TREE_RELIEF_GLSL}
-  ${TREE_CAPTURE_GLSL}
 
   vec3 shadeBush(vec3 n, vec3 restDx, vec3 restDy){
     vec4 profile = uBushRelief[vBushBiome];
@@ -117,8 +114,6 @@ const BUSH_FRAGMENT = /* glsl */ `
     vec3 color = vTint * relief * (ambient + sun * 0.48);
     #include <logdepthbuf_fragment>
     outColor = linearToOutputTexel(vec4(color, 1.0));
-    outTreeNormal = vec4(encodeTreeNormal(n), encodeTreeBend(vCaptureBend));
-    outTreeId = vCaptureId;
   }
 `;
 
@@ -233,9 +228,13 @@ export class GroundScatter {
 
   get hasBushCapture(): boolean { return this.bushCount > 0; }
 
-  renderCapture(renderer: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera): void {
+  /** Static bush geometry is drawn after SSDM, rather than captured into it. */
+  render(renderer: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera): void {
     if (!this.hasBushCapture) return;
-    renderer.render(this.bushGroup, camera);
+    const autoClear = renderer.autoClear;
+    renderer.autoClear = false;
+    try { renderer.render(this.bushGroup, camera); }
+    finally { renderer.autoClear = autoClear; }
   }
 
   dispose(): void {

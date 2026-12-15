@@ -159,7 +159,7 @@ const FRAGMENT = /* glsl */ `
     }
     if (!gl_FrontFacing) color = deep * mix(0.30, 0.80, light);
     float visibility = hazeVisibility(ray, cameraPosition.y) * (1.0 - smoothstep(0.92, 1.0, distance / uFogRange));
-    color = mix(skyRadiance(-view, uLightDir), color, visibility);
+    color = mix(uGlobalFogColor, color, visibility);
     #include <logdepthbuf_fragment>
     #ifdef USE_LOGDEPTHBUF
       if (shift != 0.0) {
@@ -189,6 +189,9 @@ export class WaterSurface {
     this.material = new THREE.ShaderMaterial({
       glslVersion: THREE.GLSL3, side: THREE.DoubleSide, vertexShader: VERTEX, fragmentShader: FRAGMENT,
       uniforms: { ...field, uLightDir, uFogRange, uFogDensity, uHorizonHaze,
+        uGlobalFogColor: terrain.uGlobalFogColor,
+        uFogColor: terrain.uFogColor,
+        uFogStrength: terrain.uFogStrength,
         uOceanColor: { value: new THREE.Color() }, uInlandColor: { value: new THREE.Color() },
         uWaterOptics: { value: new THREE.Vector4() }, uWaterTime: { value: 0 },
         uHasReflection: { value: false }, uOpaqueColor: { value: null }, uOpaqueDepth: { value: null },

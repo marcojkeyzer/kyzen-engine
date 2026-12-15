@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { BIOMES, biomeSettingKey } from '../../settings/Biomes';
 import { TREE_SLOTS } from '../../settings/TreeTypes';
 import { DEFAULT_FOG_DENSITY, type Settings } from '../../settings/Settings';
-import { TERRAIN_RADIUS, terrainFogRange, terrainReliefRange, usesTerrainProxy, type Terrain } from '../../world/Terrain';
+import { MAX_HORIZON_KM, TERRAIN_RADIUS, terrainFogRange, terrainReliefRange, usesTerrainProxy, type Terrain } from '../../world/Terrain';
 import { HAZE_GLSL, SKY_GLSL } from '../AtmosphereGLSL';
 import { setSurfaceDetailPhase, SURFACE_DETAIL_GLSL } from '../SurfaceDetail';
 import { SURFACE_GRAIN_GLSL } from '../three/SurfaceGrainTexture';
@@ -12,6 +12,7 @@ import { LITTER_RELIEF_GLSL } from './LitterRelief';
 import type { Forest } from '../three/Forest';
 import type { GroundScatter } from '../three/GroundScatter';
 import { TREE_CAPTURE_GLSL, TREE_RELIEF_COUNT, TREE_RELIEF_GLSL, treeReliefUniforms } from './TreeRelief';
+import { fogUniforms, updateFogUniforms } from '../FogSettings';
 import { RELIEF_APPEARANCE_GLSL } from './ReliefAppearance';
 import { SAND_RELIEF_GLSL, sandReliefProfile } from './SandRelief';
 import { VIEW_WIND_SAMPLE_GLSL, ViewWindPass } from '../ViewWindPass';
@@ -604,9 +605,12 @@ const FRAGMENT_GLSL = /* glsl */ `
       // The underlying mesh already carries its bark/leaf material. Only
       // add lighting from the displaced geometry here, not a second texture.
       float lighting = max(dot(n, uLightDir), 0.0) - max(dot(macro, uLightDir), 0.0);
-      float weight = smoothstep(0.002, 0.032, vHeight) * hazeVisibility(vDisplacedRel, uCameraWorld[3].y) * profile.w;
+      int captureTag = capturedBiome(source.r);
+      int fogBiome = captureTag >= ${TREE_RELIEF_COUNT} ? captureTag - ${TREE_RELIEF_COUNT} : captureTag / ${TREE_SLOTS};
+      float fogVisibility = hazeVisibilityBiome(vDisplacedRel, uCameraWorld[3].y, fogBiome);
+      float weight = smoothstep(0.002, 0.032, vHeight) * fogVisibility * profile.w;
       float tint = max(0.45, 1.0 + weight * 0.44 * lighting);
-      fragColor = linearToOutputTexel(vec4(capturedColor(vUv) * tint, 1.0));
+      fragColor = linearToOutputTexel(vec4(mix(fogColorAt(fogBiome), capturedColor(vUv) * tint, fogVisibility), 1.0));
       #include <logdepthbuf_fragment>
       return;
     }
@@ -628,7 +632,7 @@ const FRAGMENT_GLSL = /* glsl */ `
     vec3 geo = cross(dpdx, dpdy);
     vec3 n = geo * inversesqrt(max(dot(geo, geo), 1e-20));
     if (dot(n, macroN) < 0.0) n = -n;
-    float visibility = hazeVisibility(vDisplacedRel, uCameraWorld[3].y);
+    float visibility = hazeVisibilityBiome(vDisplacedRel, uCameraWorld[3].y, biome);
     float visibleRelief = smoothstep(0.002, 0.035, vHeight) * visibility;
     // Modulate the lighting of the captured color, never light or fog it twice.
     float lighting = max(dot(n, uLightDir), 0.0) - max(dot(macroN, uLightDir), 0.0);
@@ -759,6 +763,13 @@ export class FoliagePass {
       fragmentShader: FRAGMENT_GLSL,
       glslVersion: THREE.GLSL3,
       side: THREE.DoubleSide, // displaced triangles can fold over; no back-face holes
+      // The grid reconstructs the captured surface depth, so it would
+      // z-fight with the opaque blit on sub-pixel camera motion. Bias the
+      // reconstructed depth slightly toward the eye instead of disabling
+      // depth testing, which would let relief punch through foreground trees.
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
       uniforms: {
         uColor: { value: this.fbo.texture },
         uMasks: { value: this.fbo.textures[1] },
@@ -766,6 +777,7 @@ export class FoliagePass {
         uViewWind: { value: this.viewWind.texture },
         uBiomesEnabled: { value: false },
         ...treeReliefUniforms(),
+        ...fogUniforms(),
         uTreeWind: rows4(),
         uBushWind: rows4(),
         uBarkReliefTexture: { value: this.treeReliefTextures.bark },
@@ -900,8 +912,9 @@ export class FoliagePass {
     u.uSsdmCutoffDepth.value = reliefRange > 0 ? Math.min(1, Math.log2(1 + reliefRange) / u.uLogDepthRange.value) : 1;
     u.uWindTime.value = this.windElapsed;
     u.uFogDensity.value = s.get('fogDensity', DEFAULT_FOG_DENSITY);
+    updateFogUniforms(s, u);
     u.uHorizonHaze.value = s.get('horizonHaze', 100) / 100;
-    u.uFogRange.value = terrainFogRange(s.get('terrainRange', 1), usesTerrainProxy(s), s.get('terrainHorizonDistance', 10));
+    u.uFogRange.value = terrainFogRange(s.get('terrainRange', 1), usesTerrainProxy(s), MAX_HORIZON_KM);
 
     // Same live sun angles as the terrain, for differential lighting.
     const az = this.settings.get('sunAzimuth', 35), el = this.settings.get('sunElevation', 55);
@@ -1001,7 +1014,7 @@ export class FoliagePass {
     const start = this.settings.get('distantRenderStart', 1000);
     const end = Math.max(start + 200, this.settings.get('distantRenderEnd', 6000));
     const mid = Math.sqrt(start * end);
-    const captureTrees = (scatter?.hasBushCapture ?? false) || (forest?.hasSsdmCapture ?? false);
+    const captureTrees = false;
     // Keep the terrain-only shader free of tree samples and varyings, e.g.
     // in meadow worlds or when all trees on screen are impostors.
     if (captureTrees !== ('SSDM_TREES' in this.material.defines)) {
@@ -1060,7 +1073,7 @@ export class FoliagePass {
           renderer.clear(true, true, false);
           renderer.render(terrain!.group, camera);
           if (capture) {
-            if (meshesReach) { scatter?.renderCapture(renderer, camera); forest?.renderCapture(renderer, camera); }
+            if (meshesReach) { /* trees and bushes use static materials, not SSDM capture */ }
             this.resolveCapture(renderer, camera, capture, output);
             this.drawRelief(renderer, camera, capture, layer - 1, cell);
           }
@@ -1073,8 +1086,6 @@ export class FoliagePass {
       renderer.setClearColor(scene.background instanceof THREE.Color ? scene.background : 0xbcd2e6, 1);
       renderer.clear(true, true, false);
       renderer.render(scene, camera);
-      scatter?.renderCapture(renderer, camera);
-      forest?.renderCapture(renderer, camera);
 
       const near = this.nearResolved ?? this.fbo;
       if (this.nearResolved) {

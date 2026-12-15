@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { HAZE_GLSL, SKY_GLSL } from '../renderer/AtmosphereGLSL';
+import { fogUniforms, updateFogUniforms } from '../renderer/FogSettings';
 import { DISTANCE_LAYER_GLSL, limitReliefRange } from '../renderer/DistanceLayers';
 import { sunlightUniforms, SUN_SHADOW_GLSL } from '../renderer/SunlightGLSL';
 import { setSurfaceDetailPhase, SURFACE_DETAIL_GLSL } from '../renderer/SurfaceDetail';
@@ -49,7 +50,7 @@ const TILE_CELLS = 16;
 const HORIZON_CELLS = 4;
 const HORIZON_LOD = { spacing: 256, edge: 1024, radius: 16384 };
 const OUTER_HORIZON_LOD = { spacing: 1024, edge: 4096, radius: 24576 };
-const MAX_HORIZON_KM = 96;
+export const MAX_HORIZON_KM = 96;
 export const HORIZON_STITCH_FACTOR = HORIZON_LOD.spacing / 64;
 const horizonRange = (range: number, km: number) => Math.max(km * 1000, TERRAIN_RADIUS * range + 4096);
 export const terrainFogRange = (range: number, proxy: boolean, km = 10) => proxy ? horizonRange(range, km) : TERRAIN_RADIUS * range;
@@ -476,7 +477,7 @@ const FRAGMENT_GLSL = /* glsl */ `
     float shadow = sunVisibility(world, distantTreeShade(world, biome));
     vec3 color = base * (ambient * sunAmbient(shadow) * mix(0.22, 1.0, sunDaylight(uLightDir)) + 0.67 * sunDirect(uLightDir) * diff * shadow);
 
-    color = mix(skyRadiance(normalize(ray), uLightDir), color, hazeVisibility(ray, cameraPosition.y));
+    color = mix(fogColorAt(biome), color, hazeVisibilityBiome(ray, cameraPosition.y, biome));
 
     #include <logdepthbuf_fragment>
     outColor = linearToOutputTexel(vec4(color, 1.0));
@@ -628,7 +629,7 @@ const CANOPY_FRAGMENT_GLSL = /* glsl */ `
     float shadow = sunVisibility(vec3(worldXZ.x, vTile.y, worldXZ.y) + uLightDir * 0.8);
     vec3 color = litCanopy *
       (mix(0.19, 0.62, sunDaylight(uLightDir)) * sunAmbient(shadow) + sunDirect(uLightDir) * (0.42 * shadow));
-    color = mix(skyRadiance(normalize(ray), uLightDir), color, hazeVisibility(ray, cameraPosition.y));
+    color = mix(fogColorAt(biome), color, hazeVisibilityBiome(ray, cameraPosition.y, biome));
     #include <logdepthbuf_fragment>
     outColor = linearToOutputTexel(vec4(color, shellAlpha));
   }
@@ -773,7 +774,7 @@ const HORIZON_FRAGMENT_GLSL = /* glsl */ `
     vec3 lit = forest.rgb * forestLight * (mix(0.19, 0.62, sunDaylight(uLightDir)) * sunAmbient(shadow)
       + sunDirect(uLightDir) * (0.42 * shadow));
     color = mix(color, lit, forest.a);
-    color = mix(skyRadiance(normalize(ray), uLightDir), color, hazeVisibility(ray, cameraPosition.y));
+    color = mix(fogColorAt(biome), color, hazeVisibilityBiome(ray, cameraPosition.y, biome));
     #include <logdepthbuf_fragment>
     outColor = linearToOutputTexel(vec4(color, 1.0));
     outMasks = uSsdmRange == 0.0 ? surfaceMask * (1.0 - forest.a) : vec4(0.0);
@@ -813,7 +814,7 @@ export class Terrain {
   private readonly horizon: LodMesh;
   private readonly outerHorizon: LodMesh;
   private horizonEnabled = false;
-  private horizonKm = 10;
+  private horizonKm = MAX_HORIZON_KM;
   private readonly material: THREE.ShaderMaterial;
   private readonly canopyMaterial: THREE.ShaderMaterial;
   private probe?: GroundProbe;
@@ -972,7 +973,7 @@ export class Terrain {
     const sz = Math.round(this.cam.z / snap) * snap;
     const range = this.settings.get('terrainRange', 1);
     const horizon = usesTerrainProxy(this.settings);
-    const horizonKm = this.settings.get('terrainHorizonDistance', 10);
+    const horizonKm = MAX_HORIZON_KM;
     if (sx !== this.snapX || sz !== this.snapZ || range !== this.range || this.horizonEnabled !== horizon || this.horizonKm !== horizonKm) {
       this.horizonEnabled = horizon;
       this.horizonKm = horizonKm;
@@ -1018,6 +1019,7 @@ export class Terrain {
     u.uDetailAmount.value = detail;
     u.uAlpineRock.value = s.get('alpineRock', 0) > 0;
     updateBiomeUniforms(s, u);
+    updateFogUniforms(s, u);
     this.cullDirty ||= u.uForestEnabled.value !== (s.get('forestEnabled') > 0);
     updateForestUniforms(s, u);
     const baseTint: THREE.Color = u.uGrassColor.value;
@@ -1092,6 +1094,7 @@ export class Terrain {
         ...this.waterField,
         uSandRelief: { value: new THREE.Vector4() },
         ...biomeUniforms(),
+        ...fogUniforms(),
         ...forestUniforms(),
         ...sunlightUniforms(),
         uBiomeGrassTint: { value: BIOMES.map(() => new THREE.Color()) },
@@ -1281,7 +1284,7 @@ export class Terrain {
   /** Shared live inputs for terrain-anchored geometry and atmospheric haze. */
   surfaceUniforms(): Record<string, THREE.IUniform> {
     const u = this.material.uniforms;
-    const keys = [...ELEVATION_UNIFORMS, 'uSandWidths', 'uLightDir', 'uFogDensity', 'uFogRange', 'uHorizonHaze', 'uDistanceLayer', 'uDistanceSplit', 'uSurfaceGrain',
+    const keys = [...ELEVATION_UNIFORMS, 'uSandWidths', 'uLightDir', 'uFogDensity', 'uFogRange', 'uHorizonHaze', 'uGlobalFogColor', 'uFogColor', 'uFogStrength', 'uDistanceLayer', 'uDistanceSplit', 'uSurfaceGrain',
       'uBiomeScale', 'uBiomeSeed', 'uFallbackBiome', 'uBiomeClimateMasks', 'uBiomeSnow', 'uBiomeSurface', 'uBiomeGrass', 'uAlpineRock', 'uHorizonTerrain',
       'uForestEnabled', 'uForestProfiles', 'uForestHorizon', 'uCanopyPixelFactor', 'uCanopyRasterFactor',
       'uTreeRules', 'uTreeSize', 'uTreeCrown', 'uTreeCanopy', 'uForestFloor', 'uForestCastShadows', 'uCanopyScale',

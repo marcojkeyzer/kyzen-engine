@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import type { Settings } from '../../settings/Settings';
 import { BIOMES, biomeSettingKey } from '../../settings/Biomes';
-import { CANOPY_START_DISTANCE, elevationKey, TERRAIN_RADIUS, type Terrain } from '../../world/Terrain';
+import { CANOPY_START_DISTANCE, elevationKey, type Terrain } from '../../world/Terrain';
 import { FOREST_FIELD_GLSL, GROVE_CARD_START, GROVE_CARD_END, GROVE_VARIANTS, groveNoise as groves, TREE_HEIGHT_GROVE, TREE_HEIGHT_RANDOM, TREE_MIN_HEIGHT, TREE_SITE_SPACING, TREE_WIDTH_BASE, TREE_WIDTH_GROVE, TREE_WIDTH_RANDOM, treeRandom as random, treeSiteProbability } from '../../world/ForestField';
 import { HAZE_GLSL, SKY_GLSL } from '../AtmosphereGLSL';
 import { DISTANCE_LAYER_GLSL } from '../DistanceLayers';
@@ -27,13 +27,16 @@ const BANDS = [
   { step: 16, radius: 1180, blend: 330 },
   { step: 24, radius: 1800, blend: 470 },
   // The last sparse cards hand off to depth-baked whole stands.
-  { step: 40, radius: GROVE_CARD_START, blend: GROVE_CARD_END - GROVE_CARD_START },
+  { step: 40, radius: GROVE_CARD_START, blend: 680 },
+  // Continue the card LOD to the full 10 km reach. Wider strides and the
+  // distance density roll below keep the additional far cards bounded.
+  { step: 64, radius: 6200, blend: 1000 },
+  { step: 96, radius: 9000, blend: 1000 },
 ];
 const ORIGIN_STEP = 64;
 const SCALE_MAX = 1.15;
-const groveFadeStart = (reach: number) => Math.min(GROVE_CARD_START, reach * 0.80);
 const individualReach = (settings: Settings) => Math.min(GROVE_CARD_END,
-  settings.get('forestDetailDistance', 1800), TERRAIN_RADIUS * settings.get('terrainRange', 1));
+  settings.get('forestDetailDistance', 1800));
 // Stagger whole-tree mesh/card switches over a broad, size-relative band.
 // Sharing the same threshold preserves silhouettes without a forest-wide pop.
 const MESH_FADE_START = 48;
@@ -437,7 +440,8 @@ const FRAGMENT = /* glsl */ `
         float shadow = sunVisibility(shadowSample);
       #endif
       rgb *= mix(0.19, 0.62, sunDaylight(uLightDir)) * sunAmbient(shadow) + sunDirect(uLightDir) * (0.42 * shadow);
-      vec3 hazed = mix(skyRadiance(normalize(vRay), uLightDir), rgb, hazeVisibility(vRay, cameraPosition.y));
+      int fogBiome = vTreeMaterialTag / ${TREE_SLOTS};
+      vec3 hazed = mix(fogColorAt(fogBiome), rgb, hazeVisibilityBiome(vRay, cameraPosition.y, fogBiome));
       outColor = linearToOutputTexel(vec4(hazed, 1.0));
       #ifdef FOREST_CAPTURE
         outTreeNormal = vec4(encodeTreeNormal(normalize(vTreeMaterialNormal)), encodeTreeBend(vCaptureBend));
@@ -559,7 +563,8 @@ const FAR_FRAGMENT = /* glsl */ `
     // Far cards sit beyond the useful local shadow footprint. Skip the shadow
     // lookup entirely; it is a full-screen texture fetch for a five-pixel tree.
     rgb *= mix(0.19, 0.62, sunDaylight(uLightDir)) * sunAmbient(1.0) + sunDirect(uLightDir) * 0.42;
-    vec3 hazed = mix(skyRadiance(normalize(vRay), uLightDir), rgb, hazeVisibility(vRay, cameraPosition.y));
+    int fogBiome = vTreeMaterialTag / ${TREE_SLOTS};
+      vec3 hazed = mix(fogColorAt(fogBiome), rgb, hazeVisibilityBiome(vRay, cameraPosition.y, fogBiome));
     outColor = linearToOutputTexel(vec4(hazed, 1.0));
   }
 `;
@@ -1063,8 +1068,6 @@ export class Forest {
     const farCards = this.farCards;
     for (const b of [batches[0], batches[1], ...(farCards ? [farCards] : [])]) { b.count = 0; b.dirty = false; }
     const { x: eyeX, y: eyeZ } = this.lodEye;
-    const shortenHandoff = range < GROVE_CARD_END;
-    const groveStart = groveFadeStart(range);
     this.localCardCount = 0;
     let cardSpanCount = 0;
     this.cardViewDirty = true;
@@ -1089,18 +1092,15 @@ export class Forest {
         // pick the same world site it is never drawn twice at the seam.
         if (stable < bandFade(d, band)) continue;
         if (band > 0 && stable >= bandFade(d, band - 1)) continue;
-        // Low terrain ranges truncate one of the intermediate bands. Roll
-        // independently of the band handoff so the joined density fades once.
-        if (shortenHandoff && d > groveStart && random(Math.floor(wx / TREE_SITE_SPACING),
-          Math.floor(wz / TREE_SITE_SPACING), seed + 5309) < THREE.MathUtils.smoothstep(d, groveStart, range)) continue;
         // Thin far impostors before they reach the vertex/fragment pipeline.
         // The roll is stable per world cell, so cards do not flicker while the
         // camera moves and the remaining trees keep their exact positions.
         const densityStart = band === 0 ? CARD_NEAR_START : CARD_FAR_START;
         const densityEnd = band === 0 ? BANDS[0].radius : range;
-        const minDensity = band === 0 ? CARD_NEAR_DENSITY : CARD_FAR_DENSITY;
-        const farDensity = THREE.MathUtils.lerp(1, minDensity,
-          THREE.MathUtils.smoothstep(d, densityStart, densityEnd));
+        const baseDensity = band === 0 ? CARD_NEAR_DENSITY : CARD_FAR_DENSITY;
+        const farDensity = THREE.MathUtils.lerp(1, baseDensity,
+          THREE.MathUtils.smoothstep(d, densityStart, densityEnd))
+          * (0.42 + 0.58 * (1 - THREE.MathUtils.smoothstep(d, 2000, 10000)));
         if (farDensity < 1 && random(Math.floor(wx / TREE_SITE_SPACING),
           Math.floor(wz / TREE_SITE_SPACING), seed + 6101) > farDensity) continue;
         const height = trees[i + 2], width = trees[i + 3];
@@ -1379,7 +1379,7 @@ export class Forest {
     const farVisible = farActive && this.farCards ? this.visibleCards(camera, this.farCards, true, true) : undefined;
     if (visible) cards.geometry = visible;
     if (farCards && farVisible) farCards.geometry = farVisible;
-    const prepass = !!visible && this.settings.get('treeDepthPrepass', 1) > 0;
+    const prepass = !!visible && this.settings.get('treeDepthPrepass', 0) > 0;
     if (prepass) {
       // Alpha-tested depth prepass. Terrain depth already rejects most of
       // the forest; this rejects overlapping cards before the expensive

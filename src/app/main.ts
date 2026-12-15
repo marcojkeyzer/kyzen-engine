@@ -9,7 +9,7 @@ import { Settings, DEFAULT_SETTINGS } from '../engine/settings/Settings';
 import { SettingsPanel } from '../engine/ui/SettingsPanel';
 import { initShortcutGuard } from '../engine/ui/ShortcutGuard';
 import { Terrain } from '../engine/world/Terrain';
-import { createBuiltInSceneActions, createCustomPreset, createSceneLibrary } from './scenePresets';
+import { createBuiltInSceneActions, createSceneLibrary } from './scenePresets';
 import './style.css';
 
 const app = document.getElementById('app');
@@ -43,7 +43,7 @@ syncPlayer();
 
 // Tweakable settings UI (D5) — reads the same store terrain/shader use.
 const sceneActions = createBuiltInSceneActions(settings, cam);
-const panel = settingsPanel = new SettingsPanel(settings, sceneActions, createCustomPreset(settings, cam), createSceneLibrary(settings, cam));
+const panel = settingsPanel = new SettingsPanel(settings, sceneActions, createSceneLibrary(settings, cam));
 app.appendChild(panel.el);
 
 // Top-left toolbar: reset camera + fullscreen toggle.

@@ -10,7 +10,7 @@ export const TREE_SITE_SPACING = 8;
 export const GROVE_PATCH_SPAN = 64;
 export const GROVE_VARIANTS = 2;
 export const GROVE_CARD_START = 2830;
-export const GROVE_CARD_END = 3510;
+export const GROVE_CARD_END = 10000;
 // Shared with the canopy shader so CPU and GPU plant the same crown sizes.
 export const TREE_MIN_HEIGHT = 12;
 export const TREE_HEIGHT_RANDOM = 13;
