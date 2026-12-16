@@ -1,0 +1,96 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "view.glsl"
+#include "world-noise.glsl"
+#include "height.glsl"
+#include "ocean-field.glsl"
+#include "grass-field.glsl"
+#include "biome.glsl"
+#include "cloud.glsl"
+#include "rock-eligibility.glsl"
+layout(local_size_x=64) in;
+#include "vegetation-roots.glsl"
+#include "forest-field.glsl"
+#include "forest-floor.glsl"
+#include "inland-field.glsl"
+#include "clipmap-surface.glsl"
+
+void main() {
+    const int side = 64;
+    const uint slot = gl_GlobalInvocationID.x;
+    // An invocation can append at most one root. Reject invocations beyond
+    // both storage capacity and the three declared tiers before the atomic,
+    // so an oversized future dispatch cannot inflate the indirect count.
+    if (slot >= GRASS_CAPACITY || slot >= 3u*GRASS_NEAR) return;
+    uint tier = slot/GRASS_NEAR;
+    bool near = tier == 0u;
+    bool field = tier == 2u;
+    float spacing = near ? .30 : field ? 1.55 : .61;
+    uint id = slot % GRASS_NEAR;
+    ivec2 cell = ivec2(floor(view.eye.xz/spacing)) + ivec2(int(id & 63u), int(id >> 6u)) - side/2;
+    uvec2 key = uvec2(cell) ^ uvec2(uint(view.world.x)*223u + tier*37u);
+    float seed = grassRandom(key + uvec2(9,47));
+    if (seed >= view.terrain.w) return;
+    vec2 jitter = vec2(grassRandom(key + uvec2(41,31)),grassRandom(key + uvec2(92,14)));
+    vec2 p = (vec2(cell) + mix(vec2(0.13),vec2(0.87),jitter))*spacing;
+    vec2 offset = p - view.eye.xz;
+    float distanceXZ = length(offset);
+    float reach = field ? 47.0 : 19.2;
+    float handoff = smoothstep(6.4,9.1,distanceXZ);
+    float fieldBlend = smoothstep(13.0,19.2,distanceXZ);
+    float weight = near ? 1.0-handoff : field ? fieldBlend*(1.0-smoothstep(35.0,reach,distanceXZ)) : handoff*(1.0-fieldBlend);
+    if (distanceXZ >= reach || weight <= 0.01 || (abs(view.forward.y) < 0.61 && dot(offset,view.forward.xz) < -1.3)) return;
+    // The continuous grove field biases clumps toward the forest floor while
+    // leaving the same fixed three-tier slots and 47 m field reach unchanged.
+    float grove = forestFloorCoverage(p);
+    float select = (near ? max(weight,0.55) : sqrt(weight)) * (1.0 + 0.85*grove);
+    if (grassRandom(key+uvec2(49,27)) > min(1.0,select)) return;
+    // Only roots within 36 m vertically survive the final projection test.
+    // Bound the maximum clip W before running the three height evaluations.
+    float maxW = dot(offset,view.forward.xz) + 36.1*abs(view.forward.y);
+    if (maxW < -0.75 || abs(dot(offset,view.right.xz))*view.right.w > max(0.0,maxW)+1.71) return;
+    // Wet shoreline carving is not grass habitat. Keep the roots out of it.
+    float coast = view.sun.w > 0.5 ? oceanCoast(p,uint(view.world.x)) : 1e6;
+    if (coast < 34.0) return;
+    // Inland water uses the same masks and stage as terrain carving and the
+    // water draw. The cheap mask reject runs before the three-vertex terrain
+    // sample; the depth test after it catches shallow bank roots.
+    float inlandWet = 0.0;
+    if (inlandEnabled(view.scene.y)) {
+        inlandWet = inlandWaterMask(p,view.world.yz).x;
+        if (inlandWet > 0.10) return;
+    }
+    float cover = noise(p*0.39 + vec2(41,13));
+    if (cover < 0.21) return;
+
+    // Match the morphed triangles, including the diagonal and ring seams.
+    vec3 terrain = renderedTerrain(p,uint(view.world.x));
+    float y = terrain.x;
+    if (inlandWet > 0.0 && y <= inlandStage + 0.12) return;
+    if (y > 175.0 || abs(y-view.eye.y) > 36.0 || max(abs(terrain.y),abs(terrain.z)) > 0.62) return;
+    float up = inversesqrt(1.0+dot(terrain.yz,terrain.yz));
+    vec3 normal = vec3(-terrain.y*up,up,-terrain.z*up);
+    // The material's hard-rock habitat is the same 3D seeded field. Grass must
+    // not root on pixels the terrain already reads as stone, including ledges
+    // where an outcrop breaks through an otherwise gentle slope.
+    if (rockCover(vec3(p.x,y,p.y),normal,max(spacing,0.35)) > 0.62) return;
+    vec3 root = vec3(p.x,y,p.y);
+    vec4 projected = project(root-view.eye.xyz);
+    if (projected.w < -0.75 || any(greaterThan(abs(projected.xy),vec2(max(0.0,projected.w)+1.7)))) return;
+    const vec3 grass[] = vec3[](vec3(0.094,0.151,0.031), vec3(0.225,0.194,0.073),
+                              vec3(0.076,0.162,0.044), vec3(0.135,0.161,0.068));
+    int biome = worldBiome(p,view.world.x);
+    float floorCover = forestDensity() > 0.0 ? grove*forestHabitat(y,up,coast) : 0.0;
+    float scale = 0.56 + 0.57*cover + 0.24*jitter.x;
+    scale *= mix(0.94,1.13,floorCover);
+    vec3 bladeTint = mix(grass[biome],forestUnderstoryColor(biome),(0.30+0.18*jitter.x)*floorCover);
+    uint outputIndex = atomicAdd(vegetation.drawInfo[0].y,1u);
+    vegetation.field[outputIndex].root = vec4(root,field ? -scale : scale);
+    // The vertex shader needs the exact local ground plane for planted feet.
+    // Tuft.haze is otherwise unused by grass, so carry the normal there rather
+    // than widening the root or spending the per-instance jitter in tint.a.
+    vegetation.field[outputIndex].haze = vec4(normal,0.0);
+    float shade = forestFloorLight(root,up,coast,distanceXZ);
+    float brightness = 0.047 + sunDaylight()*(0.37 + 0.63*cloudSunlight(root)*shade);
+    vegetation.field[outputIndex].tint = vec4(bladeTint * brightness * (0.76 + 0.53*jitter.y),jitter.x);
+}

@@ -1,0 +1,536 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "view.glsl"
+#include "world-noise.glsl"
+#include "height.glsl"
+#include "ocean-field.glsl"
+#include "grass-field.glsl"
+#include "vegetation-roots.glsl"
+#include "forest-field.glsl"
+#include "biome.glsl"
+#include "cloud.glsl"
+#include "inland-field.glsl"
+#include "clipmap-surface.glsl"
+layout(local_size_x=64) in;
+layout(constant_id = 0) const uint MODELS_ENABLED = 1u;
+
+// The grove grade is an 11-bit pair. The old +/-0.60 range covered only 31 deg
+// and visibly flattened steep planted slopes; +/-2.0 still covers the
+// habitat's maximum useful gradient (up ~0.45) at ~0.004 grade resolution.
+const float groveSlopeLimit = 2.0;
+
+// A 40 m grove cell is the handoff group. Individuals and the baked grove
+// card that replaces them resolve the same cell site, distance and placement
+// tests, so an individual disappears only when its grove card is really drawn.
+ivec2 groveHandoffCell(vec2 p) { return ivec2(floor(p/groveSpacing)); }
+vec2 groveHandoffCenter(ivec2 cell) { return (vec2(cell) + .5)*groveSpacing; }
+struct GroveSite {
+    ivec2 cell;
+    vec2 center;
+    vec2 jitter;
+    vec2 p;
+    vec2 offset;
+    float distanceXZ;
+};
+GroveSite groveSite(ivec2 cell, uint seed) {
+    GroveSite site;
+    site.cell = cell;
+    site.center = groveHandoffCenter(cell);
+    site.jitter = vec2(groveHash(cell,seed+3127u),groveHash(cell,seed+9331u));
+    site.p = (vec2(cell)+mix(vec2(.23),vec2(.77),site.jitter))*groveSpacing;
+    site.offset = site.p-view.eye.xz;
+    site.distanceXZ = length(site.offset);
+    return site;
+}
+float groveHandoffRoll(ivec2 cell, uint seed) {
+    return groveHash(cell, seed + 525u);
+}
+float groveHandoffFade(float distanceXZ) {
+    return smoothstep(forestFadeStart, forestCardEnd, distanceXZ);
+}
+float grovePlacementFade(float distanceXZ, float end) {
+    return groveHandoffFade(distanceXZ)*(1.0-smoothstep(groveFadeDistance(end),end,distanceXZ));
+}
+
+// The same inland mask and stage used by terrain carving and inland-water.
+// Placement rejects channels and lake basins before the exact terrain sample;
+// internal banks stay plantable because the mask is low only outside the bed.
+bool inlandWetSite(vec2 p) {
+    return view.scene.y < 0.0 && inlandWaterMask(p,view.world.yz).x > 0.08;
+}
+
+// Near understory uses the existing 5.5 m individual-tree lattice, one
+// candidate per cell, with its own stable jitter/hash. The 55 m reach and
+// [.08,.92] in-cell offset bound this to at most 21x21 = 441 candidates even
+// before density/habitat rejection. The existing mature near-mesh threshold
+// (146 m + up to 15 m jitter) is bounded by 60x60 = 3600 cells, so the hard
+// worst-case near writes are 3600 + 441 = 4041 < TREE_NEAR_CAPACITY (4096).
+// Projection-dependent padding only changes culling, never these lattice
+// bounds or the appendNear capacity check.
+const float shrubReach = 55.0;
+const float shrubFadeStart = 43.0;
+const float shrubSiteSpacing = 5.5;
+const float shrubTrunkClearance = 1.35;
+
+// Convert a world-space radius to the projection units of each screen axis.
+// The support radius sqrt(scale^2+1) also includes the radius' forward
+// component, so this never shrinks below the original world-space bound at
+// wide FOV and grows correctly at the 50-degree narrow end.
+vec2 clipRadius(float worldRadius) {
+    vec2 scale = vec2(view.right.w,view.up.w);
+    return worldRadius*sqrt(scale*scale+1.0);
+}
+
+bool possibleView(vec2 p, vec2 offset, float pad);
+
+// Capacity-checked append into the shared near-tree slab. The CPU indirect
+// count is never widened; if an unlikely race reaches the slab end, mature
+// placement falls back to its card tier and a shrub is simply skipped.
+bool appendNear(out uint index) {
+    uint current = vegetation.drawInfo[1].y;
+    for (uint i = 0u; i < 64u; ++i) {
+        if (current >= TREE_NEAR_CAPACITY) return false;
+        uint observed = atomicCompSwap(vegetation.drawInfo[1].y,current,current+1u);
+        if (observed == current) {
+            index = TREE_NEAR_BASE + current;
+            return true;
+        }
+        current = observed;
+    }
+    return false;
+}
+
+
+const float MODEL_RANGE = 92.0;
+
+// Capacity-checked append into one baked-model variant slab. modelCmd words
+// follow drawInfo: per variant a VkDrawIndexedIndirectCommand whose
+// instanceCount word lives at 1 + variant*5.
+bool appendModel(uint variant, out uint slot) {
+    if (MODELS_ENABLED == 0u) return false;
+    uint at = 1u + variant * 5u;
+    uint current = vegetation.modelCmd[at];
+    for (uint i = 0u; i < 64u; ++i) {
+        if (current >= MODEL_CAP[variant]) return false;
+        uint observed = atomicCompSwap(vegetation.modelCmd[at], current, current + 1u);
+        if (observed == current) {
+            slot = MODEL_BASE + MODEL_OFFSET[variant] + current;
+            return true;
+        }
+        current = observed;
+    }
+    return false;
+}
+
+// Understory shrub/sapling. It shares the near mesh draw with mature trees:
+// a negative root.w selects the shrub articulation in tree.vert, while the
+// sign of tint.w keeps the existing needle/broadleaf convention. The
+// magnitude of tint.w stores one of four stable shrub species bands plus a
+// continuous sub-random so shape, palette and height vary per site.
+bool placeShrub(ivec2 cell, uint seed) {
+    vec2 jitter = vec2(groveHash(cell,seed+17011u),groveHash(cell,seed+17107u));
+    vec2 p = (vec2(cell)+mix(vec2(.08),vec2(.92),jitter))*shrubSiteSpacing;
+    vec2 offset = p-view.eye.xz;
+    float distanceXZ = length(offset);
+    if (distanceXZ <= 2.5 || distanceXZ >= shrubReach) return false;
+    // Stable per-shrub drop-out through the 43..55 m band; no distant blob is
+    // ever emitted because placement itself stops at shrubReach.
+    float lod = 1.0-smoothstep(shrubFadeStart,shrubReach,distanceXZ);
+    if (groveHash(cell,seed+17239u) >= lod) return false;
+    // Keep the root away from the mature stem/root plate of the same cell.
+    // This compares the two stable site layouts even when the mature site is
+    // rejected later, so shrubs do not stack onto every trunk.
+    vec2 matureJitter = vec2(groveHash(cell,seed+2701u),groveHash(cell,seed+3115u));
+    vec2 matureP = (vec2(cell)+mix(vec2(.09),vec2(.91),matureJitter))*shrubSiteSpacing;
+    if (distance(p,matureP) < shrubTrunkClearance) return false;
+    if (!possibleView(p,offset,10.0)) return false;
+    vec2 field = groveField(p);
+    float cover = groveCoverage(field.x,p);
+    // Thicken along the woodland margin while still keeping understory in
+    // closed stands; open ground and the starter meadow stay clear.
+    float edge = 4.0*cover*(1.0-cover);
+    float shrubCoverage = cover*(.32+.68*edge);
+    float roll = groveHash(cell,seed+17351u);
+    if (roll >= shrubCoverage) return false;
+    float coast = view.sun.w > 0.5 ? oceanCoast(p,seed) : 1e6;
+    if (coast < 21.0) return false;
+    if (inlandWetSite(p)) return false;
+    // Same exact morphed terrain sample as mature roots and the rendered mesh.
+    vec3 ground = renderedTerrain(p,seed);
+    float y = ground.x;
+    float up = inversesqrt(1.0+dot(ground.yz,ground.yz));
+    if (groveHash(cell,seed+17443u) > forestHabitat(y,up,coast)) return false;
+    int biome = worldBiome(p,view.world.x);
+    float kindHash = groveHash(cell,seed+17551u);
+    uint kind = uint(min(3.0,floor(kindHash*4.0)));
+    float needleChance = biome == 3 ? .32 : (biome == 2 ? .16 : .09);
+    bool needle = groveHash(cell,seed+17657u) < needleChance;
+    float size = groveHash(cell,seed+17761u);
+    float h;
+    if (kind == 0u) h = 1.10+.60*size;       // low spreading shrub
+    else if (kind == 1u) h = 1.55+.85*size;  // dense rounded shrub
+    else if (kind == 2u) h = 2.70+1.65*size; // slender sapling
+    else h = 1.95+1.20*size;                 // taller airy shrub
+    vec3 leaves = treePalette(biome,needle);
+    if (!needle) {
+        if (kind == 0u) leaves *= vec3(1.28,1.12,.74);
+        else if (kind == 1u) leaves *= vec3(.92,1.12,.84);
+        else if (kind == 2u) leaves *= vec3(1.12,1.05,.76);
+        else leaves *= vec3(.84,1.16,.98);
+    } else {
+        leaves *= kind == 2u ? vec3(.96,1.06,1.0) : vec3(.88,1.08,.92);
+    }
+    vec3 center = vec3(p.x,y+.45*h,p.y);
+    leaves *= (.78+.44*size) * (.08 + sunDaylight()*(.45+.47*cloudSunlight(center)));
+    // Shrubs sit on the terrain rather than at the mature -0.48 m sink.
+    vec3 root = vec3(p.x,y-min(.18,.05*h),p.y);
+    vec4 clip = project(center - view.eye.xyz);
+    // Widest low-spreading shrub is ~1.65x local reach; keep a safe margin.
+    // Clip X/Y are projection units, so convert the world-space reach on each
+    // screen axis. Clip W stays the world-space forward depth.
+    float depthBound = 2.05*h;
+    vec2 clipBound = clipRadius(depthBound);
+    if (clip.w < -depthBound || any(greaterThan(abs(clip.xy), vec2(max(0.0,clip.w)) + clipBound))) return false;
+    if (MODELS_ENABLED != 0u && materialTier() > 0.5) {
+        uint variant = needle ? (kind == 2u ? 10u : 3u) : (8u + kind);
+        uint slot;
+        if (appendModel(variant, slot)) {
+            float sub = groveHash(cell,seed+17863u);
+            vec3 modelTint = leaves * 1.25;
+            float encoded = (float(variant)+.05+.90*sub)/float(MODEL_VARIANTS);
+            vegetation.field[slot].root = vec4(root,-h);
+            vegetation.field[slot].tint = vec4(modelTint,(needle ? -1.0 : 1.0)*encoded);
+            vegetation.field[slot].haze = hazeTerms(center-view.eye.xyz);
+            return true;
+        }
+    }
+    uint index;
+    if (!appendNear(index)) return false;
+    float variant = groveHash(cell,seed+17863u);
+    float encoded = (float(kind)+.05+.90*variant)*.25;
+    vegetation.field[index].root = vec4(root,-h);
+    vegetation.field[index].tint = vec4(leaves,(needle ? -1.0 : 1.0)*encoded);
+    vegetation.field[index].haze = hazeTerms(center-view.eye.xyz);
+    return true;
+}
+
+
+bool placeGroundPlant(ivec2 cell, uint seed) {
+    if (MODELS_ENABLED == 0u || materialTier() <= 0.5) return false;
+    vec2 jitter = vec2(groveHash(cell,seed+18013u),groveHash(cell,seed+18107u));
+    vec2 p = (vec2(cell)+mix(vec2(.12),vec2(.88),jitter))*shrubSiteSpacing;
+    vec2 offset = p-view.eye.xz;
+    float distanceXZ = length(offset);
+    if (distanceXZ <= 1.2 || distanceXZ >= 22.0) return false;
+    float reach = 1.0 - smoothstep(14.0, 22.0, distanceXZ);
+    vec2 field = groveField(p);
+    float cover = groveCoverage(field.x,p);
+    if (cover <= 0.0) return false;
+    float density = reach * clamp(cover*1.7, 0.0, 1.0);
+    if (groveHash(cell,seed+18239u) >= density) return false;
+    if (!possibleView(p,offset,3.0)) return false;
+    float coast = view.sun.w > 0.5 ? oceanCoast(p,seed) : 1e6;
+    if (coast < 21.0) return false;
+    if (inlandWetSite(p)) return false;
+    vec3 ground = renderedTerrain(p,seed);
+    float y = ground.x;
+    float up = inversesqrt(1.0+dot(ground.yz,ground.yz));
+    if (groveHash(cell,seed+18353u) > forestHabitat(y,up,coast)) return false;
+    float vhash = groveHash(cell,seed+18409u);
+    uint variant = 12u + uint(min(2.0,floor(vhash*3.0)));
+    float size = groveHash(cell,seed+18523u);
+    float h = mix(.22,.48,size);
+    vec3 center = vec3(p.x,y+.5*h,p.y);
+    vec4 clip = project(center - view.eye.xyz);
+    float depthBound = 1.4*h;
+    vec2 clipBound = clipRadius(depthBound);
+    if (clip.w < -depthBound || any(greaterThan(abs(clip.xy), vec2(max(0.0,clip.w)) + clipBound))) return false;
+    uint slot;
+    if (!appendModel(variant, slot)) return false;
+    float sub = groveHash(cell,seed+18637u);
+    float day = .08 + sunDaylight()*(.45+.47*cloudSunlight(center));
+    float warm = .90+.20*groveHash(cell,seed+18749u);
+    vec3 modelTint = vec3(warm, .97+.08*size, 1.05-.12*size) * day * 1.45;
+    float encoded = (float(variant)+.05+.90*sub)/float(MODEL_VARIANTS);
+    vegetation.field[slot].root = vec4(p.x, y-min(.05,.12*h), p.y, -h);
+    vegetation.field[slot].tint = vec4(modelTint, encoded);
+    vegetation.field[slot].haze = hazeTerms(center-view.eye.xyz);
+    return true;
+}
+
+bool possibleView(vec2 p, vec2 offset, float pad) {
+    float basin = smoothstep(130.0,370.0,length(p));
+    float ceiling = 10.34*view.terrain.x + 1.10*view.terrain.y*basin;
+    if (view.sun.w > 0.5) ceiling = max(27.0,ceiling) + 40.0;
+    vec2 vertical = vec2(-4.0*view.terrain.x-1.0, min(605.0,ceiling)+12.0) - view.eye.y;
+    vec2 z = dot(offset,view.forward.xz) + vertical*view.forward.y;
+    float zMax = max(z.x,z.y);
+    // Clip W is the world-space forward depth, so the depth term is already
+    // in projection units. Only convert the world-space pad into the separate
+    // X/Y projection units; never multiply the depth by the projection scale.
+    float depth = max(0.0,zMax);
+    vec2 clipPad = clipRadius(pad);
+    vec2 clipY = (dot(offset,view.up.xz)+vertical*view.up.y)*view.up.w;
+    return !(zMax < -pad || abs(dot(offset,view.right.xz))*view.right.w > depth+clipPad.x ||
+        min(clipY.x,clipY.y) > depth+clipPad.y || max(clipY.x,clipY.y) < -depth-clipPad.y);
+}
+
+// Shared grove-card eligibility. Individual removal and grove placement call
+// this with the same site, so coverage, coast, habitat and the conservative
+// frustum bound cannot disagree. The exact morphed height is queried only
+// after the cheap roll and view tests have kept the group.
+bool groveCanPlace(GroveSite site, float fade, uint seed, out vec3 ground, out float scale, out vec2 field) {
+    float roll = groveHandoffRoll(site.cell,seed);
+    // Coverage cannot exceed the density, so reject before evaluating the
+    // warped grove field when the group has not started its handoff.
+    if (roll >= min(fade,forestDensity()) ||
+        (abs(view.forward.y) < .42 && dot(site.offset,view.forward.xz) < -40.0) ||
+        !possibleView(site.p,site.offset,64.0)) return false;
+    field = groveField(site.center);
+    float coverage = groveCoverage(field.x,site.center);
+    if (roll >= min(fade,coverage)) return false;
+    float coast = view.sun.w > 0.5 ? oceanCoast(site.p,seed) : 1e6;
+    if (coast < 21.0) return false;
+    if (inlandWetSite(site.p)) return false;
+    ground = renderedTerrain(site.p,seed);
+    float y = ground.x;
+    if (groveHash(site.cell,seed+613u) > forestHabitat(y,inversesqrt(1.0+dot(ground.yz,ground.yz)),coast)) return false;
+    // Age drives card height within the same envelope as before. The baked
+    // GROUND offset is 0.29 shell units, so the pivot follows the scale.
+    float age = forestAge(field,site.jitter.x);
+    scale = 21.0 + 7.0*clamp(.62*age + .38*site.jitter.y,0.0,1.0);
+    vec3 center = vec3(site.p.x,y+.29*scale,site.p.y);
+    vec4 clip = project(center - view.eye.xyz);
+    // Widest card corner: 1.48 * 0.92 of an upright card, plus the high-view
+    // card's horizontal up vector, plus the terrain tilt along both axes.
+    // The clip-space projection scale must be included in the bound.
+    vec2 gradeSlope = clamp(ground.yz,vec2(-groveSlopeLimit),vec2(groveSlopeLimit));
+    const float highSin = .8290376; // sin(56 deg), the steep grove elevation
+    const float reach = 1.48*.92*sqrt(1.0+highSin*highSin);
+    float bound = scale*sqrt(reach*reach + (.92 + length(gradeSlope)*reach)*(.92 + length(gradeSlope)*reach));
+    bound *= max(view.right.w,view.up.w);
+    return !(clip.w < -bound || any(greaterThan(abs(clip.xy),vec2(max(0.0,clip.w)) + bound)));
+}
+
+void placeGrove(uint id, uint seed) {
+    float end = groveEndDistance();
+    uint side = groveGridSide(end);
+    if (id >= side*side) return;
+    ivec2 cell = ivec2(floor(view.eye.xz/groveSpacing)) + ivec2(int(id % side),int(id / side)) - int(side/2u);
+    GroveSite site = groveSite(cell,seed);
+    float d2 = dot(site.offset,site.offset);
+    if (d2 <= forestFadeStart*forestFadeStart || d2 >= end*end) return;
+    float fade = grovePlacementFade(site.distanceXZ,end);
+    vec3 ground;
+    float scale;
+    vec2 field;
+    if (!groveCanPlace(site,fade,seed,ground,scale,field)) return;
+    float y = ground.x;
+    vec3 center = vec3(site.p.x,y+.29*scale,site.p.y);
+    float age = forestAge(field,site.jitter.x);
+    float tint = (.08 + sunDaylight()*(.45+.47*cloudSunlight(center)))
+        * (.88+.26*site.jitter.y) * mix(.90,1.08,age);
+    vec2 gradeSlope = clamp(ground.yz,vec2(-groveSlopeLimit),vec2(groveSlopeLimit));
+    uvec2 grade = uvec2(round((gradeSlope+groveSlopeLimit)*(1023.0/(2.0*groveSlopeLimit))));
+    uint index = GROVE_CARD_BASE + atomicAdd(vegetation.drawInfo[4].y,1u);
+    vegetation.field[index].root = vec4(center,scale);
+    vegetation.field[index].tint = vec4(tint,float(worldBiome(site.p,view.world.x)),y,float(grade.x + 1024u*grade.y));
+    vegetation.field[index].haze = hazeTerms(center-view.eye.xyz);
+}
+
+// The outer tier is pure added relief: individual cards end at 520 m, so
+// there is no handoff to preserve. It still roots on the same rendered
+// triangles as the terrain draw (never a displaced or cached height snapshot).
+void placeOuterGrove(uint id, uint seed) {
+    float end = groveOuterEndDistance();
+    uint side = groveOuterGridSide(end);
+    if (id >= side*side) return;
+    ivec2 cell = ivec2(floor(view.eye.xz/groveOuterSpacing)) + ivec2(int(id % side),int(id / side)) - int(side/2u);
+    vec2 jitter = vec2(groveHash(cell,seed+7301u),groveHash(cell,seed+7919u));
+    vec2 p = (vec2(cell) + mix(vec2(.23),vec2(.77),jitter))*groveOuterSpacing;
+    vec2 offset = p-view.eye.xz;
+    float distanceXZ = length(offset);
+    float start = groveOuterStart();
+    if (distanceXZ <= start || distanceXZ >= end ||
+        (abs(view.forward.y) < .42 && dot(offset,view.forward.xz) < -80.0)) return;
+    float fade = groveOuterPlacementFade(distanceXZ,end);
+    float roll = groveHash(cell,seed+8053u);
+    // Same early coverage/density rejection as the regular tier: the group
+    // fades by dropping whole lattice cards, never by stretching the atlas.
+    if (roll >= min(fade,forestDensity())) return;
+    if (!possibleView(p,offset,160.0)) return;
+    vec2 field = groveField(p);
+    float coverage = groveCoverage(field.x,p);
+    if (roll >= min(fade,coverage)) return;
+    float coast = view.sun.w > 0.5 ? oceanCoast(p,seed) : 1e6;
+    if (coast < 21.0) return;
+    if (inlandWetSite(p)) return;
+    vec3 ground = renderedTerrain(p,seed);
+    float y = ground.x;
+    float up = inversesqrt(1.0+dot(ground.yz,ground.yz));
+    if (groveHash(cell,seed+8111u) > forestHabitat(y,up,coast)) return;
+    // About twice the regular card width, so a 100 m cell still overlaps its
+    // neighbours. The bake packs more smaller crowns into this width instead
+    // of enlarging the regular silhouettes.
+    float age = forestAge(field,jitter.x);
+    float scale = 42.0 + 13.0*clamp(.65*age + .35*jitter.y,0.0,1.0);
+    // GROUND in the bake is -0.29 shell units below the card pivot. Lift the
+    // pivot by that amount so outer roots sit on the terrain at every scale.
+    vec3 center = vec3(p.x,y+.29*scale,p.y);
+    vec2 gradeSlope = clamp(ground.yz,vec2(-groveSlopeLimit),vec2(groveSlopeLimit));
+    vec4 clip = project(center - view.eye.xyz);
+    // Same conservative card bound as the regular tier, evaluated with the
+    // wider scale. This keeps the outer dispatch from appending off-screen
+    // cards before the atomically bounded instance list is filled.
+    const float highSin = .8290376;
+    const float reach = 1.48*.92*sqrt(1.0+highSin*highSin);
+    float bound = scale*sqrt(reach*reach + (.92 + length(gradeSlope)*reach)*(.92 + length(gradeSlope)*reach));
+    bound *= max(view.right.w,view.up.w);
+    if (clip.w < -bound || any(greaterThan(abs(clip.xy),vec2(max(0.0,clip.w)) + bound))) return;
+    int biome = worldBiome(p,view.world.x);
+    float tint = (.08 + sunDaylight()*(.45+.47*cloudSunlight(center)))
+        * (.88+.26*jitter.y) * mix(.90,1.08,age);
+    uvec2 grade = uvec2(round((gradeSlope+groveSlopeLimit)*(1023.0/(2.0*groveSlopeLimit))));
+    // Bit 22 rides in the existing tint.w packed word. The low 20 bits keep
+    // the regular grade pair and its decode unchanged; bit 22 selects layer 7.
+    uint index = GROVE_CARD_BASE + atomicAdd(vegetation.drawInfo[4].y,1u);
+    vegetation.field[index].root = vec4(center,scale);
+    vegetation.field[index].tint = vec4(tint,float(biome),y,
+        float(GROVE_OUTER_BIT + grade.x + 1024u*grade.y));
+    vegetation.field[index].haze = hazeTerms(center-view.eye.xyz);
+}
+
+void main() {
+    const float spacing = 5.5;
+    uint id = gl_GlobalInvocationID.x;
+    uint seed = uint(view.world.x);
+    if (id >= FOREST_CELLS) {
+        uint groveId = id - FOREST_CELLS;
+        // Fixed maximum blocks, not the current projected grid sizes, so a
+        // host/shader rounding difference can never shift outer ids into the
+        // regular tier. Cells beyond the live side are rejected by placement.
+        if (groveId < groveInnerCellsMax) {
+            uint groveSide = groveGridSide(groveEndDistance());
+            if (groveId < groveSide*groveSide) placeGrove(groveId,seed);
+            return;
+        }
+        // When distant crowns are off there is no grove dispatch at all, so
+        // this branch is unreachable and the canopy-only fallback is unchanged.
+        if (distantCrowns() && groveId < groveInnerCellsMax + groveOuterCellsMax) {
+            uint outerId = groveId - groveInnerCellsMax;
+            uint outerSide = groveOuterGridSide(groveOuterEndDistance());
+            if (outerId < outerSide*outerSide) placeOuterGrove(outerId,seed);
+        }
+        return;
+    }
+    ivec2 cell = ivec2(floor(view.eye.xz/spacing)) + ivec2(int(id % FOREST_SIDE),int(id / FOREST_SIDE)) - int(FOREST_SIDE/2u);
+    // One understory candidate per nearby cell, independent of whether the
+    // mature site below is accepted. Its traversal order and hash are separate.
+    placeShrub(cell,seed);
+    placeGroundPlant(cell,seed);
+    vec2 jitter = vec2(groveHash(cell,seed+2701u),groveHash(cell,seed+3115u));
+    float random = groveHash(cell,seed+889u);
+    vec2 p = (vec2(cell) + mix(vec2(0.09),vec2(0.91),jitter))*spacing;
+    vec2 offset = p - view.eye.xz;
+    float distanceXZ = length(offset);
+    if (distanceXZ >= forestCardEnd || length(p) < 27.0 ||
+        (abs(view.forward.y) < 0.42 && dot(offset,view.forward.xz) < -20.0)) return;
+    float select = groveHash(cell,seed+4001u);
+    if (select > forestDensity()) return;
+    // Reject sites that cannot enter the existing final frustum test even
+    // at their highest/lowest possible ground elevation. This avoids grove,
+    // biome and height-field work for the off-screen parts of the grid.
+    if (!possibleView(p,offset,38.5)) return;
+    // In the 430..520 m overlap, remove an individual only when the same 40 m
+    // grove card that would replace it passes the shared placement tests.
+    // Missing or rejected grove cards therefore keep their individual cards.
+    // With distant crowns off there is no grove dispatch at all, so individuals
+    // keep the existing fallback through forestCardEnd.
+    if (distantCrowns() && distanceXZ >= forestFadeStart) {
+        GroveSite group = groveSite(groveHandoffCell(p),seed);
+        if (group.distanceXZ >= forestFadeStart) {
+            vec3 groupGround;
+            float groupScale;
+            vec2 groupField;
+            if (groveCanPlace(group,grovePlacementFade(group.distanceXZ,groveEndDistance()),
+                seed,groupGround,groupScale,groupField)) return;
+        }
+    }
+    vec2 field = groveField(p);
+    float coverage = groveCoverage(field.x,p);
+    if (select > coverage) return;
+    float coast = view.sun.w > 0.5 ? oceanCoast(p,seed) : 1e6;
+    if (coast < 21.0) return;
+    if (inlandWetSite(p)) return;
+    // Roots must follow the actual morphed triangles, not the continuous
+    // field. All inexpensive distance/density/coverage/handoff/view tests
+    // above run first because this exact three-vertex sample is the expensive
+    // part of placement.
+    vec3 ground = renderedTerrain(p,seed);
+    float y = ground.x;
+    float up = inversesqrt(1.0 + dot(ground.yz,ground.yz));
+    if (groveHash(cell,seed+107u) > forestHabitat(y,up,coast)) return;
+    vec3 root = vec3(p.x,y-0.48,p.y);
+    int biome = worldBiome(p,view.world.x);
+    float age = forestAge(field,jitter.y);
+    bool needle = random < needleShare(biome,field,jitter.y,y) || y > 360.0;
+    float h = forestHeight(needle,age,jitter.x);
+    vec4 clip = project(root + vec3(0,0.5*h,0) - view.eye.xyz);
+    // As with shrubs, the X/Y reach is world metres converted to projection
+    // units, while the behind-camera W test remains in world metres.
+    float depthBound = 1.7*h;
+    vec2 clipBound = clipRadius(depthBound);
+    if (clip.w < -0.75*h || any(greaterThan(abs(clip.xy), vec2(max(0.0,clip.w)) + clipBound))) return;
+    vec3 leaves = treePalette(biome,needle);
+    leaves *= (0.72 + 0.60*jitter.y) * (0.08 + sunDaylight()*(0.45+0.47*cloudSunlight(root)))
+        * mix(.92,1.08,age);
+    // Give the handoff a small stable spread instead of swapping a whole ring.
+    bool mesh = distanceXZ < forestNear + 30.0*(jitter.y-0.5);
+    bool placedModel = false;
+    if (mesh && distanceXZ < MODEL_RANGE && MODELS_ENABLED != 0u && materialTier() > 0.5) {
+        uint variant;
+        float vhash = groveHash(cell,seed+19103u);
+        if (needle) {
+            if (age < 0.40 && vhash < 0.75) variant = 3u;
+            else if (y > 300.0 || biome == 3) variant = (vhash < 0.62 ? 0u : 1u);
+            else if (biome == 2 || vhash < 0.18) variant = 2u;
+            else if (h > 20.0) variant = 0u;
+            else variant = 1u;
+        } else {
+            if (h > 15.0 && vhash < 0.45) variant = 7u;
+            else if (biome == 3) variant = vhash < 0.55 ? 5u : 4u;
+            else if (biome == 2) variant = vhash < 0.5 ? 6u : 4u;
+            else if (vhash < 0.30) variant = 4u;
+            else if (vhash < 0.55) variant = 5u;
+            else if (vhash < 0.78) variant = 6u;
+            else variant = 7u;
+        }
+        uint slot;
+        if (appendModel(variant, slot)) {
+            float sub = groveHash(cell,seed+19213u);
+            float modelY = y - min(0.30, 0.03*h);
+            vec3 modelRoot = vec3(p.x, modelY, p.y);
+            float warm = 0.90+0.20*groveHash(cell,seed+19321u);
+            float cool = 0.92+0.16*sub;
+            vec3 modelTint = leaves * 1.25 * vec3(warm, 0.5*(warm+cool), cool);
+            float encoded = (float(variant)+.05+.90*sub)/float(MODEL_VARIANTS);
+            vegetation.field[slot].root = vec4(modelRoot,h);
+            vegetation.field[slot].tint = vec4(modelTint,(needle ? -1.0 : 1.0)*encoded);
+            vegetation.field[slot].haze = hazeTerms(modelRoot + vec3(0,0.65*h,0) - view.eye.xyz);
+            placedModel = true;
+        }
+    }
+    if (!placedModel) {
+        uint index;
+        // The shared near slab is capacity-checked. A mature tree that cannot get
+        // a near slot keeps its existing card fallback instead of overflowing the
+        // indirect count; shrubs use the same check and simply drop if it fails.
+        if (!mesh || !appendNear(index))
+            index = TREE_CARD_BASE + atomicAdd(vegetation.drawInfo[3].y,1u);
+        vegetation.field[index].root = vec4(root,h);
+        vegetation.field[index].tint = vec4(leaves,(needle ? -1.0 : 1.0)*max(0.001,random));
+        // Aerial perspective changes slowly across a crown: evaluate it once
+        // per root rather than redoing the sky and haze on every leaf fragment.
+        vegetation.field[index].haze = hazeTerms(root + vec3(0,0.65*h,0) - view.eye.xyz);
+    }
+}

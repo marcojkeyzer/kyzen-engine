@@ -1,0 +1,10 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "view.glsl"
+#include "world-noise.glsl"
+#include "height.glsl"
+#include "ocean-field.glsl"
+#include "clipmap-surface.glsl"
+layout(local_size_x=1) in;
+layout(set=0,binding=0,std430) writeonly buffer GroundProbe { vec4 ground; } probe;
+void main() { probe.ground = vec4(renderedTerrain(view.eye.xz,uint(view.world.x)),1.0); }

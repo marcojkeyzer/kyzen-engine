@@ -1,8 +1,15 @@
 # Kyzen Engine
 
-A cross-compatible 3D game engine. The goal: **one codebase, runs everywhere** —
-desktop, mobile, and console browsers — while leaving the door open to native/WASM
-performance when needed.
+Kyzen is a procedural 3D engine. The primary goal is a **full standalone desktop rebuild
+for maximum rendering performance**, starting on Linux. The cross-compatible browser
+version remains independently runnable and serves as the feature and visual reference.
+
+## Standalone native port
+
+The [Linux C++/Vulkan port](native/README.md) builds a separate `native/build/kyzen-native`
+executable. It currently runs a seeded terrain flyover with a live performance HUD
+and a CPU/GPU benchmark; it is not yet at feature parity with the browser app. The
+browser version remains available through `npm run dev`.
 
 ## Low-latency presentation
 
@@ -18,15 +25,15 @@ not future-frame interpolation; exact animated-deformation motion is not yet tra
 The browser-composited settings panel stays sharp regardless of render scale. Built-in
 scenes and **Manage named scene presets** are available in the Kyzen panel.
 
-## Architecture philosophy
+## Browser architecture
 
-The core is **renderer-agnostic**. Engine systems (loop, clock, scene, future ECS/physics)
+The browser core is **renderer-agnostic**. Engine systems (loop, clock, scene, future ECS/physics)
 depend only on the small [`Renderer`](src/engine/renderer/Renderer.ts) interface, never on a
 specific GPU API. That interface is what lets us swap backends:
 
 - **Now:** Three.js (WebGL2) — works on essentially every device.
-- **Later:** WebGPU backend (same interface), or drop hot systems into WASM (Rust/C++)
-  for near-native performance.
+- **Deferred browser work:** WebGPU or WASM. Standalone performance work goes into
+  `native/` and does not depend on the browser renderer interface.
 
 Performance levers planned: instanced/dynamic batching, GPU-driven culling, fixed timestep
 + interpolation, and low draw-call overhead (WebGPU's strength).
@@ -258,10 +265,21 @@ src/
 
 ## Roadmap
 
+**Active: standalone native rebuild.** See the [detailed roadmap](ARCHITECTURE.md#native-roadmap-active-in-dependency-order).
+
+- [x] **N0:** Separate Linux C++/Vulkan executable with a terrain flyover and GPU timings.
+- [ ] **N1 (next):** Match seeded terrain, biomes, stitched clipmap LOD, and horizon rendering.
+- [ ] **N2:** Port water, atmosphere, vegetation, SSDM, global wind, and particles.
+- [ ] **N3:** Port movement, settings, and scene presets with non-destructive browser export/import.
+- [ ] **N4:** Port Depth LSR and tunable frame generation; measure latency separately from cadence.
+- [ ] **N5:** Tune matched full scenes on hardware and package the Linux standalone release.
+
+**Browser milestones (retained; new features deferred during the native port):**
+
 - [x] **M1:** Procedural clipmap terrain (distance-based LOD, tile-level frustum culling) + procedural texturing + settings UI
 - [x] **M2:** Screen-space foliage (SSDM): terrain capture → world-anchored displaced grid (`FoliagePass.ts`)
 - [x] **M2.1:** Terrain and grass write consistent depth for later forward objects
-- [ ] **M3:** Tiled foliage classification without distance-based grass blending — *next*
+- [ ] **M3:** Tiled foliage classification without distance-based grass blending
 - [ ] **M4:** Seeded 3D SDF world (overhangs, caves) + destruction deltas
 - [ ] **M5:** WebGPU renderer backend behind the same `Renderer` interface
 - [ ] **M6:** Worker-thread / compute chunk generation

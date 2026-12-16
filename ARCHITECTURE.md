@@ -17,10 +17,10 @@
   reduction, tile-level frustum culling), procedural texturing, and a tweakable settings UI.
 - **M2 / M2.1 (DONE):** SSDM terrain foliage with world-anchored screen-grid displacement
   and logarithmic depth; supersedes the original fullscreen raymarch. See D3.
-- **M3 (NEXT):** Classify tiles to skip empty sky and non-foliage terrain without reducing
-  grass detail at range.
-- **Milestone 4 (LATER):** Seeded 3D SDF world + runtime editing / destruction.
-- **Milestone 5 (LATER):** Worker-thread / compute chunk generation.
+- **N0 (DONE):** Standalone Linux C++20/Vulkan terrain prototype and GPU timing baseline.
+- **N1 (NEXT):** Match the browser's seeded terrain, biomes, and moving LOD using
+  reproducible scene fixtures. The native rebuild is the primary track (D8); the
+  browser version remains independently runnable.
 
 ---
 
@@ -233,11 +233,59 @@ roadmap.
 3. Update it immediately when a milestone shifts or sub-task completes.
 4. Do not duplicate `ARCHITECTURE.md`; reference decisions (e.g., "per D3") instead of restating.
 
-**File:** [`../CONTEXT.md`](../CONTEXT.md)
+**File:** [`CONTEXT.md`](CONTEXT.md)
 
 ---
 
-## Roadmap (in dependency order)
+## D8 — Standalone native first, browser version preserved
+
+**Decision:** Rebuild the full application in `native/`, targeting Linux first with
+C++20 and Vulkan 1.3. Ship a separately runnable `kyzen-native`, not a browser wrapper.
+Keep the TypeScript/Three.js app runnable in place as a compatibility build and feature
+reference. Do not change or remove its stored presets to make the two apps coexist.
+
+**Why:** Maximum desktop rendering performance is the priority. Native Vulkan lets us
+control GPU memory, submission, synchronization, and presentation directly. It does not
+guarantee a speedup. Port the visible behavior first, then optimize measured bottlenecks
+without silently lowering output resolution, horizon clarity, or scene detail.
+
+**Verification:** Use shared fixtures with fixed seeds, settings, resolution, and camera
+paths. Record CPU/GPU median and tail frame times, fresh render cadence, and output quality
+with frame gen off before measuring presentation latency and generated cadence separately.
+The prototype terrain-only run is an early native baseline, not feature-parity evidence.
+
+## Native roadmap (active, in dependency order)
+
+- [x] **N0 — Executable and measurement:** standalone Vulkan terrain flyover, resize,
+  free camera, and warmed GPU timestamp benchmark.
+- [ ] **N1 — World foundation (in progress):** the default dry terrain/mountain fields,
+  built-in biome regions, adjustable stitched clipmap with parent-grid geomorph and
+  filtered displacement/normals, and native performance HUD are implemented. Field
+  fixtures and seam tests pass. Scripted Vulkan
+  captures and CI smoke tests use offscreen rendering and can run on lavapipe without
+  desktop or input access. Still needed: matched browser/Vulkan terrain images and
+  timings, including LOD and horizon parity.
+- [ ] **N2 — Scene rendering (in progress):** default ocean coastline, seabed carving,
+  beach sand, animated water, procedural terrain materials enhanced by embedded CC0
+  photographic scans, and a day/twilight sky with
+  moving volumetric clouds. GPU-compacted grass grids hand off to filtered meadow
+  shading. GPU-compacted trees hand off from close leaf-cutout sprays and meshes to
+  depth-correct tree impostors, multi-view grove cards, and a raised canopy out to 10 km. Port inland water, browser tree profiles and assets,
+  broader ground scatter, terrain cast shadows, SSDM, and global wind. Validate
+  shared depth, silhouettes, and distant detail before tuning.
+- [ ] **N3 — App parity (started):** native live settings and terrain walking using GPU probes,
+  with scripted menu and movement tests. Still needed: object collision, full toolbar,
+  persisted settings, built-in scenes, named scene save/load, and versioned import/export
+  that preserves browser saves.
+- [ ] **N4 — Presentation parity:** port base, warp-only, and tunable Depth LSR/frame
+  generation (including high cadence modes). Verify camera cuts, horizon quality,
+  and input-to-display latency; report fresh and generated frames separately.
+- [ ] **N5 — Performance and release:** native offscreen benchmarks and per-pass timestamps
+  are available. Profile matching full scenes on target GPUs;
+  optimize measured CPU and GPU bottlenecks, check regressions, and package a standalone
+  Linux release. Investigate other desktop platforms after the Linux baseline is stable.
+
+## Browser roadmap (retained; new features deferred during the native port)
 
 - [x] **M1:** Procedural clipmap terrain (distance-based LOD, tile-level frustum culling) + procedural texturing + settings UI.
 - [x] **M1.5:** overlap-free LOD with aligned nested chunk bounds and stitched boundary heights.
