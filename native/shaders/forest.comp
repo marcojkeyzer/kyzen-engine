@@ -2,12 +2,12 @@
 #extension GL_GOOGLE_include_directive : require
 #include "view.glsl"
 #include "world-noise.glsl"
+#include "biome.glsl"
 #include "height.glsl"
 #include "ocean-field.glsl"
 #include "grass-field.glsl"
 #include "vegetation-roots.glsl"
 #include "forest-field.glsl"
-#include "biome.glsl"
 #include "cloud.glsl"
 #include "inland-field.glsl"
 #include "clipmap-surface.glsl"

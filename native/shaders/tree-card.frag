@@ -5,6 +5,7 @@
 #include "forest-field.glsl"
 #include "world-noise.glsl"
 #include "biome.glsl"
+#include "tone-map.glsl"
 layout(location=0) in vec3 sight;
 layout(location=1) flat in vec4 root;
 layout(location=2) flat in vec4 tint;
@@ -113,5 +114,10 @@ void main() {
         snow = max(snow,altitude);
     }
     base = mix(base,weatherSnowColor(),snow*leaves);
-    color = vec4(mix(haze.rgb,base*light*(.58+.82*grain),haze.a),1.0);
+    vec3 litCard = base*light*(.58+.82*grain);
+    float throughD = clamp(dot(ray,view.sun.xyz),0.0,1.0);
+    float through = throughD*throughD*throughD;
+    float wrap = clamp(0.5-0.5*dot(n,view.sun.xyz),0.0,1.0);
+    litCard += sunDirect()*base*through*(0.15+0.40*wrap)*leaves*(1.0-snow);
+    color = vec4(toneMap(mix(haze.rgb,litCard,haze.a)),1.0);
 }

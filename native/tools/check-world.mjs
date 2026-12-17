@@ -19,7 +19,7 @@ const browserField = glsl('Terrain', 'TERRAIN_FIELD_GLSL')
   .replace('${MOUNTAIN_FIELD_GLSL}', glsl('MountainField', 'MOUNTAIN_FIELD_GLSL'))
   .replace('${WATER_FIELD_GLSL}', browserWater);
 const browserBiome = glsl('BiomeField', 'BIOME_GLSL').replaceAll('${BIOMES.length}', '8');
-const nativeField = ['world-noise', 'height', 'biome', 'ocean-field'].map(n => read(`native/shaders/${n}.glsl`)).join('\n');
+const nativeField = ['world-noise', 'biome', 'height', 'ocean-field'].map(n => read(`native/shaders/${n}.glsl`)).join('\n');
 const nativeView = read('native/shaders/view.glsl');
 const nativeChunks = read('native/shaders/terrain-chunks.glsl');
 const nativeMesh = read('native/shaders/clipmap-surface.glsl')
@@ -63,12 +63,23 @@ const settings = {
   uMountainHeight: 420, uMountainScale: 760, uMountainDensity: 0.58, uRidgeSharpness: 1.85,
   uTerrainWarp: 0.7, uValleyDepth: 0.45, uCragStrength: 0.18, uBiomeScale: 340,
 };
+// Native terrainWorldField continuity cases. The float32 sin hash behind
+// regionalBiome is driver-sensitive (a JS double-precision replica picks
+// unrelated labels), so the in-page fixture scans a fixed world square on
+// the same driver for the points whose smallest climate weight is largest
+// -- genuine 2x2 corners where all four labels meet, including both
+// diagonal pairs, exactly where the legacy nearest-edge classifier flipped
+// its secondary at overlap ~0.5. It then builds dense 0.25 m transects
+// (FD centres every 4 m, Richardson-extrapolated centred FD at 0.25/0.5 m)
+// plus radial lines through the
+// 64-118 m spawn feather.
+const transitionCases = [0, 27].map(seed => ({seed}));
 const browser = await puppeteer.launch({headless: true,
   args: ['--no-sandbox', '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader']});
 try {
   const page = await browser.newPage();
-  const {reports, worldReports, movementReports, chunkReports, fogReports} = await page.evaluate(({browserField, browserBiome, nativeField,
-    nativeView, nativeChunks, nativeMesh, points, settings, worldPoints, eyes, movementPoints, movements, fogSamples, fogEye}) => {
+  const {reports, worldReports, movementReports, chunkReports, fogReports, transitionReports} = await page.evaluate(({browserField, browserBiome, nativeField,
+    nativeView, nativeChunks, nativeMesh, points, settings, worldPoints, eyes, movementPoints, movements, fogSamples, fogEye, transitionCases}) => {
     const gl = document.createElement('canvas').getContext('webgl2');
     if (!gl) throw new Error('WebGL2 required');
     function shader(type, source) {
@@ -155,7 +166,7 @@ try {
       return {seed, ocean, count, heightError, fieldError, mismatches, beach, climates: climates.size, span: max - min};
     }));
 
-    function viewArray({eye, seed, ocean, haze = 0.2, lod = 55, smoothness = 100}) {
+    function viewArray({eye, seed, ocean, haze = 0.2, lod = 55, smoothness = 100, terrain = [1, 420]}) {
       const detail = lod < 25 ? 0 : lod < 75 ? 1 : 2;
       const spacing = 2 / (1 << detail);
       const levels = 11 + detail;
@@ -168,7 +179,7 @@ try {
         0, 0, 1, 0.25,
         seed, 73.173 * seed, -37.819 * seed, spacing,
         0, spacing * (1 << (levels - 1)), 0, 0,
-        1, 420, 128 * lod + smoothness, 1,
+        terrain[0], terrain[1], 128 * lod + smoothness, 1,
         0.480 * horizontal, Math.sin(angle), -0.8773 * horizontal, ocean ? 1 : -1,
       ]);
     }
@@ -494,9 +505,230 @@ try {
       return {haze, samples: fogCount, min, max, minDistance, maxDistance,
         expectedError, legacyError, zeroMismatches, nearZeroMismatches};
     });
-    return {reports, worldReports, movementReports, chunkReports, fogReports};
+    // Dense same-driver continuity/gradient checks on terrainWorldField.
+    // Jump bound uses the analytic endpoint gradients (not a small-slope
+    // assumption): |dh| <= step/2*(|ga.dir|+|gb.dir|) + allowance, where the
+    // allowance covers FP32 height rounding plus curvature over 0.25 m.
+    // FD gradient tolerance is likewise scaled by |analytic gradient|.
+    const transitionInput = gl.createBuffer();
+    const transitionOutput = gl.createBuffer();
+    const transitionMax = 30000; // refined-corner transect sets plus FD neighbours
+    gl.bindBuffer(gl.TRANSFORM_FEEDBACK_BUFFER, transitionOutput);
+    gl.bufferData(gl.TRANSFORM_FEEDBACK_BUFFER, transitionMax * 16, gl.STREAM_READ);
+    function captureTransition(testCase, terrain = [1, 420]) {
+      const count = testCase.points.length / 2;
+      gl.useProgram(worldPort);
+      bindView(worldPort, viewArray({eye: [0, 200, 0], seed: testCase.seed, ocean: false, lod: 55, terrain}));
+      gl.uniform1i(gl.getUniformLocation(worldPort, 'uFixtureMesh'), 0);
+      gl.bindBuffer(gl.ARRAY_BUFFER, transitionInput);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(testCase.points), gl.STREAM_DRAW);
+      gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+      gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, transitionOutput);
+      gl.beginTransformFeedback(gl.POINTS);
+      gl.drawArrays(gl.POINTS, 0, count);
+      gl.endTransformFeedback();
+      gl.bindBuffer(gl.TRANSFORM_FEEDBACK_BUFFER, transitionOutput);
+      const data = new Float32Array(count * 4);
+      gl.getBufferSubData(gl.TRANSFORM_FEEDBACK_BUFFER, 0, data);
+      if (gl.getError() !== gl.NO_ERROR) throw new Error('WebGL transition fixture readback failed');
+      return data;
+    }
+    function weightProgram() {
+      const p = gl.createProgram();
+      gl.attachShader(p, shader(gl.VERTEX_SHADER, `
+        layout(location=0) in vec2 xz;
+        out vec4 result;
+        uniform vec2 uSeedOffsetW;
+        ${nativeField}
+        void main() {
+          float seed = floor(uSeedOffsetW.x * 0.01366624301313326 + 0.5);
+          result = vec4(nativeClimateWeights(xz, seed).w);
+          gl_Position = vec4(0.0);
+        }
+      `));
+      gl.attachShader(p, shader(gl.FRAGMENT_SHADER, 'out vec4 color; void main() { color = vec4(0.0); }'));
+      gl.transformFeedbackVaryings(p, ['result'], gl.INTERLEAVED_ATTRIBS);
+      gl.linkProgram(p);
+      if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+      return p;
+    }
+    const weightPort = weightProgram();
+    function captureWeights(points, seed) {
+      const count = points.length / 2;
+      gl.useProgram(weightPort);
+      gl.uniform2f(gl.getUniformLocation(weightPort, 'uSeedOffsetW'), 73.173 * seed, -37.819 * seed);
+      gl.bindBuffer(gl.ARRAY_BUFFER, transitionInput);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(points), gl.STREAM_DRAW);
+      gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+      gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, transitionOutput);
+      gl.beginTransformFeedback(gl.POINTS);
+      gl.drawArrays(gl.POINTS, 0, count);
+      gl.endTransformFeedback();
+      gl.bindBuffer(gl.TRANSFORM_FEEDBACK_BUFFER, transitionOutput);
+      const data = new Float32Array(count * 4);
+      gl.getBufferSubData(gl.TRANSFORM_FEEDBACK_BUFFER, 0, data);
+      if (gl.getError() !== gl.NO_ERROR) throw new Error('WebGL climate-weight fixture readback failed');
+      return data;
+    }
+    // Scan a fixed square on this driver for the strongest four-climate
+    // corners (largest smallest-weight, mutually separated), refine each
+    // by maximising that minimum, then build the transect/FD set in-page.
+    for (const testCase of transitionCases) {
+      const scanPoints = [];
+      for (let x = -2380; x <= 2380; x += 34)
+        for (let z = -2380; z <= 2380; z += 34) scanPoints.push(x, z);
+      const scanWeights = captureWeights(scanPoints, testCase.seed);
+      const candidates = [];
+      for (let i = 0; i < scanPoints.length / 2; ++i) {
+        const x = scanPoints[i*2], z = scanPoints[i*2+1];
+        if (Math.hypot(x, z) < 300) continue;
+        const min = Math.min(scanWeights[i*4], scanWeights[i*4+1], scanWeights[i*4+2], scanWeights[i*4+3]);
+        candidates.push({x, z, min});
+      }
+      candidates.sort((a, b) => b.min - a.min);
+      const picked = [];
+      for (const cand of candidates) {
+        if (picked.length >= 3) break;
+        if (picked.every(p => Math.hypot(p[0] - cand.x, p[1] - cand.z) > 600)) picked.push([cand.x, cand.z]);
+      }
+      if (picked.length < 3) throw new Error('climate-weight scan found fewer than three mixed corners');
+      const refined = [];
+      for (const [acx, acz] of picked) {
+        let centre = [acx, acz];
+        for (const [range, step] of [[34, 8.5], [8.5, 2.125]]) {
+          const scan = [], coords = [];
+          for (let dx = -range; dx <= range + 1e-6; dx += step)
+            for (let dz = -range; dz <= range + 1e-6; dz += step) {
+              scan.push(centre[0] + dx, centre[1] + dz); coords.push([centre[0] + dx, centre[1] + dz]);
+            }
+          const w = captureWeights(scan, testCase.seed);
+          let best = -Infinity;
+          for (let i = 0; i < coords.length; ++i) {
+            const sorted = [w[i*4], w[i*4+1], w[i*4+2], w[i*4+3]].sort((a, b) => a - b);
+            const score = sorted[0] * 10 + sorted[1] + 0.1 * sorted[2];
+            if (score > best) { best = score; centre = coords[i]; }
+          }
+        }
+        refined.push(centre);
+      }
+      testCase.corners = refined;
+      const points = [], fd = [], lines = [];
+      const addPoint = (x, z) => { points.push(x, z); return points.length / 2 - 1; };
+      const dirs = [[1, 0], [0, 1], [Math.SQRT1_2, Math.SQRT1_2], [Math.SQRT1_2, -Math.SQRT1_2]];
+      const addLine = (cx, cz, dx, dz, half) => {
+        const idx = [], n = Math.round(2 * half / 0.25);
+        for (let i = 0; i <= n; ++i) {
+          const t = -half + i * 0.25;
+          idx.push(addPoint(cx + dx * t, cz + dz * t));
+        }
+        lines.push(idx);
+        for (let i = 0; i <= n; i += 16) { // every 4 m is an FD centre
+          const t = -half + i * 0.25, x = cx + dx * t, z = cz + dz * t;
+          fd.push([idx[i], addPoint(x + 0.25, z), addPoint(x - 0.25, z),
+                   addPoint(x, z + 0.25), addPoint(x, z - 0.25),
+                   addPoint(x + 0.5, z), addPoint(x - 0.5, z),
+                   addPoint(x, z + 0.5), addPoint(x, z - 0.5)]);
+        }
+      };
+      for (const [cx, cz] of refined)
+        for (const [dx, dz] of dirs) addLine(cx, cz, dx, dz, 136);
+      for (const [dx, dz] of dirs) addLine(0, 0, dx, dz, 144); // spawn feather, both rays
+      testCase.points = points; testCase.fd = fd; testCase.lines = lines;
+    }
+    const transitionReports = transitionCases.map(testCase => {
+      const data = captureTransition(testCase);
+      const count = testCase.points.length / 2;
+      let nonFinite = 0, minH = Infinity, maxH = -Infinity;
+      for (let i = 0; i < data.length; i += 4) {
+        if (![data[i], data[i+1], data[i+2], data[i+3]].every(Number.isFinite)) ++nonFinite;
+        minH = Math.min(minH, data[i]); maxH = Math.max(maxH, data[i]);
+      }
+      let maxJumpExcess = -Infinity, jumpSteps = 0, worstJump = null;
+      for (const line of testCase.lines) {
+        for (let s = 0; s + 1 < line.length; ++s) {
+          const a = line[s] * 4, b = line[s+1] * 4;
+          const pa = line[s] * 2, pb = line[s+1] * 2;
+          let dx = testCase.points[pb] - testCase.points[pa], dz = testCase.points[pb+1] - testCase.points[pa+1];
+          const len = Math.hypot(dx, dz); dx /= len; dz /= len;
+          const bound = 0.5 * len * (Math.abs(data[a+1] * dx + data[a+2] * dz) +
+                                     Math.abs(data[b+1] * dx + data[b+2] * dz));
+          const excess = Math.abs(data[b] - data[a]) - bound - 0.02;
+          ++jumpSteps;
+          if (excess > maxJumpExcess) {
+            maxJumpExcess = excess;
+            worstJump = [testCase.points[pa], testCase.points[pa+1], data[b] - data[a], bound];
+          }
+        }
+      }
+      // Richardson extrapolation of centred FDs at 0.25/0.5 m cancels the
+      // leading O(h^2) truncation; both steps stay above float32 warped-
+      // coordinate quantization (centimetres at seed 27, where a 0.125 m FD
+      // reads a spurious zero weight slope) and below profile wavelengths.
+      let maxFdErr = 0, maxFdNorm = 0, spawnFdCentres = 0, worstFd = null;
+      for (const [c, xp, xm, zp, zm, xp2, xm2, zp2, zm2] of testCase.fd) {
+        const ci = c * 4, ax = data[ci+1], az = data[ci+2];
+        const fd25X = (data[xp*4] - data[xm*4]) / 0.5, fd5X = (data[xp2*4] - data[xm2*4]) / 1.0;
+        const fd25Z = (data[zp*4] - data[zm*4]) / 0.5, fd5Z = (data[zp2*4] - data[zm2*4]) / 1.0;
+        const ex = (4 * fd25X - fd5X) / 3 - ax;
+        const ez = (4 * fd25Z - fd5Z) / 3 - az;
+        const mag = Math.hypot(ax, az);
+        // Tolerance: FP32 base, 6% of |grad| for truncation across steep
+        // (~2 m wide) terrace risers at |grad| ~ 1.7 (observed 4.6% there),
+        // plus the step-doubling difference |FD(0.25)-FD(0.5)| as a local
+        // truncation estimate at kinks (terrace edges, hummock lattice).
+        // The old discrete classifier missed weight-gradient terms of
+        // order 1-3 slope units and jumped metres per 0.25 m step, far
+        // outside this bound even with the step-doubling allowance.
+        const tolX = 0.02 + 0.02 * Math.abs(ax) + 0.06 * mag + Math.abs(fd25X - fd5X);
+        const tolZ = 0.02 + 0.02 * Math.abs(az) + 0.06 * mag + Math.abs(fd25Z - fd5Z);
+        const norm = Math.max(Math.abs(ex) / tolX, Math.abs(ez) / tolZ);
+        const err = Math.hypot(ex, ez);
+        if (Math.hypot(testCase.points[c*2], testCase.points[c*2+1]) > 48 &&
+            Math.hypot(testCase.points[c*2], testCase.points[c*2+1]) < 134) ++spawnFdCentres;
+        if (err > maxFdErr) maxFdErr = err;
+        if (norm > maxFdNorm) {
+          maxFdNorm = norm;
+          worstFd = [testCase.points[c*2], testCase.points[c*2+1], ex, ez, ax, az];
+        }
+      }
+      // Exact flat control (foothills=mountains=0) at corners and spawn.
+      const flatPoints = [...testCase.corners.flat(), 0, 0, 91, 0, 64, -118, 500, -300];
+      const flat = captureTransition({seed: testCase.seed, points: flatPoints}, [0, 0]);
+      let flatNonZero = 0;
+      for (let i = 0; i < flat.length; i += 4)
+        if (flat[i] !== 0 || flat[i+1] !== 0 || flat[i+2] !== 0) ++flatNonZero;
+      // Weight coverage: every corner must be genuinely mixed across all
+      // four labels, and weights must sum to one at corners plus r=91 ring.
+      const ring = [];
+      for (let k = 0; k < 8; ++k) ring.push(91 * Math.cos(k * Math.PI / 4), 91 * Math.sin(k * Math.PI / 4));
+      const weightPoints = [...testCase.corners.flat(), ...ring];
+      gl.useProgram(weightPort);
+      gl.uniform2f(gl.getUniformLocation(weightPort, 'uSeedOffsetW'), 73.173 * testCase.seed, -37.819 * testCase.seed);
+      gl.bindBuffer(gl.ARRAY_BUFFER, transitionInput);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(weightPoints), gl.STREAM_DRAW);
+      gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+      gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, transitionOutput);
+      gl.beginTransformFeedback(gl.POINTS);
+      gl.drawArrays(gl.POINTS, 0, weightPoints.length / 2);
+      gl.endTransformFeedback();
+      gl.bindBuffer(gl.TRANSFORM_FEEDBACK_BUFFER, transitionOutput);
+      const weights = new Float32Array(weightPoints.length / 2 * 4);
+      gl.getBufferSubData(gl.TRANSFORM_FEEDBACK_BUFFER, 0, weights);
+      if (gl.getError() !== gl.NO_ERROR) throw new Error('WebGL climate-weight fixture readback failed');
+      let cornerMinWeight = Infinity, weightSumError = 0, ringMeadowMin = Infinity;
+      for (let i = 0; i < weights.length; i += 4) {
+        weightSumError = Math.max(weightSumError, Math.abs(weights[i] + weights[i+1] + weights[i+2] + weights[i+3] - 1));
+        if (i / 4 < testCase.corners.length)
+          cornerMinWeight = Math.min(cornerMinWeight, weights[i], weights[i+1], weights[i+2], weights[i+3]);
+        else ringMeadowMin = Math.min(ringMeadowMin, weights[i]);
+      }
+      return {seed: testCase.seed, refinedCorners: testCase.corners, points: count, fdCentres: testCase.fd.length, lines: testCase.lines.length,
+        jumpSteps, maxJumpExcess, worstJump, maxFdErr, maxFdNorm, worstFd, spawnFdCentres,
+        heightRange: maxH - minH, nonFinite, flatNonZero, cornerMinWeight, ringMeadowMin, weightSumError};
+    });
+    return {reports, worldReports, movementReports, chunkReports, fogReports, transitionReports};
   }, {browserField, browserBiome, nativeField, nativeView, nativeChunks, nativeMesh, points, settings,
-    worldPoints, eyes, movementPoints, movements, fogSamples, fogEye});
+    worldPoints, eyes, movementPoints, movements, fogSamples, fogEye, transitionCases});
   for (const report of reports) {
     console.log(report);
     assert(report.span > 180 && report.climates === 4, 'fixture does not cover the world fields');
@@ -564,6 +796,28 @@ try {
     if (report.haze === 0.2) {
       assert(report.legacyError < 1e-5, 'haze 20 no longer matches the previous near/distant profile');
     }
+  }
+  assert.equal(transitionReports.length, 2, 'transition fixture must cover seeds 0 and 27');
+  for (const report of transitionReports) {
+    console.log('transition', report);
+    assert.equal(report.nonFinite, 0, 'transition field is not finite');
+    assert(report.jumpSteps > 10000 && report.fdCentres > 1000,
+      'transition fixture did not sample dense transects/FD centres');
+    assert(report.heightRange > 5, 'transition fixture never left the flat hills');
+    assert(report.cornerMinWeight > 0.08,
+      `corner is not genuinely four-climate mixed (min weight ${report.cornerMinWeight})`);
+    assert(report.ringMeadowMin > 0.4, 'spawn ring is not meadow-weighted');
+    assert(report.weightSumError < 1e-3, 'climate weights do not sum to one');
+    assert(report.spawnFdCentres > 100, 'spawn feather has too few FD centres');
+    assert.equal(report.flatNonZero, 0, 'foothills=mountains=0 is not exactly flat');
+    // Empirical bounds calibrated from the fixed 0.5 m reconstruction
+    // field on this driver: continuous code stays at centimetre level;
+    // the previous discrete classifier jumped by metres-to-tens-of-metres
+    // in one 0.25 m step and missed weight-gradient terms by >>1 slope.
+    assert(report.maxJumpExcess < 0.05,
+      `abrupt terrain jump beyond analytic-gradient bound (seed ${report.seed})`);
+    assert(report.maxFdNorm < 1,
+      `analytic gradient disagrees with centred FD (seed ${report.seed})`);
   }
 } finally {
   await browser.close();

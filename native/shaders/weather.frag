@@ -1,4 +1,5 @@
 #version 460
+#include "tone-map.glsl"
 layout(location=0) in vec2 local;
 layout(location=1) flat in float opacity;
 layout(location=2) flat in vec3 weatherTint;
@@ -40,5 +41,7 @@ void main() {
     alpha *= opacity;
     if (alpha < 0.003) discard;
     // Premultiplied source for the ONE / ONE_MINUS_SRC_ALPHA blend.
-    color = vec4(weatherTint * alpha, alpha);
+    // Tone-map the tint (not the premultiplied product) so alpha math and
+    // the blend contract stay exact.
+    color = vec4(toneMap(weatherTint) * alpha, alpha);
 }

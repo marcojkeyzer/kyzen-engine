@@ -16,10 +16,24 @@ for (const name of ['DISPLAY', 'WAYLAND_DISPLAY', 'VK_ADD_DRIVER_FILES', 'VK_LOA
 const temp = mkdtempSync(join(tmpdir(), 'kyzen-render-'));
 const app = fileURLToPath(new URL('../build/kyzen-native', import.meta.url));
 const width = 400, height = 224;
+// Per-capture timeouts, measured on lavapipe: non-forest captures finish in
+// seconds (worst cold grass compile ~14 s), but a warm forest frame takes
+// 30-35 s and the first forest capture pays ~134 s of cold LLVM JIT for the
+// forest pipelines. The old flat 30 s budget therefore failed even warm
+// forest frames. Give ordinary captures 60 s and the first forest capture
+// 240 s (still a failure bound, not an expectation); later forest captures
+// reuse the shader cache and land in the 60 s budget.
+let firstForestCapturePending = true;
 function renderCapture(name, fovArgs, args) {
   const path = join(temp, `${name}.ppm`);
+  let forest = 0;
+  const allArgs = [...fovArgs, ...args];
+  for (let i = 0; i + 2 < allArgs.length; i++)
+    if (allArgs[i] === '--set' && allArgs[i+1] === 'forest') forest = Number(allArgs[i+2]);
+  const timeout = forest > 0 && firstForestCapturePending ? 240000 : 60000;
   execFileSync(app, ['--capture', path, '--width', String(width), '--height', String(height),
-    '--set', 'forest', '0', ...fovArgs, ...args], {env, timeout: 30000});
+    '--set', 'forest', '0', ...fovArgs, ...args], {env, timeout});
+  if (forest > 0) firstForestCapturePending = false;
   const file = readFileSync(path);
   const header = Buffer.from(`P6\n${width} ${height}\n255\n`);
   assert(file.subarray(0, header.length).equals(header), 'unexpected PPM header');
@@ -41,6 +55,33 @@ function changed(a, b, inside = () => true) {
     const pixel = i / 3;
     if (inside(pixel % width, Math.floor(pixel / width)) &&
         (a[i] !== b[i] || a[i+1] !== b[i+1] || a[i+2] !== b[i+2])) count++;
+  }
+  return count;
+}
+// Count pixels whose largest per-channel change reaches minDelta. The SSDM
+// fixtures use this instead of any-difference counts so a pass that only
+// wobbles values by driver rounding (+/-1) cannot satisfy them.
+function changedBy(a, b, minDelta, inside = () => true) {
+  let count = 0;
+  for (let i = 0; i < a.length; i += 3) {
+    const pixel = i / 3;
+    if (inside(pixel % width, Math.floor(pixel / width)) &&
+        Math.max(Math.abs(a[i] - b[i]), Math.abs(a[i+1] - b[i+1]), Math.abs(a[i+2] - b[i+2])) >= minDelta) count++;
+  }
+  return count;
+}
+// Difference-of-differences: pixels where the summed absolute effect of
+// going base->effect in mode A differs from the same effect in mode B by at
+// least minDelta. Used to separate displaced SSDM contact detail from the
+// legacy shading-only trail, which changes overlapping pixels by less.
+function effectDifference(baseA, effectA, baseB, effectB, minDelta, inside = () => true) {
+  let count = 0;
+  for (let i = 0; i < baseA.length; i += 3) {
+    const pixel = i / 3;
+    if (!inside(pixel % width, Math.floor(pixel / width))) continue;
+    const a = Math.abs(effectA[i] - baseA[i]) + Math.abs(effectA[i+1] - baseA[i+1]) + Math.abs(effectA[i+2] - baseA[i+2]);
+    const b = Math.abs(effectB[i] - baseB[i]) + Math.abs(effectB[i+1] - baseB[i+1]) + Math.abs(effectB[i+2] - baseB[i+2]);
+    if (Math.abs(a - b) >= minDelta) count++;
   }
   return count;
 }
@@ -99,6 +140,40 @@ try {
   assert(changed(simple, textured, (_, y) => y > 125) > 14000, 'world-space materials did not render');
   assert(changed(textured, relief, (_, y) => y > 125) > 1000, 'fine terrain relief did not render');
   assert.equal(changed(textured, relief, (_, y) => y < 12), 0, 'terrain detail changed the upper sky');
+
+  // Screen-space relief (SSDM) is a Relief-tier (materials=2) geometric
+  // displacement layer behind its own toggle, defaulting on. A/B the same
+  // fixtures with the toggle as the only change: nearby ground must move,
+  // the sky and everything past the ~45 m relief fade must not, the
+  // default must equal explicit-on, and Simple/Textured must ignore the
+  // toggle entirely. Measured on lavapipe: terrain fixture ~9.1k changed
+  // pixels below row 125 with rows above 112 untouched; grass meadow
+  // ~34.6k changed / ~17.5k by >=8 levels below row 90 with rows above
+  // 112 untouched. Bounds sit at roughly half the measured values.
+  const ssdmOn = capture('ssdm-on', ...terrain, '--set', 'materials', '2', '--set', 'ssdm', '1');
+  const ssdmOff = capture('ssdm-off', ...terrain, '--set', 'materials', '2', '--set', 'ssdm', '0');
+  assert(relief.equals(ssdmOn), 'SSDM did not default to on at materials=2');
+  assert(changed(ssdmOff, ssdmOn, (_, y) => y > 125) > 5000, 'SSDM relief did not displace nearby terrain');
+  assert.equal(changed(ssdmOff, ssdmOn, (_, y) => y < 12), 0, 'SSDM relief changed the sky');
+  assert.equal(changed(ssdmOff, ssdmOn, (_, y) => y < 112), 0, 'SSDM relief changed terrain beyond its range fade');
+  for (const tier of ['0', '1']) {
+    const tierOn = capture(`ssdm-tier${tier}-on`, ...terrain, '--set', 'materials', tier, '--set', 'ssdm', '1');
+    const tierOff = capture(`ssdm-tier${tier}-off`, ...terrain, '--set', 'materials', tier, '--set', 'ssdm', '0');
+    assert(tierOn.equals(tierOff), `SSDM toggle changed materials tier ${tier}`);
+  }
+  // The grass meadow puts the eye ~5 m over ground with wind frozen, so the
+  // displaced carpet and blade interaction are large-signal here; require
+  // >=8-level changes so sub-rounding wobble cannot pass.
+  const ssdmMeadow = ['--view', '6', '5', '-34', '.23', '-.25', '--set', 'clouds', '0',
+    '--set', 'grass', '100', '--set', 'materials', '2', '--set', 'wind', '0', '--time', '1'];
+  const ssdmMeadowOn = capture('ssdm-meadow-on', ...ssdmMeadow, '--set', 'ssdm', '1');
+  const ssdmMeadowOff = capture('ssdm-meadow-off', ...ssdmMeadow, '--set', 'ssdm', '0');
+  assert(changedBy(ssdmMeadowOff, ssdmMeadowOn, 8, (_, y) => y > 90) > 8000,
+    'SSDM relief did not visibly displace the nearby meadow');
+  assert(changed(ssdmMeadowOff, ssdmMeadowOn, (_, y) => y > 90) > 25000,
+    'SSDM relief barely touched the nearby meadow');
+  assert.equal(changed(ssdmMeadowOff, ssdmMeadowOn, (_, y) => y < 112), 0,
+    'SSDM relief changed the sky or out-of-range meadow');
 
   const meadow = ['--view', '6', '5', '-34', '.23', '-.25', '--set', 'clouds', '0'];
   const noGrass = capture('bare-meadow', ...meadow, '--set', 'grass', '0');
@@ -199,12 +274,30 @@ try {
     '--set','wind','0','--set','haze','0','--set','mountains','0',
     '--set','foothills','0','--time','1'];
   const snowyTrail = ['--set','weather','100'];
-  const snowNoSteps = capture('snow-no-footsteps', ...trailFloor, ...snowyTrail);
-  const snowSteps = capture('snow-footsteps', ...trailFloor, ...snowyTrail, '--footsteps');
-  assert(snowSteps.equals(capture('snow-footsteps-repeat', ...trailFloor, ...snowyTrail, '--footsteps')),
+  // Explicit SSDM-on here: footsteps must be geometrically pressed into
+  // the displaced snow, not just shaded into it. The SSDM-off pair keeps
+  // the legacy shading-only trail as the control for the
+  // difference-of-differences below (measured: displaced 1464 changed
+  // pixels vs legacy 839; 196 pixels differ in effect by >=24 levels).
+  const snowNoSteps = capture('snow-no-footsteps', ...trailFloor, ...snowyTrail,
+    '--set', 'materials', '2', '--set', 'ssdm', '1');
+  const snowSteps = capture('snow-footsteps', ...trailFloor, ...snowyTrail,
+    '--set', 'materials', '2', '--set', 'ssdm', '1', '--footsteps');
+  assert(snowSteps.equals(capture('snow-footsteps-repeat', ...trailFloor, ...snowyTrail,
+    '--set', 'materials', '2', '--set', 'ssdm', '1', '--footsteps')),
     'fixed-time snowy footsteps changed between captures');
   assert(changed(snowNoSteps, snowSteps) > 600,
     'snowy footsteps did not press a visible mark into the flat ground');
+  const snowLegacyNoSteps = capture('snow-legacy-no-footsteps', ...trailFloor, ...snowyTrail,
+    '--set', 'materials', '2', '--set', 'ssdm', '0');
+  const snowLegacySteps = capture('snow-legacy-footsteps', ...trailFloor, ...snowyTrail,
+    '--set', 'materials', '2', '--set', 'ssdm', '0', '--footsteps');
+  const displacedSteps = changed(snowNoSteps, snowSteps);
+  const legacySteps = changed(snowLegacyNoSteps, snowLegacySteps);
+  assert(displacedSteps > legacySteps + 300,
+    'displaced snow footsteps changed no more pixels than the legacy shading-only trail');
+  assert(effectDifference(snowNoSteps, snowSteps, snowLegacyNoSteps, snowLegacySteps, 24) > 100,
+    'snow footsteps showed no displaced-vs-legacy difference-of-differences');
 
   const rainyTrail = ['--set','weather','-100'];
   const rainNoSteps = capture('rain-no-footsteps', ...trailFloor, ...rainyTrail);
@@ -246,14 +339,17 @@ try {
   // These inland fixtures use the current default vertical FOV (the validated
   // seed-0 views), not the legacy 60-degree fixture lock. The first A/B row
   // where the inland carve/water sheet appears is row 52 for the lake and row
-  // 59 for the river; above those rows the sky/upper terrain must stay put.
+  // 59 for the river. With the biome terrain profiles the carved distant
+  // ridge at the right edge now reaches row 34 (lake) / row 56 (river), so
+  // the sky-only isolation bands sit safely above those silhouettes; the
+  // equality asserts themselves are unchanged.
   const inlandLake = ['--seed','0','--view','-450','60','-1150','3.14159','-0.54',
     '--set','clouds','0','--set','grass','0','--set','forest','0'];
   const lakeOff = captureDefault('inland-lake-off', ...inlandLake, '--set','inland','0');
   const lakeOn = captureDefault('inland-lake-on', ...inlandLake, '--set','inland','1');
   assert(changed(lakeOff, lakeOn, (_, y) => y >= 52) > 50000,
     'inland lake did not change the water-region pixels');
-  assert.equal(changed(lakeOff, lakeOn, (_, y) => y < 52), 0,
+  assert.equal(changed(lakeOff, lakeOn, (_, y) => y < 30), 0,
     'inland lake changed the sky or upper terrain');
   assert(lakeOn.equals(captureDefault('inland-lake-repeat', ...inlandLake, '--set','inland','1')),
     'fixed-time inland lake changed between captures');
@@ -264,7 +360,7 @@ try {
   const riverOn = captureDefault('inland-river-on', ...inlandRiver, '--set','inland','1');
   assert(changed(riverOff, riverOn, (_, y) => y >= 59) > 50000,
     'inland river did not change the water-region pixels');
-  assert.equal(changed(riverOff, riverOn, (_, y) => y < 59), 0,
+  assert.equal(changed(riverOff, riverOn, (_, y) => y < 52), 0,
     'inland river changed the sky or upper terrain');
   assert(riverOn.equals(captureDefault('inland-river-repeat', ...inlandRiver, '--set','inland','1')),
     'fixed-time inland river changed between captures');
@@ -361,13 +457,26 @@ try {
   const settled = capture('walk-dense-lod', ...flat, '--set','lod','90', '--walk','--view','6','95','-34','.23','-.12');
   const denseEye = capture('walk-dense-eye', ...flat, '--set','lod','90', '--view','6','1.7','-34','.23','-.12');
   assert(settled.equals(denseEye), 'walk probe did not follow the dense grid');
-  const perf = execFileSync(app, ['--headless','--benchmark','3','--profile','--width','96','--height','64',
-    '--view','6','5','-34','.23','-.12','--set','clouds','0','--set','forest','0','--set','grass','0'],
+  const perfView = ['--headless','--benchmark','3','--profile','--width','96','--height','64',
+    '--view','6','5','-34','.23','-.12','--set','clouds','0','--set','forest','0','--set','grass','0',
+    '--set','materials','2'];
+  const perf = execFileSync(app, [...perfView, '--set','ssdm','1'],
     {env, encoding: 'utf8', timeout: 30000});
   assert.match(perf,/3 frames, .*offscreen FPS \(no presentation or readback\)/);
   assert.match(perf,/Terrain: p50 .* p95 .* \(3 samples\)/);
   assert.match(perf,/Grove impostors: p50 .* p95 .* \(3 samples\)/);
-  console.log('Headless Vulkan: camera, HUD, weather, near leaves, vegetation, wind, forest floor, coast, inland water, 10 km range, walking, fixed terrain chunks and profiler match');
+  // The relief interval must exist and do real work when SSDM runs
+  // (measured p50 ~0.66 ms on lavapipe vs ~0.09 ms with the pass off,
+  // where the interval brackets no relief work). Comparing the two runs
+  // pins the label to the SSDM pass instead of accepting any timing line.
+  const reliefP50 = output => Number(/Screen-space relief: p50 ([0-9.]+) ms, p95 [0-9.]+ ms \(3 samples\)/.exec(output)?.[1]);
+  assert.match(perf,/Screen-space relief: p50 .* p95 .* \(3 samples\)/);
+  const perfOff = execFileSync(app, [...perfView, '--set','ssdm','0'],
+    {env, encoding: 'utf8', timeout: 30000});
+  assert.match(perfOff,/Screen-space relief: p50 .* p95 .* \(3 samples\)/);
+  assert(reliefP50(perf) > reliefP50(perfOff),
+    'Screen-space relief interval did not shrink when SSDM was disabled');
+  console.log('Headless Vulkan: camera, HUD, weather, near leaves, vegetation, wind, forest floor, coast, inland water, 10 km range, walking, fixed terrain chunks, screen-space relief and profiler match');
 } catch (error) {
   console.error(`Captures kept in ${temp}`);
   throw error;

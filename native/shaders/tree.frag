@@ -7,6 +7,7 @@
 #include "photo-materials.glsl"
 #include "world-noise.glsl"
 #include "biome.glsl"
+#include "tone-map.glsl"
 // Alpha-tested gaps at the near foliage silhouette; no blended overdraw.
 layout(location=0) in vec3 fromEye;
 layout(location=1) in vec3 surfaceNormal;
@@ -51,6 +52,14 @@ vec3 wetFoliageSheen(vec3 lit, vec3 n, vec3 toEye, float wet, float snow) {
     float gloss = pow(max(dot(n,halfVec),0.0),42.0);
     float rim = pow(1.0-clamp(dot(n,toEye),0.0,1.0),4.0);
     return lit + sunDirect()*coat*(0.17*gloss+0.018*rim);
+}
+// Sun-backlit leaf translucency (subsurface): looking toward the sun
+// through foliage glows, strongest when the leaf faces away from the sun.
+vec3 leafTranslucency(vec3 base, vec3 n, vec3 fromEye) {
+    float throughD = clamp(dot(normalize(fromEye), view.sun.xyz), 0.0, 1.0);
+    float through = throughD*throughD*throughD;
+    float wrap = clamp(0.5 - 0.5*dot(n, view.sun.xyz), 0.0, 1.0);
+    return sunDirect() * base * through * (0.18 + 0.45*wrap);
 }
 void main() {
     vec3 n = normalize(surfaceNormal);
@@ -99,7 +108,8 @@ void main() {
                 foliage *= light;
                 foliage += .27*max(0.0,-side)*sunDirect()*mix(albedo,weatherSnowColor(),snow);
                 foliage = wetFoliageSheen(foliage,snowN,normalize(-fromEye),weatherWetness(),snow);
-                color = vec4(mix(haze.rgb,foliage,haze.a),1.0);
+                foliage += leafTranslucency(mix(albedo,weatherSnowColor(),snow), snowN, fromEye) * (1.0-snow);
+                color = vec4(toneMap(mix(haze.rgb,foliage,haze.a)),1.0);
                 return;
             }
             // Close independent broadleaves already carry their own silhouette.
@@ -140,7 +150,8 @@ void main() {
             foliage *= light;
             foliage += .27*max(0.0,-side)*sunDirect()*mix(albedo,weatherSnowColor(),snow);
             foliage = wetFoliageSheen(foliage,snowN,normalize(-fromEye),weatherWetness(),snow);
-            color = vec4(mix(haze.rgb,foliage,haze.a),1.0);
+            foliage += leafTranslucency(mix(albedo,weatherSnowColor(),snow), snowN, fromEye) * (1.0-snow);
+                color = vec4(toneMap(mix(haze.rgb,foliage,haze.a)),1.0);
             return;
         }
         // Source texture sheets also contain bark and stem strips. Select
@@ -180,7 +191,8 @@ void main() {
         foliage *= light;
         foliage += .27*max(0.0,-side)*sunDirect()*mix(albedo,weatherSnowColor(),snow);
         foliage = wetFoliageSheen(foliage,snowN,normalize(-fromEye),weatherWetness(),snow);
-        color = vec4(mix(haze.rgb,foliage,haze.a),1.0);
+        foliage += leafTranslucency(mix(albedo,weatherSnowColor(),snow), snowN, fromEye) * (1.0-snow);
+                color = vec4(toneMap(mix(haze.rgb,foliage,haze.a)),1.0);
         return;
     }
     vec3 dx = dFdx(fromEye), dy = dFdy(fromEye);
@@ -202,7 +214,7 @@ void main() {
             bark = mix(vec3(1),clamp(scan/barkMean,vec3(.39),vec3(2.15)),1.0-smoothstep(.19,.51,footprint));
         }
         float form = 0.45 + 0.48*max(0.0,dot(n,view.sun.xyz));
-        color = vec4(mix(haze.rgb,albedo*form*mix(vec3(1),bark,0.84),haze.a),1.0);
+        color = vec4(toneMap(mix(haze.rgb,albedo*form*mix(vec3(1),bark,0.84),haze.a)),1.0);
         return;
     }
     vec2 q = p.xz + p.y*vec2(0.54,0.69);
@@ -282,5 +294,6 @@ void main() {
     vec3 back = max(0.0,dot(ray,view.sun.xyz)) * sunDirect() * tint * 0.13;
     vec3 litCrown = tint*form*mottling + back;
     litCrown = wetFoliageSheen(litCrown,n,normalize(-fromEye),weatherWetness(),snow);
-    color = vec4(mix(haze.rgb,litCrown,haze.a),1.0);
+    litCrown += leafTranslucency(tint, n, fromEye) * (1.0-snow);
+    color = vec4(toneMap(mix(haze.rgb,litCrown,haze.a)),1.0);
 }

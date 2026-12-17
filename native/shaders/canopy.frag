@@ -7,6 +7,7 @@
 #include "biome.glsl"
 #include "ocean-field.glsl"
 #include "cloud.glsl"
+#include "tone-map.glsl"
 layout(constant_id=0) const bool oceanEnabled = false;
 layout(location=0) in vec3 fromEye;
 layout(location=1) in vec2 worldXZ;
@@ -97,5 +98,10 @@ void main() {
         snow = max(snow,altitude);
     }
     palette = mix(palette,weatherSnowColor(),snow);
-    color = vec4(applyHaze(palette*light*mottled,fromEye),1.0);
+    vec3 litCanopy = palette*light*mottled;
+    float throughD = clamp(dot(normalize(fromEye),view.sun.xyz),0.0,1.0);
+    float through = throughD*throughD*throughD;
+    float wrap = clamp(0.5-0.5*dot(groundN,view.sun.xyz),0.0,1.0);
+    litCanopy += sunDirect()*palette*through*(0.10+0.25*wrap)*(1.0-snow);
+    color = vec4(toneMap(applyHaze(litCanopy,fromEye)),1.0);
 }

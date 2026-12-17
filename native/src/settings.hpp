@@ -8,7 +8,7 @@
 #include <string_view>
 
 namespace settings {
-enum Control { Seed, Lod, Foothills, Mountains, Smoothness, Haze, Sun, Ocean, Inland, Hud, Speed, Materials, Clouds, Weather, Grass, Forest, Groves, Wind, Fov, Count };
+enum Control { Seed, Lod, Foothills, Mountains, Smoothness, Haze, Sun, Ocean, Inland, Hud, Speed, Materials, Clouds, Weather, Grass, Forest, Groves, Wind, Fov, Ssdm, Count };
 struct Spec { std::string_view key, label, unit; int min, max, step, initial; };
 inline constexpr std::array<Spec, Count> specs{{
     {"seed", "WORLD SEED", "", 0, 999, 1, 0},
@@ -30,6 +30,7 @@ inline constexpr std::array<Spec, Count> specs{{
     {"groves", "DISTANT CROWNS", "", 0, 1, 1, 1},
     {"wind", "WIND", " PC", 0, 100, 5, 55},
     {"fov", "FIELD OF VIEW", " DEG", 50, 150, 5, 100},
+    {"ssdm", "SCREEN-SPACE RELIEF", "", 0, 1, 1, 1},
 }};
 // FOV is a genuine vertical angle in degrees. The renderer's projection scale
 // needs radians, so convert at the boundary. Earlier builds used a 60-degree

@@ -4,6 +4,7 @@
 #include "weather-cover.glsl"
 #include "photo-materials.glsl"
 #include "forest-field.glsl"
+#include "tone-map.glsl"
 layout(depth_less) out float gl_FragDepth;
 layout(location=0) in vec2 uv;
 layout(location=1) in vec3 plane;
@@ -57,5 +58,10 @@ void main() {
         snow = max(snow,altitude);
     }
     base = mix(base,weatherSnowColor(),snow);
-    color = vec4(mix(haze.rgb,base*albedo.x*sunlit*(.78+.42*variation),haze.a),1.0);
+    vec3 litGrove = base*albedo.x*sunlit*(.78+.42*variation);
+    float throughD = clamp(dot(normalize(hit),view.sun.xyz),0.0,1.0);
+    float through = throughD*throughD*throughD;
+    float wrap = clamp(0.5-0.5*dot(n,view.sun.xyz),0.0,1.0);
+    litGrove += sunDirect()*base*through*(0.13+0.35*wrap)*(1.0-snow);
+    color = vec4(toneMap(mix(haze.rgb,litGrove,haze.a)),1.0);
 }

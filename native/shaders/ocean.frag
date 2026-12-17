@@ -3,6 +3,7 @@
 #include "view.glsl"
 #include "ocean-field.glsl"
 #include "cloud.glsl"
+#include "tone-map.glsl"
 layout(location=0) in vec3 fromEye;
 layout(location=1) in vec2 worldXZ;
 layout(location=0) out vec4 color;
@@ -54,5 +55,5 @@ void main() {
         float foam = (1.0 - smoothstep(0.02, 1.25, depth)) * smoothstep(0.28, 0.97, pulse * 0.8 + streak * 0.4);
         surface = mix(surface, vec3(0.74, 0.83, 0.82) * light, 0.52 * foam * (1.0 - smoothstep(0.45, 2.6, footprint)));
     }
-    color = vec4(applyHaze(surface, fromEye), 1.0);
+    color = vec4(toneMap(applyHaze(surface, fromEye)), 1.0);
 }

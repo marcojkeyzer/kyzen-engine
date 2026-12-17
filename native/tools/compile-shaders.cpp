@@ -88,6 +88,16 @@ int main() try {
     compile("shaders/inland-water.frag", "inlandFragment", shaderc_fragment_shader);
     compile("shaders/hud.vert", "hudVertex", shaderc_vertex_shader);
     compile("shaders/hud.frag", "hudFragment", shaderc_fragment_shader);
+    // Screen-space displaced terrain (frozen host/shader contract): the
+    // capture variant of terrain.frag writes terrain colour to location 0
+    // and biome weights to location 1. Compile it LAST with the macro set
+    // on the shared options object — its custom includer is owned by those
+    // options, so a copied CompileOptions would lose the #include callback.
+    options.AddMacroDefinition("KYZEN_SSDM_CAPTURE", "1");
+    compile("shaders/terrain.frag", "terrainCaptureFragment", shaderc_fragment_shader);
+    compile("shaders/ssdm.vert", "ssdmVertex", shaderc_vertex_shader);
+    compile("shaders/ssdm.frag", "ssdmFragment", shaderc_fragment_shader);
+    compile("shaders/ssdm-copy.frag", "ssdmCopyFragment", shaderc_fragment_shader);
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

@@ -60,6 +60,21 @@ struct Options {
 };
 struct Buffer { VkBuffer handle{}; VkDeviceMemory memory{}; };
 enum class Timing { None, Hud, Benchmark };
+// Per-frame-slot screen-space displaced-terrain (SSDM) capture targets:
+// same sRGB colour as the main target, RGBA8 biome weights and an exact
+// D32 depth copy. `sampled` tracks whether the images currently sit in
+// SHADER_READ_ONLY_OPTIMAL (after a capture) so the next capture pass can
+// name the correct old layout; false means UNDEFINED (never used, or just
+// transitioned to attachments).
+struct SsdmTarget {
+    VkImage color{}, weights{}, depth{};
+    VkDeviceMemory colorMemory{}, weightsMemory{}, depthMemory{};
+    VkImageView colorView{}, weightsView{}, depthView{};
+    VkDescriptorSet set{}; // Allocated once per slot from ssdmPool; survives target recreation.
+    VkExtent2D extent{};
+    VkFormat colorFormat = VK_FORMAT_UNDEFINED;
+    bool ready{}, sampled{};
+};
 struct Frame {
     VkCommandBuffer cmd{};
     VkSemaphore acquire{};
@@ -70,6 +85,8 @@ struct Frame {
     Buffer chunks;
     VkDescriptorSet grassSet{}, walkSet{}, contactSet{};
     Buffer groundProbe, contact;
+    SsdmTarget ssdm;
+    bool ssdmUsed{}; // Pass order used by the last recording; selects the profiling interval map.
     void* contactMapped{};
     const float* groundRead{};
     uint32_t groundRequest{};
@@ -107,14 +124,25 @@ class App {
     VkImageView materialView{};
     VkSampler materialSampler{};
     Buffer modelVertices, modelIndices;
-    VkImage modelImage{};
+    VkImage modelImage{};       // 256x256/9: bark + true-colour (kind 0/2)
     VkDeviceMemory modelMemory{};
     VkImageView modelView{};
     VkSampler modelSampler{};
+    VkImage modelHiImage{};     // 512x512/10: grayscale foliage (kind 1)
+    VkDeviceMemory modelHiMemory{};
+    VkImageView modelHiView{};
+    VkSampler modelHiSampler{};
     bool anisotropic{};
     bool drawIndirectFirstInstance{}, multiDrawIndirect{};
     VkPipeline pipeline{}, wetPipeline{}, hudPipeline{}, oceanPipeline{}, inlandPipeline{}, skyPipeline{}, cloudPipeline{}, weatherPipeline{}, grassPipeline{}, grassPlace{};
     VkPipeline treePipeline{}, treeCards{}, groveCards{}, forestPlace{}, canopy{}, wetCanopy{}, modelPipeline{};
+    VkPipeline ssdmTerrainPipeline{}, ssdmWetTerrainPipeline{}, ssdmPipeline{}, ssdmCopyPipeline{};
+    VkDescriptorSetLayout ssdmSetLayout{};
+    VkDescriptorPool ssdmPool{};
+    VkSampler ssdmSampler{};
+    VkPipelineLayout ssdmPipelineLayout{}; // layout (sets 0-2 + push) plus SSDM set 3.
+    bool ssdmSupported{}; // Probed for the currently chosen colour format in setColorFormat().
+    VkExtent2D ssdmUnsupportedExtent{}; // Last extent rejected by the per-target probe; rechecked on any resize.
     // Mirror vegetation-roots.glsl; the indirect header and three vec4s per root
     // obey std430 alignment. Every invocation emits at most one instance.
     static constexpr uint32_t grassCells = 3 * 64 * 64, treeCells = 192 * 192, meshCapacity = 4096;
@@ -146,7 +174,7 @@ class App {
     static constexpr uint32_t modelBase = groveCardBase + groveCardCapacity;
     static_assert(modelBase == 102400);
     static constexpr uint32_t modelHdrPad = (4u - ((20u + 5u * modelMesh::variantCount) % 4u)) % 4u;
-    static_assert(modelMesh::vertexStride == 40);
+    static_assert(modelMesh::vertexStride == 52);
     static constexpr VkDeviceSize vegetationHeaderBytes =
         5 * drawStride + 5 * modelMesh::variantCount * sizeof(uint32_t) + modelHdrPad * sizeof(uint32_t);
     static_assert(modelMesh::variantCount == 15u && modelHdrPad == 1u);
@@ -190,12 +218,17 @@ class App {
     static constexpr float weatherSplashLife = 0.40f;
     WalkMotion walk;
     double mouseX{}, mouseY{}, speedWheel{};
-    static constexpr uint32_t queryStride = 9;
+    static constexpr uint32_t queryStride = 12; // 0 start, 1 end, 2 placement, 3/4 terrain end/start, 5 tree meshes, 6 cards, 7 groves, 8 canopy, 9/10 relief start/end, 11 grass+water end
     std::vector<double> gpuTimes, recordTimes;
-    std::array<std::vector<double>, queryStride-1> passTimes;
+    std::array<std::vector<double>, 9> passTimes;
 
     bool showHud() const { return options.config[settings::Hud] != 0; }
     bool oceanEnabled() const { return options.config[settings::Ocean] != 0; }
+    // SSDM is a Relief-tier (Materials == 2) feature behind its own final
+    // live toggle, so A/B comparison never disturbs the other tiers.
+    bool ssdmWanted() const {
+        return ssdmSupported && options.config[settings::Ssdm] != 0 && options.config[settings::Materials] == 2;
+    }
     bool inlandEnabled() const { return options.config[settings::Inland] != 0; }
     bool weatherEnabled() const { return options.config[settings::Weather] != 0; }
     uint32_t weatherParticles() const {
@@ -489,14 +522,41 @@ class App {
             VkDescriptorSetLayoutBinding{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
                 VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
             VkDescriptorSetLayoutBinding{1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
+                VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            VkDescriptorSetLayoutBinding{2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
                 VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
         sets.bindingCount = static_cast<uint32_t>(textures.size());
         sets.pBindings = textures.data();
         VK_CHECK(vkCreateDescriptorSetLayout(device, &sets, nullptr, &materialLayout));
         VkDescriptorSetLayoutBinding contact{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
             VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+        sets.bindingCount = 1;
         sets.pBindings = &contact;
         VK_CHECK(vkCreateDescriptorSetLayout(device, &sets, nullptr, &contactLayout));
+        // SSDM set 3 (frozen contract): nearest/clamp sampled terrain colour
+        // (fragment), biome weights (vertex+fragment) and the exact D32
+        // capture depth as a sampled image (vertex+fragment).
+        const std::array ssdmBindings{
+            VkDescriptorSetLayoutBinding{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
+                VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            VkDescriptorSetLayoutBinding{1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
+                VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            VkDescriptorSetLayoutBinding{2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
+                VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+        sets.bindingCount = static_cast<uint32_t>(ssdmBindings.size());
+        sets.pBindings = ssdmBindings.data();
+        VK_CHECK(vkCreateDescriptorSetLayout(device, &sets, nullptr, &ssdmSetLayout));
+        VkSamplerCreateInfo nearest{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        nearest.magFilter = nearest.minFilter = VK_FILTER_NEAREST;
+        nearest.addressModeU = nearest.addressModeV = nearest.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        VK_CHECK(vkCreateSampler(device, &nearest, nullptr, &ssdmSampler));
+        const VkDescriptorPoolSize ssdmPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            static_cast<uint32_t>(3 * frames.size())};
+        VkDescriptorPoolCreateInfo ssdmPoolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        ssdmPoolInfo.maxSets = static_cast<uint32_t>(frames.size());
+        ssdmPoolInfo.poolSizeCount = 1;
+        ssdmPoolInfo.pPoolSizes = &ssdmPoolSize;
+        VK_CHECK(vkCreateDescriptorPool(device, &ssdmPoolInfo, nullptr, &ssdmPool));
         VkPushConstantRange push{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(View)};
         VkPipelineLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         const std::array graphicSets{grassLayout,materialLayout,contactLayout};
@@ -505,6 +565,12 @@ class App {
         layoutInfo.pushConstantRangeCount = 1;
         layoutInfo.pPushConstantRanges = &push;
         VK_CHECK(vkCreatePipelineLayout(device, &layoutInfo, nullptr, &layout));
+        // Same sets 0-2 and push range as `layout`, plus SSDM set 3, so the
+        // copy/displacement shaders see the identical View ABI at set 0.
+        const std::array ssdmSets{grassLayout,materialLayout,contactLayout,ssdmSetLayout};
+        layoutInfo.setLayoutCount = ssdmSets.size();
+        layoutInfo.pSetLayouts = ssdmSets.data();
+        VK_CHECK(vkCreatePipelineLayout(device, &layoutInfo, nullptr, &ssdmPipelineLayout));
         layoutInfo.setLayoutCount = 1;
         layoutInfo.pSetLayouts = &grassLayout;
         push.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -542,7 +608,7 @@ class App {
         sampler.maxAnisotropy = anisotropic ? std::min(4.0f, properties.limits.maxSamplerAnisotropy) : 1.0f;
         sampler.maxLod = float(levels-1);
         VK_CHECK(vkCreateSampler(device, &sampler, nullptr, &materialSampler));
-        const VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,2};
+        const VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,3};
         VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         poolInfo.maxSets = poolInfo.poolSizeCount = 1;
         poolInfo.pPoolSizes = &poolSize;
@@ -612,7 +678,8 @@ class App {
             header[6] != modelMesh::mipLevels || header[7] != modelMesh::vertexCount ||
             header[8] != modelMesh::indexCount || header[9] != modelMesh::vertexOffset ||
             header[10] != modelMesh::indexOffset || header[11] != modelMesh::textureOffset ||
-            header[12] != modelMesh::blobBytes)
+            header[12] != modelMesh::blobBytes || header[13] != modelMesh::loTextureLayers ||
+            header[14] != modelMesh::hiTextureLayers || header[15] != modelMesh::loTexSize)
             throw std::runtime_error("Invalid baked model blob header");
         const VkDeviceSize vertexBytes = VkDeviceSize(modelMesh::vertexCount) * modelMesh::vertexStride;
         const VkDeviceSize indexBytes = VkDeviceSize(modelMesh::indexCount) * sizeof(uint32_t);
@@ -624,60 +691,83 @@ class App {
             VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         constexpr VkFormat format = VK_FORMAT_R8G8B8A8_SRGB;
-        VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-        image.imageType = VK_IMAGE_TYPE_2D;
-        image.extent = {modelMesh::texSize, modelMesh::texSize, 1};
-        image.mipLevels = modelMesh::mipLevels;
-        image.arrayLayers = modelMesh::textureLayers;
-        image.format = format;
-        image.samples = VK_SAMPLE_COUNT_1_BIT;
-        image.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-        VK_CHECK(vkCreateImage(device, &image, nullptr, &modelImage));
-        VkMemoryRequirements requirements{};
-        vkGetImageMemoryRequirements(device, modelImage, &requirements);
-        modelMemory = allocate(requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        VK_CHECK(vkBindImageMemory(device, modelImage, modelMemory, 0));
-        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT,0,modelMesh::mipLevels,0,modelMesh::textureLayers};
-        VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-        view.image = modelImage;
-        view.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
-        view.format = format;
-        view.subresourceRange = range;
-        VK_CHECK(vkCreateImageView(device, &view, nullptr, &modelView));
-        VkSamplerCreateInfo sampler{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
-        sampler.magFilter = sampler.minFilter = VK_FILTER_LINEAR;
-        sampler.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
-        sampler.addressModeU = sampler.addressModeV = sampler.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-        sampler.anisotropyEnable = anisotropic;
-        sampler.maxAnisotropy = anisotropic ? std::min(4.0f, properties.limits.maxSamplerAnisotropy) : 1.0f;
-        sampler.maxLod = float(modelMesh::mipLevels - 1);
-        VK_CHECK(vkCreateSampler(device, &sampler, nullptr, &modelSampler));
-        const VkDescriptorImageInfo descriptor{modelSampler,modelView,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        write.dstSet = materialSet;
-        write.dstBinding = 1;
-        write.descriptorCount = 1;
-        write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        write.pImageInfo = &descriptor;
-        vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+        // Vulkan 2D_ARRAY images need one uniform extent/mip count, so
+        // blob v2 feeds two arrays driven by the per-layer table:
+        // 256/9 (binding 1) and 512/10 (binding 2).
+        auto makeModelImage = [&](uint32_t size, uint32_t mips, uint32_t layers,
+                                  VkImage& image, VkDeviceMemory& memory,
+                                  VkImageView& view, VkSampler& sampler) {
+            VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+            info.imageType = VK_IMAGE_TYPE_2D;
+            info.extent = {size, size, 1};
+            info.mipLevels = mips;
+            info.arrayLayers = layers;
+            info.format = format;
+            info.samples = VK_SAMPLE_COUNT_1_BIT;
+            info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+            VK_CHECK(vkCreateImage(device, &info, nullptr, &image));
+            VkMemoryRequirements requirements{};
+            vkGetImageMemoryRequirements(device, image, &requirements);
+            memory = allocate(requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            VK_CHECK(vkBindImageMemory(device, image, memory, 0));
+            VkImageViewCreateInfo viewInfo{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+            viewInfo.image = image;
+            viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+            viewInfo.format = format;
+            viewInfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT,0,mips,0,layers};
+            VK_CHECK(vkCreateImageView(device, &viewInfo, nullptr, &view));
+            VkSamplerCreateInfo samplerInfo{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+            samplerInfo.magFilter = samplerInfo.minFilter = VK_FILTER_LINEAR;
+            samplerInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+            samplerInfo.addressModeU = samplerInfo.addressModeV = samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+            samplerInfo.anisotropyEnable = anisotropic;
+            samplerInfo.maxAnisotropy = anisotropic ? std::min(4.0f, properties.limits.maxSamplerAnisotropy) : 1.0f;
+            samplerInfo.maxLod = float(mips - 1);
+            VK_CHECK(vkCreateSampler(device, &samplerInfo, nullptr, &sampler));
+        };
+        makeModelImage(modelMesh::loTexSize, modelMesh::loMipLevels, modelMesh::loTextureLayers,
+                       modelImage, modelMemory, modelView, modelSampler);
+        makeModelImage(modelMesh::hiTexSize, modelMesh::hiMipLevels, modelMesh::hiTextureLayers,
+                       modelHiImage, modelHiMemory, modelHiView, modelHiSampler);
+        const std::array bindings{
+            std::pair{1u, std::pair{modelSampler, modelView}},
+            std::pair{2u, std::pair{modelHiSampler, modelHiView}}};
+        for (auto [binding, samplerView] : bindings) {
+            const VkDescriptorImageInfo descriptor{samplerView.first,samplerView.second,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            write.dstSet = materialSet;
+            write.dstBinding = binding;
+            write.descriptorCount = 1;
+            write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            write.pImageInfo = &descriptor;
+            vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+        }
 
         makeBuffer(upload, modelMesh::blobBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
         void* mapped{};
         VK_CHECK(vkMapMemory(device, upload.memory, 0, modelMesh::blobBytes, 0, &mapped));
         std::memcpy(mapped, kyzen_model_blob, modelMesh::blobBytes);
         vkUnmapMemory(device, upload.memory);
-        std::array<VkBufferImageCopy, modelMesh::textureLayers * modelMesh::mipLevels> regions{};
-        VkDeviceSize offset = modelMesh::textureOffset;
-        size_t regionCount = 0;
-        for (uint32_t layer = 0; layer < modelMesh::textureLayers; ++layer) for (uint32_t mip = 0; mip < modelMesh::mipLevels; ++mip) {
-            const uint32_t size = modelMesh::texSize >> mip;
-            auto& region = regions[regionCount++];
-            region.bufferOffset = offset;
-            region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT,mip,layer,1};
-            region.imageExtent = {size,size,1};
-            offset += VkDeviceSize(size) * size * 4;
+        std::vector<VkBufferImageCopy> loRegions, hiRegions;
+        VkDeviceSize checkedBytes = 0;
+        for (uint32_t layer = 0; layer < modelMesh::textureLayers; ++layer) {
+            const uint32_t size = modelMesh::layerSizes[layer], mips = modelMesh::layerMipLevels[layer];
+            const bool hi = size == modelMesh::hiTexSize;
+            if (!hi && size != modelMesh::loTexSize) throw std::runtime_error("Invalid baked model layer size");
+            auto& regions = hi ? hiRegions : loRegions;
+            VkDeviceSize offset = modelMesh::layerOffsets[layer];
+            for (uint32_t mip = 0; mip < mips; ++mip) {
+                const uint32_t mipSize = size >> mip;
+                VkBufferImageCopy region{};
+                region.bufferOffset = offset;
+                region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT,mip,modelMesh::layerArrayIndices[layer],1};
+                region.imageExtent = {mipSize,mipSize,1};
+                regions.push_back(region);
+                offset += VkDeviceSize(mipSize) * mipSize * 4;
+                checkedBytes += VkDeviceSize(mipSize) * mipSize * 4;
+            }
         }
-        if (offset - modelMesh::textureOffset != textureBytes) throw std::runtime_error("Invalid baked model texture size");
+        if (checkedBytes != textureBytes) throw std::runtime_error("Invalid baked model texture size");
         auto cmd = frames.front().cmd;
         VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -688,19 +778,31 @@ class App {
             VkBufferCopy{modelMesh::indexOffset, 0, indexBytes}};
         vkCmdCopyBuffer(cmd, upload.handle, modelVertices.handle, 1, &copies[0]);
         vkCmdCopyBuffer(cmd, upload.handle, modelIndices.handle, 1, &copies[1]);
-        auto toCopy = barrier(modelImage,VK_IMAGE_ASPECT_COLOR_BIT,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        toCopy.subresourceRange = range;
-        toCopy.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
-        toCopy.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-        transition(cmd, std::span(&toCopy,1));
-        vkCmdCopyBufferToImage(cmd, upload.handle, modelImage, toCopy.newLayout, regionCount, regions.data());
-        auto toSample = barrier(modelImage,VK_IMAGE_ASPECT_COLOR_BIT,toCopy.newLayout,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        toSample.subresourceRange = range;
-        toSample.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
-        toSample.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-        toSample.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
-        toSample.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
-        transition(cmd, std::span(&toSample,1));
+        const VkImageSubresourceRange loRange{VK_IMAGE_ASPECT_COLOR_BIT,0,modelMesh::loMipLevels,0,modelMesh::loTextureLayers};
+        const VkImageSubresourceRange hiRange{VK_IMAGE_ASPECT_COLOR_BIT,0,modelMesh::hiMipLevels,0,modelMesh::hiTextureLayers};
+        std::array toCopy{
+            barrier(modelImage,VK_IMAGE_ASPECT_COLOR_BIT,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
+            barrier(modelHiImage,VK_IMAGE_ASPECT_COLOR_BIT,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)};
+        toCopy[0].subresourceRange = loRange;
+        toCopy[1].subresourceRange = hiRange;
+        for (auto& b : toCopy) { b.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT; b.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT; }
+        transition(cmd, toCopy);
+        vkCmdCopyBufferToImage(cmd, upload.handle, modelImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                               static_cast<uint32_t>(loRegions.size()), loRegions.data());
+        vkCmdCopyBufferToImage(cmd, upload.handle, modelHiImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                               static_cast<uint32_t>(hiRegions.size()), hiRegions.data());
+        std::array toSample{
+            barrier(modelImage,VK_IMAGE_ASPECT_COLOR_BIT,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+            barrier(modelHiImage,VK_IMAGE_ASPECT_COLOR_BIT,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)};
+        toSample[0].subresourceRange = loRange;
+        toSample[1].subresourceRange = hiRange;
+        for (auto& b : toSample) {
+            b.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+            b.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            b.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+            b.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+        }
+        transition(cmd, toSample);
         const std::array bufferBarriers{
             VkBufferMemoryBarrier2{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2, nullptr,
                 VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
@@ -1002,7 +1104,7 @@ class App {
         roots.size = grassBytes;
         vkCmdPipelineBarrier2(cmd, &dependency);
     }
-    enum class Pass { Terrain, Inland, Ocean, Sky, Cloud, Weather, Grass, Tree, Card, Grove, Canopy, Hud, Model };
+    enum class Pass { Terrain, Inland, Ocean, Sky, Cloud, Weather, Grass, Tree, Card, Grove, Canopy, Hud, Model, TerrainCapture, Ssdm, SsdmCopy };
     VkPipeline makePipeline(Pass pass, bool wet = false) {
         const bool ui = pass == Pass::Hud;
         using Words = std::span<const uint32_t>;
@@ -1021,6 +1123,10 @@ class App {
                 case Pass::Grove: return {groveCardVertex,groveCardFragment};
                 case Pass::Canopy: return {terrainVertex,canopyFragment};
                 case Pass::Terrain: return {terrainVertex,terrainFragment};
+                case Pass::TerrainCapture: return {terrainVertex,terrainCaptureFragment};
+                case Pass::Ssdm: return {ssdmVertex,ssdmFragment};
+                // The copy reuses the fullscreen sky vertex shader.
+                case Pass::SsdmCopy: return {skyVertex,ssdmCopyFragment};
             }
             throw std::logic_error("Unknown render pass");
         }();
@@ -1034,8 +1140,8 @@ class App {
             VkSpecializationMapEntry{1,sizeof(VkBool32),sizeof(VkBool32)}};
         const VkSpecializationInfo vertexSpec{2, entries.data(), sizeof(flags), flags.data()};
         const VkSpecializationInfo fragmentSpec{1, entries.data(), sizeof(flags), flags.data()};
-        const bool special = pass == Pass::Terrain || pass == Pass::Canopy;
-        const bool chunked = pass == Pass::Terrain || pass == Pass::Canopy;
+        const bool special = pass == Pass::Terrain || pass == Pass::TerrainCapture || pass == Pass::Canopy;
+        const bool chunked = pass == Pass::Terrain || pass == Pass::TerrainCapture || pass == Pass::Canopy;
         std::array stages{
             VkPipelineShaderStageCreateInfo{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vert.handle, "main", special ? &vertexSpec : nullptr},
             VkPipelineShaderStageCreateInfo{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, frag.handle, "main", special ? &fragmentSpec : nullptr},
@@ -1056,7 +1162,8 @@ class App {
             VkVertexInputAttributeDescription{0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
             VkVertexInputAttributeDescription{1, 0, VK_FORMAT_R32G32B32_SFLOAT, 12},
             VkVertexInputAttributeDescription{2, 0, VK_FORMAT_R32G32_SFLOAT, 24},
-            VkVertexInputAttributeDescription{3, 0, VK_FORMAT_R32G32_SFLOAT, 32}};
+            VkVertexInputAttributeDescription{3, 0, VK_FORMAT_R32G32_SFLOAT, 32},
+            VkVertexInputAttributeDescription{4, 0, VK_FORMAT_R32G32B32_SFLOAT, 40}};
         if (ui) {
             vertex.vertexBindingDescriptionCount = 1;
             vertex.pVertexBindingDescriptions = &binding;
@@ -1075,7 +1182,7 @@ class App {
         }
         VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
         assembly.topology = ui || pass == Pass::Inland || pass == Pass::Ocean || pass == Pass::Card || pass == Pass::Grove ?
-            VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+            VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP : pass == Pass::Ssdm ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
         VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
         viewport.viewportCount = viewport.scissorCount = 1;
         VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
@@ -1088,6 +1195,8 @@ class App {
         depth.depthTestEnable = !ui;
         depth.depthWriteEnable = !ui && pass != Pass::Sky && pass != Pass::Cloud && pass != Pass::Weather;
         depth.depthCompareOp = pass == Pass::Sky ? VK_COMPARE_OP_EQUAL : VK_COMPARE_OP_GREATER;
+        // Default depth state already suits every SSDM pass: GREATER test
+        // (reverse-Z), depth writes on, cull none above.
         VkPipelineColorBlendAttachmentState attachment{};
         attachment.colorWriteMask = 0xf;
         if (pass == Pass::Cloud || pass == Pass::Weather) {
@@ -1100,15 +1209,22 @@ class App {
             attachment.alphaBlendOp = VK_BLEND_OP_ADD;
         }
         VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-        blend.attachmentCount = 1;
-        blend.pAttachments = &attachment;
+        // Only the capture terrain writes a second attachment (biome
+        // weights, blending off); every other pass keeps one attachment.
+        const bool capture = pass == Pass::TerrainCapture;
+        VkPipelineColorBlendAttachmentState weights{};
+        weights.colorWriteMask = 0xf;
+        const std::array blendStates{attachment, weights};
+        blend.attachmentCount = capture ? 2 : 1;
+        blend.pAttachments = blendStates.data();
         const std::array states{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
         VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
         dynamic.dynamicStateCount = states.size();
         dynamic.pDynamicStates = states.data();
         VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
-        rendering.colorAttachmentCount = 1;
-        rendering.pColorAttachmentFormats = &colorFormat;
+        const VkFormat captureFormats[2] = {colorFormat, VK_FORMAT_R8G8B8A8_UNORM};
+        rendering.colorAttachmentCount = capture ? 2 : 1;
+        rendering.pColorAttachmentFormats = capture ? captureFormats : &colorFormat;
         rendering.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
         VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
         info.pNext = &rendering;
@@ -1122,10 +1238,27 @@ class App {
         info.pDepthStencilState = &depth;
         info.pColorBlendState = &blend;
         info.pDynamicState = &dynamic;
-        info.layout = layout;
+        info.layout = pass == Pass::Ssdm || pass == Pass::SsdmCopy ? ssdmPipelineLayout : layout;
         VkPipeline handle{};
         VK_CHECK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &handle));
         return handle;
+    }
+    // SSDM needs each capture format usable as BOTH attachment and sampled
+    // image; probe the chosen sRGB colour, RGBA8 weights and D32 depth up
+    // front and fall back to the one-pass path when any leg is unsupported.
+    // Extent support is deliberately NOT cached here: it varies with the
+    // window size, so ensureSsdmTarget() rechecks it per target instead of
+    // leaving SSDM permanently disabled (or creating oversized targets)
+    // after a same-format resize.
+    bool probeSsdmFormat(VkFormat format) const {
+        const auto usable = [&](VkFormat f, VkImageUsageFlags usage) {
+            VkImageFormatProperties props{};
+            return vkGetPhysicalDeviceImageFormatProperties(physical, f, VK_IMAGE_TYPE_2D,
+                    VK_IMAGE_TILING_OPTIMAL, usage, 0, &props) == VK_SUCCESS;
+        };
+        return usable(format, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)
+            && usable(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)
+            && usable(VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
     }
     void setColorFormat(VkFormat format) {
         if (colorFormat == format) return;
@@ -1142,8 +1275,13 @@ class App {
             vkDestroyPipeline(device, *p, nullptr);
             *p = VK_NULL_HANDLE;
         }
+        for (auto* p : {&ssdmTerrainPipeline, &ssdmWetTerrainPipeline, &ssdmPipeline, &ssdmCopyPipeline}) {
+            vkDestroyPipeline(device, *p, nullptr);
+            *p = VK_NULL_HANDLE;
+        }
         pipeline = wetPipeline = hudPipeline = oceanPipeline = inlandPipeline = skyPipeline = cloudPipeline = weatherPipeline = grassPipeline = VK_NULL_HANDLE;
         colorFormat = format;
+        ssdmSupported = probeSsdmFormat(format);
         // Interactive toggles switch prebuilt pipelines, never compile on click.
         if (!oceanEnabled() || menuAvailable()) pipeline = makePipeline(Pass::Terrain);
         if (oceanEnabled() || menuAvailable()) {
@@ -1164,6 +1302,16 @@ class App {
             if (oceanEnabled() || menuAvailable()) wetCanopy = makePipeline(Pass::Canopy,true);
         }
         if (hudMapped) hudPipeline = makePipeline(Pass::Hud);
+        // Prebuild the togglable SSDM pipelines only when they can be
+        // switched to live (interactive window), or when this run's fixed
+        // settings actually select Relief + SSDM. Capture/headless runs
+        // with SSDM off pay no pipeline compile time.
+        if (ssdmSupported && (menuPrebuilds() || ssdmWanted())) {
+            if (!oceanEnabled() || menuPrebuilds()) ssdmTerrainPipeline = makePipeline(Pass::TerrainCapture);
+            if (oceanEnabled() || menuPrebuilds()) ssdmWetTerrainPipeline = makePipeline(Pass::TerrainCapture, true);
+            ssdmPipeline = makePipeline(Pass::Ssdm);
+            ssdmCopyPipeline = makePipeline(Pass::SsdmCopy);
+        }
     }
     void makeAttachment(VkImage& image, VkDeviceMemory& backing, VkImageView& view, VkFormat format,
                         VkImageUsageFlags usage, VkImageAspectFlags aspect) {
@@ -1184,6 +1332,89 @@ class App {
     void makeDepth(SwapImage& target) {
         makeAttachment(target.depth, target.depthMemory, target.depthView, VK_FORMAT_D32_SFLOAT,
             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
+    }
+    // Partial creations are safe to drop: every handle starts null and
+    // vkDestroy*/vkFreeMemory on VK_NULL_HANDLE are no-ops here.
+    void dropSsdmTarget(SsdmTarget& target) const {
+        vkDestroyImageView(device, target.depthView, nullptr);
+        vkDestroyImage(device, target.depth, nullptr);
+        vkFreeMemory(device, target.depthMemory, nullptr);
+        vkDestroyImageView(device, target.weightsView, nullptr);
+        vkDestroyImage(device, target.weights, nullptr);
+        vkFreeMemory(device, target.weightsMemory, nullptr);
+        vkDestroyImageView(device, target.colorView, nullptr);
+        vkDestroyImage(device, target.color, nullptr);
+        vkFreeMemory(device, target.colorMemory, nullptr);
+        const auto set = target.set; // Descriptor allocated once per slot; freed with the pool.
+        target = {};
+        target.set = set;
+    }
+    void dropSsdmTargets() {
+        for (auto& frame : frames) dropSsdmTarget(frame.ssdm);
+    }
+    // Lazily allocate this slot's capture images at the current extent and
+    // colour format (one slot for a screenshot, both for window/headless).
+    // Callers run after this slot's fence has signalled, so a stale target
+    // from a previous extent/format can be destroyed safely.
+    // Per-extent leg of the SSDM probe: every capture format must accept
+    // the current extent. Checked at target creation (not cached with the
+    // format in setColorFormat) so a same-format resize neither creates
+    // unsupported targets nor leaves SSDM disabled at a later, legal size.
+    bool ssdmExtentSupported() const {
+        const auto fits = [&](VkFormat f, VkImageUsageFlags usage) {
+            VkImageFormatProperties props{};
+            if (vkGetPhysicalDeviceImageFormatProperties(physical, f, VK_IMAGE_TYPE_2D,
+                    VK_IMAGE_TILING_OPTIMAL, usage, 0, &props) != VK_SUCCESS) return false;
+            return extent.width <= props.maxExtent.width && extent.height <= props.maxExtent.height;
+        };
+        constexpr VkImageUsageFlags colour = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        return fits(colorFormat, colour)
+            && fits(VK_FORMAT_R8G8B8A8_UNORM, colour)
+            && fits(VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+    }
+    bool ensureSsdmTarget(Frame& frame) {
+        auto& target = frame.ssdm;
+        if (target.ready && target.extent.width == extent.width && target.extent.height == extent.height
+            && target.colorFormat == colorFormat) return true;
+        dropSsdmTarget(target);
+        if (extent.width == ssdmUnsupportedExtent.width && extent.height == ssdmUnsupportedExtent.height
+            && extent.width && extent.height) return false;
+        if (!ssdmExtentSupported()) {
+            ssdmUnsupportedExtent = extent;
+            return false;
+        }
+        constexpr VkImageUsageFlags colour = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        makeAttachment(target.color, target.colorMemory, target.colorView, colorFormat, colour, VK_IMAGE_ASPECT_COLOR_BIT);
+        makeAttachment(target.weights, target.weightsMemory, target.weightsView, VK_FORMAT_R8G8B8A8_UNORM,
+            colour, VK_IMAGE_ASPECT_COLOR_BIT);
+        makeAttachment(target.depth, target.depthMemory, target.depthView, VK_FORMAT_D32_SFLOAT,
+            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
+        if (!target.set) {
+            VkDescriptorSetAllocateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+            info.descriptorPool = ssdmPool;
+            info.descriptorSetCount = 1;
+            info.pSetLayouts = &ssdmSetLayout;
+            VK_CHECK(vkAllocateDescriptorSets(device, &info, &target.set));
+        }
+        const std::array infos{
+            VkDescriptorImageInfo{ssdmSampler, target.colorView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+            VkDescriptorImageInfo{ssdmSampler, target.weightsView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+            VkDescriptorImageInfo{ssdmSampler, target.depthView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
+        std::array<VkWriteDescriptorSet, 3> writes{};
+        for (uint32_t i = 0; i < 3; ++i) {
+            writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[i].dstSet = target.set;
+            writes[i].dstBinding = i;
+            writes[i].descriptorCount = 1;
+            writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            writes[i].pImageInfo = &infos[i];
+        }
+        vkUpdateDescriptorSets(device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+        target.extent = extent;
+        target.colorFormat = colorFormat;
+        target.ready = true;
+        target.sampled = false;
+        return true;
     }
     void dropTarget(const SwapImage& target) const {
         vkDestroySemaphore(device, target.complete, nullptr);
@@ -1209,6 +1440,7 @@ class App {
         }
         if (glfwWindowShouldClose(window)) return false;
         VK_CHECK(vkDeviceWaitIdle(device));
+        dropSsdmTargets(); // Extent/format may change; recreated lazily per slot.
         dropSwapchain();
         VkSurfaceCapabilitiesKHR caps{};
         VK_CHECK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical, surface, &caps));
@@ -1365,8 +1597,16 @@ class App {
         };
         const double ms = time(0,1);
         if (profile) {
-            constexpr std::array order{0u,2u,4u,3u,5u,8u,6u,7u,1u};
-            for (size_t j = 0; j < passTimes.size(); ++j) passTimes[j].push_back(time(order[j],order[j+1]));
+            // Intervals are (start,end) mark pairs, not a chain: the SSDM
+            // path reorders terrain/trees, so each mode maps the same marks
+            // to its own order. When SSDM is off, marks 9/10 are adjacent
+            // (zero relief) and the legacy order is exact.
+            constexpr std::array<std::pair<uint32_t, uint32_t>, 9> legacy{{
+                {0,2}, {2,5}, {4,3}, {9,10}, {3,6}, {6,7}, {7,8}, {8,11}, {11,1}}};
+            constexpr std::array<std::pair<uint32_t, uint32_t>, 9> displaced{{
+                {0,2}, {10,5}, {4,3}, {9,10}, {5,6}, {6,7}, {7,8}, {8,11}, {11,1}}};
+            const auto& order = frames[i].ssdmUsed ? displaced : legacy;
+            for (size_t j = 0; j < passTimes.size(); ++j) passTimes[j].push_back(time(order[j].first, order[j].second));
         }
         if (timing == Timing::Benchmark) gpuTimes.push_back(ms);
         if (showHud() && !hudDirty) { hudGpuSum += ms; ++hudGpuCount; }
@@ -1421,6 +1661,150 @@ class App {
         if (grass || trees) placeVegetation(frame,view,grass,trees,groves);
         if (walking && window) recordGround(frame,view);
         mark(2);
+        // vkCmdUpdateBuffer (and its transfer barrier) cannot live inside a
+        // dynamic rendering scope, so stage the chunk instances here,
+        // before either the capture or the legacy rendering begins.
+        if (!chunkInstances.empty()) {
+            const VkDeviceSize chunkBytes = chunkInstances.size() * sizeof(chunks::Instance);
+            vkCmdUpdateBuffer(cmd, frame.chunks.handle, 0, chunkBytes, chunkInstances.data());
+            VkBufferMemoryBarrier2 chunkBarrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
+            chunkBarrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+            chunkBarrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            chunkBarrier.dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT;
+            chunkBarrier.dstAccessMask = VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT;
+            chunkBarrier.srcQueueFamilyIndex = chunkBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            chunkBarrier.buffer = frame.chunks.handle;
+            chunkBarrier.size = chunkBytes;
+            VkDependencyInfo chunkDependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            chunkDependency.bufferMemoryBarrierCount = 1;
+            chunkDependency.pBufferMemoryBarriers = &chunkBarrier;
+            vkCmdPipelineBarrier2(cmd, &chunkDependency);
+        }
+        const bool wet = oceanEnabled();
+        const VkPipeline captureTerrain = wet ? ssdmWetTerrainPipeline : ssdmTerrainPipeline;
+        // Conservative SSDM early-out: the relief fade ends ~45 m from the
+        // eye, and terrain peaks stay well below ~1100 m (Mountains slider
+        // max 840 m times the bounded crest profile, plus foothills), so
+        // above 1200 m no displaced fragment can be visible and the plain
+        // base terrain is restored by the copy pass regardless.
+        const bool useSsdm = ssdmWanted() && captureTerrain && ssdmPipeline && ssdmCopyPipeline
+            && position.y <= 1200.0f && ensureSsdmTarget(frame);
+        frame.ssdmUsed = useSsdm;
+        // Shared chunked-terrain draw: (re)binds the instance vertex buffer
+        // every time, which also restores it after the model pipeline has
+        // bound its own vertices to binding 0. Callers bind the shared
+        // UINT16 chunk index buffer before drawing.
+        const auto drawChunks = [&](VkPipeline p, uint32_t count, uint32_t firstInstance) {
+            const VkDeviceSize chunkOffset{};
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+            vkCmdBindVertexBuffers(cmd, 0, 1, &frame.chunks.handle, &chunkOffset);
+            vkCmdDrawIndexed(cmd, chunks::indexCount, count, 0, 0, firstInstance);
+        };
+        const auto drawTrees = [&]() {
+            if (trees) {
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, treePipeline);
+                vkCmdDrawIndexedIndirect(cmd, frame.grass.handle, treeDrawOffset, 1, sizeof(VkDrawIndexedIndirectCommand));
+                if (modelPipeline && drawIndirectFirstInstance) {
+                    const VkDeviceSize offset{};
+                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, modelPipeline);
+                    vkCmdBindVertexBuffers(cmd, 0, 1, &modelVertices.handle, &offset);
+                    vkCmdBindIndexBuffer(cmd, modelIndices.handle, 0, VK_INDEX_TYPE_UINT32);
+                    if (multiDrawIndirect) {
+                        vkCmdDrawIndexedIndirect(cmd, frame.grass.handle, modelDrawOffset, modelMesh::variantCount, sizeof(VkDrawIndexedIndirectCommand));
+                    } else {
+                        for (uint32_t v = 0; v < modelMesh::variantCount; ++v)
+                            vkCmdDrawIndexedIndirect(cmd, frame.grass.handle, modelDrawOffset + v * sizeof(VkDrawIndexedIndirectCommand), 1, sizeof(VkDrawIndexedIndirectCommand));
+                    }
+                    // Restore the shared UINT16 chunk index for terrain/canopy.
+                    vkCmdBindIndexBuffer(cmd, indices.handle, 0, VK_INDEX_TYPE_UINT16);
+                }
+            }
+            mark(5);
+        };
+        if (useSsdm) {
+            auto& tgt = frame.ssdm;
+            const auto sampledStage = tgt.sampled
+                ? VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+                : VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+            const auto sampledAccess = tgt.sampled ? VK_ACCESS_2_SHADER_SAMPLED_READ_BIT : VkAccessFlags2(0);
+            const auto oldColour = tgt.sampled ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+            auto capColour = barrier(tgt.color, VK_IMAGE_ASPECT_COLOR_BIT, oldColour, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+            capColour.srcStageMask = sampledStage;
+            capColour.srcAccessMask = sampledAccess;
+            capColour.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+            capColour.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+            auto capWeights = barrier(tgt.weights, VK_IMAGE_ASPECT_COLOR_BIT, oldColour, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+            capWeights.srcStageMask = sampledStage;
+            capWeights.srcAccessMask = sampledAccess;
+            capWeights.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+            capWeights.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+            auto capDepth = barrier(tgt.depth, VK_IMAGE_ASPECT_DEPTH_BIT, oldColour, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
+            capDepth.srcStageMask = sampledStage;
+            capDepth.srcAccessMask = sampledAccess;
+            capDepth.dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+            capDepth.dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+            transition(cmd, std::array{capColour, capWeights, capDepth});
+            tgt.sampled = false;
+            // Terrain is drawn exactly once, into colour+weights+depth.
+            // Clears are zero: reverse-Z depth 0, empty mask 0. Depth and
+            // weights are STORED (sampled below); colour is never read at
+            // pixels the terrain did not write (the sky fills those).
+            VkRenderingAttachmentInfo capTarget{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+            capTarget.imageView = tgt.colorView;
+            capTarget.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            capTarget.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            capTarget.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            VkRenderingAttachmentInfo capMask{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+            capMask.imageView = tgt.weightsView;
+            capMask.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            capMask.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            capMask.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            VkRenderingAttachmentInfo capZ{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+            capZ.imageView = tgt.depthView;
+            capZ.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+            capZ.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            capZ.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            capZ.clearValue.depthStencil = {0, 0};
+            const std::array capAttachments{capTarget, capMask};
+            VkRenderingInfo capture{VK_STRUCTURE_TYPE_RENDERING_INFO};
+            capture.renderArea = {{0, 0}, extent};
+            capture.layerCount = 1;
+            capture.colorAttachmentCount = 2;
+            capture.pColorAttachments = capAttachments.data();
+            capture.pDepthAttachment = &capZ;
+            vkCmdBeginRendering(cmd, &capture);
+            const VkViewport viewport{0, 0, static_cast<float>(extent.width), static_cast<float>(extent.height), 0, 1};
+            vkCmdSetViewport(cmd, 0, 1, &viewport);
+            vkCmdSetScissor(cmd, 0, 1, &capture.renderArea);
+            vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(view), &view);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1, 1, &materialSet, 0, nullptr);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 2, 1, &frame.contactSet, 0, nullptr);
+            if (grass || trees) vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &frame.grassSet, 0, nullptr);
+            vkCmdBindIndexBuffer(cmd, indices.handle, 0, VK_INDEX_TYPE_UINT16);
+            mark(4);
+            drawChunks(captureTerrain, static_cast<uint32_t>(terrainChunks.size()), 0);
+            mark(3);
+            vkCmdEndRendering(cmd);
+            auto readColour = barrier(tgt.color, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            readColour.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+            readColour.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+            readColour.dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+            readColour.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+            auto readWeights = barrier(tgt.weights, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            readWeights.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+            readWeights.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+            readWeights.dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+            readWeights.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+            auto readDepth = barrier(tgt.depth, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            // The capture terrain declares early_fragment_tests and stores
+            // depth, so both fragment-test stages can own the writes.
+            readDepth.srcStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+            readDepth.srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+            readDepth.dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+            readDepth.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+            transition(cmd, std::array{readColour, readWeights, readDepth});
+            tgt.sampled = true;
+        }
         auto color = barrier(colorImage, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         color.srcStageMask = color.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
         color.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
@@ -1451,72 +1835,65 @@ class App {
         const VkViewport viewport{0, 0, static_cast<float>(extent.width), static_cast<float>(extent.height), 0, 1};
         vkCmdSetViewport(cmd, 0, 1, &viewport);
         vkCmdSetScissor(cmd, 0, 1, &rendering.renderArea);
-        const bool wet = oceanEnabled();
         vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(view), &view);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1, 1, &materialSet, 0, nullptr);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 2, 1, &frame.contactSet, 0, nullptr);
         vkCmdBindIndexBuffer(cmd, indices.handle, 0, VK_INDEX_TYPE_UINT16);
         if (grass || trees) vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &frame.grassSet, 0, nullptr);
-        // Close opaque crowns can hide large parts of the forest floor.
-        // Let terrain's early-depth test reject those expensive material pixels.
-        if (trees) {
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, treePipeline);
-            vkCmdDrawIndexedIndirect(cmd, frame.grass.handle, treeDrawOffset, 1, sizeof(VkDrawIndexedIndirectCommand));
-            if (modelPipeline && drawIndirectFirstInstance) {
-                const VkDeviceSize offset{};
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, modelPipeline);
-                vkCmdBindVertexBuffers(cmd, 0, 1, &modelVertices.handle, &offset);
-                vkCmdBindIndexBuffer(cmd, modelIndices.handle, 0, VK_INDEX_TYPE_UINT32);
-                if (multiDrawIndirect) {
-                    vkCmdDrawIndexedIndirect(cmd, frame.grass.handle, modelDrawOffset, modelMesh::variantCount, sizeof(VkDrawIndexedIndirectCommand));
-                } else {
-                    for (uint32_t v = 0; v < modelMesh::variantCount; ++v)
-                        vkCmdDrawIndexedIndirect(cmd, frame.grass.handle, modelDrawOffset + v * sizeof(VkDrawIndexedIndirectCommand), 1, sizeof(VkDrawIndexedIndirectCommand));
-                }
-                vkCmdBindIndexBuffer(cmd, indices.handle, 0, VK_INDEX_TYPE_UINT16);
+        if (useSsdm) {
+            // Final pass, before waters/canopy/etc.: the copy restores the
+            // exact base terrain colour+depth, then the displaced grid
+            // draws over it with GREATER depth. Trees follow the grid.
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ssdmPipelineLayout, 3, 1, &frame.ssdm.set, 0, nullptr);
+            vkCmdPushConstants(cmd, ssdmPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(view), &view);
+            mark(9);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ssdmCopyPipeline);
+            vkCmdDraw(cmd, 3, 1, 0, 0);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ssdmPipeline);
+            if (extent.width > 1 && extent.height > 1) {
+                // Contract grid sizing: smallest step keeping the sampled
+                // cell count within budget, one TRIANGLE_STRIP per row.
+                uint32_t step = 2;
+                const auto cells = [&](uint32_t s) {
+                    return uint64_t((extent.width + s - 1) / s) * ((extent.height + s - 1) / s);
+                };
+                while (cells(step) > 220000) ++step;
+                const uint32_t cols = (extent.width - 2) / step + 2;  // ceil((w-1)/step)+1 vertices per row half
+                const uint32_t rows = (extent.height - 2) / step + 1; // ceil((h-1)/step) row instances
+                vkCmdDraw(cmd, 2 * cols, rows, 0, 0);
             }
+            mark(10);
+            drawTrees();
+        } else {
+            mark(9);
+            mark(10); // Adjacent marks: zero-cost disabled relief interval.
+            // Close opaque crowns can hide large parts of the forest floor.
+            // Let terrain's early-depth test reject those expensive material pixels.
+            drawTrees();
+            mark(4);
+            drawChunks(wet ? wetPipeline : pipeline, static_cast<uint32_t>(terrainChunks.size()), 0);
+            mark(3);
         }
-        mark(4);
-        if (!chunkInstances.empty()) {
-            const VkDeviceSize chunkBytes = chunkInstances.size() * sizeof(chunks::Instance);
-            vkCmdUpdateBuffer(cmd, frame.chunks.handle, 0, chunkBytes, chunkInstances.data());
-            VkBufferMemoryBarrier2 chunkBarrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
-            chunkBarrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
-            chunkBarrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-            chunkBarrier.dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT;
-            chunkBarrier.dstAccessMask = VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT;
-            chunkBarrier.srcQueueFamilyIndex = chunkBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            chunkBarrier.buffer = frame.chunks.handle;
-            chunkBarrier.size = chunkBytes;
-            VkDependencyInfo chunkDependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-            chunkDependency.bufferMemoryBarrierCount = 1;
-            chunkDependency.pBufferMemoryBarriers = &chunkBarrier;
-            vkCmdPipelineBarrier2(cmd, &chunkDependency);
-        }
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, wet ? wetPipeline : pipeline);
-        const VkDeviceSize chunkOffset{};
-        vkCmdBindVertexBuffers(cmd, 0, 1, &frame.chunks.handle, &chunkOffset);
-        vkCmdDrawIndexed(cmd, chunks::indexCount, static_cast<uint32_t>(terrainChunks.size()), 0, 0, 0);
-        mark(3);
         if (trees) {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, treeCards);
             vkCmdDrawIndirect(cmd, frame.grass.handle, cardDrawOffset, 1, drawStride);
         }
-        mark(5);
+        mark(6);
         if (groves) {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, groveCards);
             vkCmdDrawIndirect(cmd, frame.grass.handle, groveDrawOffset, 1, drawStride);
         }
-        mark(8);
+        mark(7);
         if (forest && !canopyChunks.empty()) {
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, wet ? wetCanopy : canopy);
             // The canopy list is the same selected leaves, filtered to chunks
             // whose far corner reaches the handoff distance. The shader keeps
             // discarding near pixels, so the 10 km horizon stays unchanged.
-            vkCmdDrawIndexed(cmd, chunks::indexCount, static_cast<uint32_t>(canopyChunks.size()),
-                0, 0, static_cast<uint32_t>(terrainChunks.size()));
+            // drawChunks rebinds the chunk vertex buffer (binding 0 may still
+            // hold the model vertices) and draws the canopy instances.
+            drawChunks(wet ? wetCanopy : canopy, static_cast<uint32_t>(canopyChunks.size()),
+                static_cast<uint32_t>(terrainChunks.size()));
         }
-        mark(6);
+        mark(8);
         if (grass) {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, grassPipeline);
             vkCmdDrawIndirect(cmd, frame.grass.handle, 0, 1, drawStride);
@@ -1529,7 +1906,7 @@ class App {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, oceanPipeline);
             vkCmdDraw(cmd, 4, 1, 0, 0);
         }
-        mark(7);
+        mark(11);
         // Reverse-Z depth == clear depth: shade only pixels without terrain/water.
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, skyPipeline);
         vkCmdDraw(cmd, 3, 1, 0, 0);
@@ -1735,6 +2112,9 @@ public:
             vkDestroyImage(device, captureColor, nullptr);
             vkFreeMemory(device, captureMemory, nullptr);
             destroyBuffer(readback);
+            dropSsdmTargets();
+            for (auto p : {ssdmTerrainPipeline, ssdmWetTerrainPipeline, ssdmPipeline, ssdmCopyPipeline})
+                vkDestroyPipeline(device, p, nullptr);
             destroyBuffer(upload);
             destroyBuffer(indices);
             destroyBuffer(modelVertices);
@@ -1751,6 +2131,10 @@ public:
             vkDestroyPipeline(device, pipeline, nullptr);
             vkDestroyPipeline(device, grassPlace, nullptr);
             vkDestroyPipeline(device, grassPipeline, nullptr);
+            vkDestroyDescriptorPool(device, ssdmPool, nullptr);
+            vkDestroySampler(device, ssdmSampler, nullptr);
+            vkDestroyDescriptorSetLayout(device, ssdmSetLayout, nullptr);
+            vkDestroyPipelineLayout(device, ssdmPipelineLayout, nullptr);
             for (auto p : {forestPlace, treePipeline, treeCards, groveCards, canopy, wetCanopy, modelPipeline}) vkDestroyPipeline(device, p, nullptr);
             vkDestroyDescriptorPool(device, grassPool, nullptr);
             vkDestroyDescriptorPool(device, walkPool, nullptr);
@@ -1770,6 +2154,10 @@ public:
             vkDestroyImageView(device, modelView, nullptr);
             vkDestroyImage(device, modelImage, nullptr);
             vkFreeMemory(device, modelMemory, nullptr);
+            vkDestroySampler(device, modelHiSampler, nullptr);
+            vkDestroyImageView(device, modelHiView, nullptr);
+            vkDestroyImage(device, modelHiImage, nullptr);
+            vkFreeMemory(device, modelHiMemory, nullptr);
             for (auto& frame : frames) {
                 destroyBuffer(frame.grass);
                 destroyBuffer(frame.chunks);
@@ -1879,7 +2267,7 @@ public:
             summarize("GPU frame time", gpuTimes);
             summarize("CPU command preparation/recording (excludes fence, acquire, submit, present)", recordTimes);
             if (options.profile) {
-                constexpr std::array stages{"Placement", "Tree meshes", "Terrain", "Tree impostors", "Grove impostors", "Horizon canopy", "Grass and water", "Sky, overlay and end"};
+                constexpr std::array stages{"Placement", "Tree meshes", "Terrain", "Screen-space relief", "Tree impostors", "Grove impostors", "Horizon canopy", "Grass and water", "Sky, overlay and end"};
                 std::cout << "GPU intervals (diagnostic markers can affect overlap):\n";
                 for (size_t i = 0; i < stages.size(); ++i) summarize(stages[i],passTimes[i]);
             }

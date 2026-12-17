@@ -4,9 +4,17 @@
 #include "weather-cover.glsl"
 #include "contact-trail.glsl"
 #include "rock-eligibility.glsl"
-struct Material { vec3 albedo; float roughness; float height; };
+// mask = vec4(grass, snow, stone, dirt), normalized (components sum <= 1).
+// Material.aux was a Wave-2 placeholder for a possible G-buffer and is
+// deliberately gone: the SSDM capture (terrain.frag, KYZEN_SSDM_CAPTURE)
+// only needs these weights and sampling the already-resolved captured
+// colour, so biome/snow-slope IDs would be recomputation, not information.
+// mixMaterial carries mask through every blend below so the capture can be
+// emitted from the final Material without recomputing coverage.
+struct Material { vec3 albedo; float roughness; float height; vec4 mask; };
 Material mixMaterial(Material a, Material b, float t) {
-    return Material(mix(a.albedo,b.albedo,t), mix(a.roughness,b.roughness,t), mix(a.height,b.height,t));
+    return Material(mix(a.albedo,b.albedo,t), mix(a.roughness,b.roughness,t), mix(a.height,b.height,t),
+                    mix(a.mask,b.mask,t));
 }
 float materialHash(ivec2 p) {
     uvec2 q = uvec2(p);
@@ -41,15 +49,52 @@ vec3 triplanarWeights(vec3 n) {
 // grain/strata modulation is 3D as well, so a vertical face has no stretched
 // XZ band. Keeping this in one helper makes the early pure-rock path and the
 // blended cliff path evaluate identical material.
-Material rockSurface(vec3 p, vec3 smoothN, vec3 dx, vec3 dy, float footprint, float rockFine) {
+Material rockSurface(vec3 p, vec3 smoothN, vec3 dx, vec3 dy, float footprint, float rockFine, BiomeZone zone) {
     bool fine = materialTier() > 1.5;
-    float strata = waveBand((p.y + 0.19*p.x - 0.12*p.z + 8.0*(rockFine-0.5))*2.3,footprint,0.37);
+    // Warped horizontal sedimentary strata: a slow, wavy warp keeps the
+    // bands from reading as a ruled texture on every cliff orientation.
+    float warp = 8.0*(rockFine-0.5) + 3.0*(grain(p.xz,0.013,footprint)-0.5)
+               + 1.4*sin(p.x*0.021 + p.z*0.017);
+    float strataY = p.y + warp + 0.19*p.x - 0.12*p.z;
+    float strata = waveBand(strataY*1.9,footprint,0.30);
+    float strataFine = waveBand(strataY*5.3 + 1.7,footprint,0.85);
     vec3 weights = triplanarWeights(smoothN);
     vec3 rock = photoTerrainTriplanar(2.0,p,dx,dy,3.6,stoneMean,weights);
     float relief = photoRelief(rock);
     vec3 stone = mix(vec3(0.137,0.127,0.110),vec3(0.255,0.233,0.195),rockFine) * mix(vec3(1),rock,0.73);
-    stone *= 0.91 + 0.14*rockFine + 0.105*strata;
-    return Material(stone, 0.80, fine ? 0.09*strata + 0.07*relief : 0.0);
+    // Per-biome sedimentary palettes: warm terracotta/ochre/buff bands in the
+    // dry steppe, cool layered slate/granite in the highlands, mossy wet
+    // stone in the fen, warm grey-brown in the meadow.
+    const vec3 bandA[] = vec3[](vec3(0.270,0.230,0.185), vec3(0.360,0.190,0.105),
+                               vec3(0.105,0.125,0.090), vec3(0.165,0.185,0.215));
+    const vec3 bandB[] = vec3[](vec3(0.340,0.295,0.235), vec3(0.430,0.310,0.170),
+                               vec3(0.175,0.185,0.150), vec3(0.285,0.305,0.335));
+    vec3 rockBandA = mix(bandA[zone.primary], bandA[zone.secondary], zone.overlap);
+    vec3 rockBandB = mix(bandB[zone.primary], bandB[zone.secondary], zone.overlap);
+    float bandMix = smoothstep(-0.55,0.65,strata);
+    vec3 strataTint = mix(rockBandA, rockBandB, bandMix);
+    // Pale mineral vein: a thin bright seam riding the fine strata phase.
+    float vein = smoothstep(0.86,0.99,strataFine);
+    strataTint += vein * vec3(0.10,0.10,0.09);
+    stone = mix(stone, strataTint * mix(vec3(1),rock,0.55) * (0.88 + 0.20*rockFine), 0.52);
+    stone *= 0.91 + 0.14*rockFine + 0.105*strata + 0.045*strataFine;
+    // Sharp fracture cracks: ridged value noise darkened in the crevices,
+    // two scales so near faces get hairlines and far faces keep structure.
+    if (fine) {
+        // Gate by grain's own visibility curve: at range grain() returns its
+        // neutral 0.5 mean, which the ridged formula would misread as a
+        // crack everywhere (darkening all distant rock).
+        float crack1 = (1.0 - abs(2.0*grain(p.xz + p.y*vec2(0.37,-0.29),0.55,footprint) - 1.0))
+                     * (1.0 - smoothstep(0.22,0.85,0.55*footprint));
+        float crack2 = (1.0 - abs(2.0*grain(p.xz + p.y*vec2(-0.21,0.43),2.4,footprint) - 1.0))
+                     * (1.0 - smoothstep(0.22,0.85,2.4*footprint));
+        float crack = smoothstep(0.90,0.995,max(crack1,crack2));
+        stone *= 1.0 - 0.38*crack;
+    }
+    float grainRelief = fine ? (grain(p.xz + p.y*vec2(0.31,0.17),7.0,footprint)-0.5) : 0.0;
+    return Material(stone, 0.80,
+        fine ? 0.09*strata + 0.035*strataFine + 0.07*relief + 0.05*grainRelief : 0.0,
+        vec4(0.0,0.0,1.0,0.0));
 }
 Material geology(vec3 p, vec3 n, vec3 smoothN, vec3 dx, vec3 dy, float footprint, float coast) {
     float roll = grain(p.xz + vec2(128,139), 0.0045, footprint);
@@ -57,23 +102,34 @@ Material geology(vec3 p, vec3 n, vec3 smoothN, vec3 dx, vec3 dy, float footprint
     float grit = grain(p.xz + vec2(37,120), 0.85, footprint);
     bool fine = materialTier() > 1.5;
     float wetness = weatherWetness();
+    BiomeZone zone = worldBiomeZone(p.xz, view.world.x);
     if (coast < 38.0 && coast <= 30.0 * mix(0.78,1.19,patches)) {
         float dry = smoothstep(0.15,16.0,coast);
         float ripples = waveBand((dot(p.xz,vec2(0.77,0.64)) + 0.7*grit)*26.0,footprint,4.14);
         float sandGrain = fine ? grain(p.xz, 36.0, footprint) : 0.5;
         Material sand = Material(beachSand * mix(0.36,0.95,dry) * (0.83 + 0.28*grit + 0.16*(sandGrain-0.5) + 0.035*ripples),
-            mix(0.28,0.83,dry), fine ? 0.008*ripples + 0.006*(sandGrain-0.5) : 0.0);
+            mix(0.28,0.83,dry), fine ? 0.008*ripples + 0.006*(sandGrain-0.5) : 0.0,
+            vec4(0.0,0.0,0.0,1.0));
         // Rain-soaked sand darkens and keeps a tighter, wetter highlight.
         sand.albedo *= mix(1.0,0.84,wetness);
         sand.roughness = mix(sand.roughness,0.24,wetness);
         return sand;
     }
 
-    const vec3 vegetated[] = vec3[](vec3(0.093,0.137,0.035), vec3(0.194,0.176,0.069),
-                                    vec3(0.067,0.125,0.042), vec3(0.107,0.133,0.063));
-    BiomeZone zone = worldBiomeZone(p.xz, view.world.x);
+    // Distinct biome palettes: vibrant emerald meadow, golden-ochre dry
+    // steppe, deep teal-green wetland sedge, cool sage alpine tundra.
+    const vec3 vegetated[] = vec3[](vec3(0.098,0.162,0.064), vec3(0.285,0.205,0.075),
+                                    vec3(0.042,0.148,0.068), vec3(0.118,0.150,0.078));
+    const vec3 soilDark[] = vec3[](vec3(0.092,0.062,0.036), vec3(0.230,0.150,0.080),
+                                  vec3(0.052,0.046,0.030), vec3(0.092,0.088,0.068));
+    const vec3 soilLight[] = vec3[](vec3(0.165,0.112,0.055), vec3(0.325,0.215,0.115),
+                                   vec3(0.102,0.088,0.052), vec3(0.152,0.142,0.112));
     vec3 leaves = mix(vegetated[zone.primary], vegetated[zone.secondary], zone.overlap);
-    float snowAt = altitudeSnowline(zone.primary, zone.secondary, zone.overlap);
+    // Gentle +-8 m horizontal breakup so the snowline never draws a ruled
+    // contour line across a slope (material-only; vegetation keeps the
+    // shared stable band).
+    float snowAt = altitudeSnowline(zone.primary, zone.secondary, zone.overlap)
+                 + (roll - 0.5) * 16.0;
     // The placement pass calls the same rockCover() from rock-eligibility.glsl.
     // A fully rock-covered score skips the wet-meadow, litter and debris paths
     // entirely: they are invisible there and their XZ photo scans are exactly
@@ -89,7 +145,7 @@ Material geology(vec3 p, vec3 n, vec3 smoothN, vec3 dx, vec3 dy, float footprint
     float snow = altitudeSnowCover(p.y,snowAt)*uphill;
     Material meadow;
     if (exposed >= 0.999) {
-        meadow = rockSurface(p,smoothN,dx,dy,footprint,rockFine);
+        meadow = rockSurface(p,smoothN,dx,dy,footprint,rockFine,zone);
     } else {
         float earth = smoothstep(0.51,0.83,0.61*patches + 0.28*roll + 0.22*grit);
         float litter = smoothstep(.28,.51,earth);
@@ -97,11 +153,22 @@ Material geology(vec3 p, vec3 n, vec3 smoothN, vec3 dx, vec3 dy, float footprint
         if (litter > 0.0) photo = mix(photo,photoTerrain(0.0,p.xz,dx.xz,dy.xz,2.6,floorMean),litter);
         // Keep coherent biome color while taking fine reflectance from real sod
         // and forest litter. Avoid abrupt hue changes across the dirt threshold.
-        vec3 soil = mix(vec3(0.105,0.073,0.045),vec3(0.19,0.137,0.069),roll);
+        vec3 soil = mix(mix(soilDark[zone.primary],soilDark[zone.secondary],zone.overlap),
+                        mix(soilLight[zone.primary],soilLight[zone.secondary],zone.overlap), roll);
         float reflectance = 1.0 + 0.62*photoRelief(photo);
         vec3 scanTint = mix(vec3(reflectance),photo,0.22);
-        meadow = Material(mix(leaves,soil,earth) * scanTint * (0.66 + 0.37*roll + 0.19*patches + 0.17*grit),
-                                   mix(0.89,0.99,earth), fine ? 0.076*(grit-0.5) + 0.038*photoRelief(photo) : 0.0);
+        vec3 groundCol = mix(leaves,soil,earth) * scanTint * (0.66 + 0.37*roll + 0.19*patches + 0.17*grit);
+        if (fine) {
+            // Clover / wildflower micro-variation on grassy ground: warm
+            // sunlit flecks and a few pale blossom speckles, footprint-faded.
+            float clover = grain(p.xz + vec2(211,97), 1.7, footprint);
+            groundCol *= mix(vec3(1.0), vec3(1.18,1.10,0.72), smoothstep(0.62,0.85,clover)*0.35*(1.0-earth));
+            float blossom = smoothstep(0.93,0.995,grain(p.xz + vec2(57,173), 6.5, footprint));
+            groundCol = mix(groundCol, vec3(0.42,0.36,0.34), blossom*0.30*(1.0-earth));
+        }
+        meadow = Material(groundCol,
+                                   mix(0.89,0.99,earth), fine ? 0.076*(grit-0.5) + 0.038*photoRelief(photo) : 0.0,
+                                   vec4(1.0-earth, 0.0, 0.0, earth));
 
         // Blend blades into a continuous wind-rippled meadow when individual
         // grass geometry becomes subpixel. World-space footprints suppress shimmer.
@@ -193,15 +260,32 @@ Material geology(vec3 p, vec3 n, vec3 smoothN, vec3 dx, vec3 dy, float footprint
             if (fine) meadow.height += twigMask*(.018*twigRelief + .003*(twigRelief*twigRelief-.25));
         }
         if (exposed > 0.0 && snow < 1.0)
-            meadow = mixMaterial(meadow, rockSurface(p,smoothN,dx,dy,footprint,rockFine), exposed);
+            meadow = mixMaterial(meadow, rockSurface(p,smoothN,dx,dy,footprint,rockFine,zone), exposed);
     }
     // Weather snow settles below the legacy snowline too, but stays off the
     // submerged beach and leaves the cold-altitude cover alone at weather<=0.
     float winter = weatherSnowCover(p,n,weatherShoreMask(coast,p.y,seaLevel));
-    vec3 ice = mix(vec3(0.76,0.81,0.86),weatherSnowColor(),winter)
-             * (0.86 + 0.16*grit + 0.05*patches);
+    // Wind-sculpted sastrugi, locally modulated: a domain-warped,
+    // patch-masked directional ripple instead of one global phase, so
+    // the ridges bend, fade in and out in drift-scale patches and lose
+    // altitude with footprint rather than drawing ruled stripes to the
+    // horizon. Blue trough / warm crest contrast is kept but softened.
+    vec2 sastrDir = vec2(0.83, 0.55);
+    vec2 sastrPerp = vec2(-sastrDir.y, sastrDir.x);
+    // Reuses roll/patches already computed above: no extra grain calls.
+    float sastrWarp = (patches - 0.5) * 2.6 + (roll - 0.5) * 1.5;
+    float sastrPhase = dot(p.xz, sastrDir) * 1.55 + sastrWarp * 2.0
+                     + 1.1 * sin(dot(p.xz, sastrPerp) * 0.11 + sastrWarp * 3.0);
+    float sastrMask = smoothstep(0.30, 0.72, 0.55 * patches + 0.45 * roll + 0.15);
+    float sastrugi = waveBand(sastrPhase, footprint, 0.26) * sastrMask;
+    vec3 iceSnowTint = mix(vec3(0.75, 0.81, 0.89), vec3(0.91, 0.91, 0.90), 0.5 + 0.5 * sastrugi);
+    vec3 ice = mix(vec3(0.76, 0.81, 0.86), weatherSnowColor(), winter)
+             * iceSnowTint / mix(vec3(0.82), vec3(0.91), 0.5)
+             * (0.88 + 0.14 * grit + 0.05 * patches + 0.06 * sastrugi);
     float cover = max(snow,winter);
-    Material result = mixMaterial(meadow, Material(ice, 0.69, fine ? 0.034*(grit-0.5) : 0.0), cover);
+    Material result = mixMaterial(meadow, Material(ice, 0.62,
+        fine ? 0.034*(grit-0.5) + 0.045*sastrugi : 0.0,
+        vec4(0.0,1.0,0.0,0.0)), cover);
 
     // Rain darkens exposed ground and lowers its roughness. The existing
     // naturalLight() specular lobe then supplies the controlled wet sheen;
@@ -237,8 +321,15 @@ vec3 naturalLight(Material m, vec3 n, vec3 toEye, float sunVisibility) {
     float denom = nh*nh*(a2-1.0)+1.0;
     float specular = a2 * (0.035 + 0.965*pow(1.0-vh,5.0)) /
         max(0.001, 12.566*denom*denom * mix(nl,1.0,g) * mix(nv,1.0,g));
-    vec3 ambient = mix(vec3(0.028,0.040,0.070), vec3(0.34,0.42,0.49),sunDaylight());
-    // A little sky/ground split keeps cliff faces and shadowed grain readable.
-    ambient *= mix(vec3(0.51,0.46,0.39), vec3(0.94,0.98,1.0), clamp(0.5+0.5*n.y,0.0,1.0));
-    return ambient*m.albedo + sunDirect()*sunVisibility*nl*(0.90*m.albedo + specular);
+    vec3 ambient = mix(vec3(0.028,0.040,0.070), vec3(0.38,0.47,0.55),sunDaylight());
+    // Cool sky-dome hemisphere with a warm ground bounce from the sunlit
+    // earth below, so downward/steep faces keep a sun-kissed warmth while
+    // up-facing ground stays cool blue-open.
+    ambient *= mix(vec3(0.62,0.52,0.38), vec3(1.02,1.06,1.10), clamp(0.5+0.5*n.y,0.0,1.0));
+    vec3 groundBounce = vec3(0.135,0.100,0.058) * sunDaylight() * sunVisibility
+                      * clamp(-n.y,0.0,1.0) * m.albedo;
+    // Warm golden sun key (sunDirect) with a crisp GGX lobe; the specular
+    // term strengthens on wet/low-roughness ground, rock and snow alike.
+    return ambient*m.albedo + groundBounce
+         + sunDirect()*sunVisibility*nl*(1.18*m.albedo + specular*1.35);
 }

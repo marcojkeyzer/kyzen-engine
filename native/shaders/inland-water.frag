@@ -1,10 +1,12 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #include "world-noise.glsl"
+#include "biome.glsl"
 #include "height.glsl"
 #include "view.glsl"
 #include "ocean-field.glsl"
 #include "inland-field.glsl"
+#include "tone-map.glsl"
 layout(location=0) in vec3 fromEye;
 layout(location=1) in vec2 worldXZ;
 layout(early_fragment_tests) in;
@@ -71,5 +73,5 @@ void main() {
         surface = mix(surface, vec3(0.68, 0.77, 0.75) * mix(0.22, 1.0, sunDaylight()),
             0.35 * foam * (1.0 - smoothstep(0.45, 2.6, footprint)));
     }
-    color = vec4(applyHaze(surface, fromEye), 1.0);
+    color = vec4(toneMap(applyHaze(surface, fromEye)), 1.0);
 }

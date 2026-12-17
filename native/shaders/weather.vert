@@ -3,6 +3,7 @@
 #include "view.glsl"
 #include "wind.glsl"
 #include "world-noise.glsl"
+#include "biome.glsl"
 #include "height.glsl"
 #include "ocean-field.glsl"
 #include "forest-field.glsl"

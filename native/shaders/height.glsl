@@ -131,17 +131,21 @@ vec3 softRidgeField(vec3 n, float roundness) {
 // Coherent, world-scale rolling hills. Two low-frequency bands warp the hill
 // lattice before three gentle bands are summed. The warp derivative is carried
 // through explicitly, so the returned gradient stays exact.
+// NOTE: the finest hill band (h3), beltD, the c3 crest micro-band, the
+// mountain roughness band and its internal drainage notch were folded into
+// the retained bands (weights renormalized; drainage now comes from the
+// shared biome channel carve in terrainWorldField). This keeps the
+// placement compute shaders within llvmpipe's JIT budget on software
+// rasterizers now that the field also evaluates biome zones + profiles.
 vec3 rollingHillField(vec2 p) {
     vec3 wa = band(p, 0.00115, vec2(15.7, -6.3));
     vec3 wb = band(p, 0.00190, vec2(-9.4, 21.2));
     const float warp = 150.0;
     vec2 q = p + warp * (vec2(wa.x, wb.x) - 0.5);
     vec3 h1 = band(q, 0.00220, vec2(3.1, -12.7));
-    vec3 h2 = band(q, 0.00700, vec2(-7.7, 5.9));
-    vec3 h3 = band(q, 0.02000, vec2(18.4, 2.6));
-    const float a1 = 24.0, a2 = 9.5, a3 = 3.0;
-    float h = (h1.x - 0.5) * a1 + (h2.x - 0.5) * a2 + (h3.x - 0.5) * a3;
-    vec2 g = h1.yz * a1 + h2.yz * a2 + h3.yz * a3;
+    const float a1 = 30.0;
+    float h = (h1.x - 0.5) * a1;
+    vec2 g = h1.yz * a1;
     g += warp * (wa.yz * g.x + wb.yz * g.y);
     return vec3(h,g);
 }
@@ -151,32 +155,20 @@ vec3 rollingHillField(vec2 p) {
 vec3 rollingMountainField(vec2 xz, vec2 p) {
     float fromStart = length(xz);
     if (fromStart <= 150.0) return vec3(0);
-    vec3 wm = band(p, 0.00038, vec2(-13.2, 8.6));
-    vec3 wn = band(p, 0.00071, vec2(7.7, -18.3));
-    const float warp = 260.0;
-    vec2 q = p + warp * (vec2(wm.x, wn.x) - 0.5);
+    // No domain warp here (the 260 m warp was <10% of the belt wavelength):
+    // ranges sample p directly, saving two bands per tap in placement.
+    vec2 q = p;
     vec3 beltA = band(q, 0.00036, vec2(5.3, -7.8));
-    vec3 beltB = band(q, 0.00064, vec2(-11.1, 3.4));
-    vec3 beltC = band(q, 0.00118, vec2(13.7, -2.5));
-    vec3 beltD = band(q, 0.00230, vec2(-4.9, 17.2));
-    vec3 belt = vec3(0.46*beltA.x + 0.29*beltB.x + 0.17*beltC.x + 0.08*beltD.x,
-        0.46*beltA.yz + 0.29*beltB.yz + 0.17*beltC.yz + 0.08*beltD.yz);
+    vec3 belt = beltA;
     vec3 mask = rampField(belt, 0.32, 0.76);
     if (mask.x <= 0.0) return vec3(0);
     vec3 c1 = softRidgeField(band(q, 0.00082, vec2(2.9, -6.1)), 0.018);
-    vec3 c2 = softRidgeField(band(q, 0.00175, vec2(-8.4, 7.7)), 0.030);
-    vec3 c3 = softRidgeField(band(q, 0.00340, vec2(14.1, 1.3)), 0.045);
-    vec3 crest = 0.68*c1 + 0.24*c2 + 0.08*c3;
+    vec3 crest = c1;
     // Continuous mass under the ridges. The floor keeps adjacent crests joined
     // into one range rather than a row of separate spikes.
     vec3 body = vec3(0.16 + 0.84*crest.x, 0.84*crest.yz);
-    // One broad, shallow drainage notch. It is much wider and weaker than the
-    // old channeling, so it reads as a valley without vertical walls.
-    vec3 channel = absField(2.0*band(q, 0.00155, vec2(-5.9, -18.7)) - vec3(1,0,0));
-    vec3 carve = 0.11 * (vec3(1,0,0) - rampField(channel, 0.04, 0.40));
-    body -= carve;
+    // (The shallow drainage notch moved to the shared biome channel carve.)
     vec2 g = mask.x * body.yz + body.x * mask.yz;
-    g += warp * (wm.yz * g.x + wn.yz * g.y);
     float basin = smoothstep(150.0, 620.0, fromStart);
     float basinSlope = 6.0 * clamp((fromStart - 150.0) / 470.0, 0.0, 1.0)
         * (1.0 - clamp((fromStart - 150.0) / 470.0, 0.0, 1.0)) / 470.0;
@@ -184,10 +176,7 @@ vec3 rollingMountainField(vec2 xz, vec2 p) {
     float h = mask.x * body.x;
     g = basin * g + h * basinG;
     h *= basin;
-    vec3 rough = band(p, 0.014, vec2(-4.2, 6.7));
-    const float roughness = 0.028;
-    float modulation = 1.0 + roughness * (rough.x - 0.5);
-    return vec3(h * modulation, modulation * g + h * roughness * rough.yz);
+    return vec3(h, g);
 }
 // Fixed world-space reconstruction band. 0.5 m is the finest native clipmap
 // spacing: filtering below it only removes detail the near ring cannot show.
@@ -199,13 +188,216 @@ vec3 rollingMountainField(vec2 xz, vec2 p) {
 const float terrainSampleInterval = .5;
 const float terrainFootprint = .5;
 const float terrainValueFilter = .62;
+// Smoothly quantized stepped plateaus (mesas): most of each step is flat,
+// with a crisp riser occupying the top `riserSharpness` fraction of a step.
+// Chain rule: h_out = step*(floor(t)+smooth(frac(t))) with t = h/step, so
+// dh_out/dh = smooth'(frac)/riserWidth inside a riser and 0 on a tread.
+// terraceField(vec3(0), ...) == vec3(0) exactly (floor(0)=0, frac=0, grad 0*0).
+vec3 terraceField(vec3 f, float stepH, float riserSharpness) {
+    if (stepH <= 0.0) return f;
+    float width = clamp(riserSharpness, 0.02, 0.95);
+    float t = f.x / stepH;
+    float base = floor(t);
+    float frac = t - base;
+    float u = clamp((frac - (1.0 - width)) / width, 0.0, 1.0);
+    float riser = u * u * (3.0 - 2.0 * u);
+    float dh = (frac > 1.0 - width) ? (6.0 * u * (1.0 - u) / width) : 0.0;
+    return vec3((base + riser) * stepH, f.yz * dh);
+}
+// Amplify the upper mountain body into sharp alpine ridges:
+// h_out = refH * (h/refH)^power for h > 0, identity at/below zero.
+// dh_out/dh = power * (h/refH)^(power-1), exact chain rule; zero input
+// stays exactly zero (power > 1 makes the factor vanish at h == 0).
+vec3 sharpenRidgeField(vec3 f, float power, float refH) {
+    if (f.x <= 0.0 || refH <= 0.0) return f;
+    float u = f.x / refH;
+    // Polynomial form of u^power (s(0)=0, s(1)=1, s'(1)=power): identical
+    // endpoints/derivative contract with exact chain rule, but no libm
+    // pow() call -- placement taps evaluate this per sample and scalar
+    // pow dominates software-rasterizer cost. s(u) = u^2*(a + c*u^2) with
+    // c = (power-2)/2, a = 1-c gives s(1)=1 and s'(1)=2a+4c=power.
+    float c = 0.5 * (power - 2.0);
+    float a = 1.0 - c;
+    float u2 = u * u;
+    float shaped = refH * u2 * (a + c * u2);
+    float dh = u * (2.0 * a + 4.0 * c * u2);
+    return vec3(shaped, f.yz * dh);
+}
+// Product of two fields with exact gradient (used for valley masks).
+vec3 mulField(vec3 a, vec3 b) {
+    return vec3(a.x * b.x, a.yz * b.x + b.yz * a.x);
+}
+// Per-biome hill scale on the shared rolling-hill field. Wetland extras
+// (marsh basin + mossy hummocks, band-limited against the fixed 0.5 m
+// reconstruction interval so coarse rings fade them to their mean) are
+// added by the caller only when the wetland climate weight is nonzero.
+float biomeHillScale(int biome) {
+    if (biome == 1) return 0.55;   // Dry steppe: lower rolling base.
+    if (biome == 2) return 0.22;   // Wetland fen: low broad marshy basin.
+    if (biome == 3) return 0.85;   // Highland: rolling shoulder hills.
+    return 1.0;                    // Meadow: unchanged lush rolling hills.
+}
+vec3 wetlandExtras(vec2 wp) {
+    vec3 basin = (band(wp, 0.00045, vec2(9.2, -4.4)) - vec3(0.5, 0.0, 0.0)) * 10.0;
+    float humRetain = bandRetain(0.09, terrainSampleInterval, 0.35, 0.85);
+    float humRetain2 = bandRetain(0.55, terrainSampleInterval, 0.35, 0.85);
+    vec3 hummocks = (band(wp, 0.09, vec2(-3.7, 8.1)) - vec3(0.5, 0.0, 0.0)) * 1.6 * humRetain
+                  + (band(wp, 0.55, vec2(6.3, 2.9)) - vec3(0.5, 0.0, 0.0)) * 0.35 * humRetain2;
+    return basin * 0.35 + hummocks;
+}
+// Native geometry uses this continuous climate field, not the legacy
+// discrete worldBiomeZone (retained for colour/placement compatibility).
+// height.glsl is included after biome.glsl, so regionalBiome() is available.
+// The 2x2 seeded cell centres bracketing the warped coordinate blend with
+// a wide (0.19-cell) smoothstep per axis, including the diagonal climate;
+// zero-weight centres are skipped and pure interiors touch one label only.
+// Only the first legacy warp octave is kept, with its analytic Jacobian.
+struct ClimateWeights { vec4 w; vec4 gradX; vec4 gradZ; };
+ClimateWeights nativeClimateWeights(vec2 p, float seed) {
+    vec2 q0 = p / 340.0 + vec2(13.71, -19.17) * seed;
+    vec3 warpA = band(q0, 1.7, vec2(2.8, 7.1));
+    vec3 warpB = band(q0, 1.6, vec2(-6.3, 1.1));
+    vec2 qw = q0 + 0.74 * (vec2(warpA.x, warpB.x) - 0.5);
+    // Cell centres sit at qw-0.5 == integer; the edge between centres is at
+    // fract(qw-0.5) == 0.5. Axis weights are smoothstep over +/-0.19 cells.
+    vec2 sc = qw - 0.5;
+    vec2 base = floor(sc);
+    vec2 f = sc - base;
+    const float halfWidth = 0.19;
+    vec2 lo = vec2(0.5 - halfWidth);
+    vec2 u = clamp((f - lo) / (2.0 * halfWidth), 0.0, 1.0);
+    vec2 t = u * u * (3.0 - 2.0 * u);
+    vec2 dt = 6.0 * u * (1.0 - u) / (2.0 * halfWidth); // d(axis weight)/d(qw axis)
+    vec4 w = vec4(0.0);
+    vec4 gx = vec4(0.0);
+    vec4 gz = vec4(0.0);
+    for (int ix = 0; ix < 2; ++ix) {
+        float wx = ix == 0 ? 1.0 - t.x : t.x;
+        float dwx = ix == 0 ? -dt.x : dt.x;
+        for (int iy = 0; iy < 2; ++iy) {
+            float wy = iy == 0 ? 1.0 - t.y : t.y;
+            float wc = wx * wy;
+            if (wc <= 0.0) continue;
+            float dwy = iy == 0 ? -dt.y : dt.y;
+            // Gradient wrt qw, then through the warp Jacobian (J^T) and q0=p/340.
+            vec2 gqw = vec2(dwx * wy, wx * dwy);
+            vec2 gq0 = vec2(gqw.x * (1.0 + 0.74 * warpA.y) + gqw.y * (0.74 * warpB.y),
+                            gqw.x * (0.74 * warpA.z) + gqw.y * (1.0 + 0.74 * warpB.z));
+            vec2 gp = gq0 / 340.0;
+            int biome = regionalBiome(base + vec2(float(ix), float(iy)));
+            w[biome] += wc;
+            gx[biome] += gp.x;
+            gz[biome] += gp.y;
+        }
+    }
+    // Meadow spawn override: multiply every regional weight by the smooth
+    // radial keep factor over 64..118 m and give the remainder to meadow.
+    float dist = length(p);
+    float keep = smoothstep(64.0, 118.0, dist);
+    vec2 gradKeep = vec2(0.0);
+    if (dist > 64.0 && dist < 118.0) {
+        float uu = (dist - 64.0) / 54.0;
+        gradKeep = (6.0 * uu * (1.0 - uu) / 54.0) * (p / dist);
+    }
+    vec4 regionalW = w;
+    w = regionalW * keep;
+    w.x += 1.0 - keep;
+    gx = gx * keep + regionalW * gradKeep.x;
+    gz = gz * keep + regionalW * gradKeep.y;
+    gx.x -= gradKeep.x;
+    gz.x -= gradKeep.y;
+    return ClimateWeights(w, gx, gz);
+}
+// Weighted profile with the exact d(weight)/d(xz) * height term.
+vec3 weightedClimateField(vec3 profile, ClimateWeights cw, int biome) {
+    float w = cw.w[biome];
+    return vec3(profile.x * w, profile.yz * w + profile.x * vec2(cw.gradX[biome], cw.gradZ[biome]));
+}
+// Smooth main-belt mask from the shared mountain height, with its true
+// derivative (6u(1-u)/ref * dm/dxz); it vanishes exactly when m does.
+vec3 smoothMountainMask(vec3 m, float mountains) {
+    float refH = max(mountains, 1.0);
+    float u = clamp(m.x / refH, 0.0, 1.0);
+    float maskX = u * u * (3.0 - 2.0 * u);
+    return vec3(maskX, m.yz * (6.0 * u * (1.0 - u) / refH));
+}
+// Per-biome transform of the shared scaled mountain field (metres). The
+// caller guarantees the 150 m spawn basin is already zero (the shared
+// rollingMountainField returns vec3(0) there for every profile) and passes
+// one shared drainage channel field (raw band + its absField) so the dry
+// canyon and highland U-valley carves reuse a single noise evaluation.
+// Secondary ridges and carves are gated by smoothMountainMask.
+vec3 biomeMountainField(int biome, vec3 m, vec2 p, float mountains, vec3 channelBand, vec3 channel) {
+    if (biome == 1) {
+        // Dry steppe/mesa: terraced flat-topped plateaus (~19 m steps with
+        // crisp risers) carved by subtle canyon gullies.
+        vec3 terraced = terraceField(m, 19.0, 0.16);
+        vec3 carve = (vec3(1, 0, 0) - rampField(channel, 0.03, 0.35)) * (0.10 * mountains);
+        return terraced - mulField(carve, smoothMountainMask(m, mountains));
+    }
+    if (biome == 2) {
+        // Wetland: only low, soft distant rises above the marsh.
+        return m * 0.35;
+    }
+    if (biome == 3) {
+        // Highland/alpine: sharpened jagged ridges plus a secondary sharp
+        // ridge octave (soft ridge over the shared channel band), faded in
+        // by the spawn basin and gated by the main belt mask, swept by
+        // glacial U-valleys.
+        float refH = max(mountains, 1.0);
+        vec3 sharp = sharpenRidgeField(m, 1.65, refH);
+        float fromStart = length(p);
+        vec3 basin = rampField(vec3(fromStart, p / fromStart), 150.0, 620.0);
+        vec3 mask = smoothMountainMask(m, mountains);
+        vec3 secBand = softRidgeField(channelBand, 0.030) * refH;
+        vec3 secondary = mulField(mulField(sharpenRidgeField(secBand, 2.0, refH) * 0.05, basin), mask);
+        vec3 carve = (vec3(1, 0, 0) - rampField(channel, 0.04, 0.45)) * (0.16 * mountains);
+        return sharp + secondary - mulField(carve, mask);
+    }
+    return m;
+}
 vec3 terrainWorldField(vec2 p, vec2 seedOffset, float foothills, float mountains) {
-    // Multiply before adding so foothills == 0 is exactly flat here, and keep
-    // the mountain branch out of the arithmetic when mountains == 0.
-    vec3 field = rollingHillField(p + seedOffset) * foothills;
-    if (mountains > 0.0) {
-        vec3 mountain = rollingMountainField(p, p + seedOffset);
-        if (mountain.x != 0.0) field += mountain * mountains;
+    // Multiply before adding so foothills == 0 stays exactly flat (apart
+    // from the independent mountain branch), and keep that branch out of
+    // the arithmetic entirely when mountains == 0, preserving exact zero
+    // for flat controls. Weights are strictly world-space (seed derived
+    // from the world seed offset, matching main.cpp camera()), so the
+    // field stays exactly camera-independent. Shared hill/mountain/channel
+    // fields are evaluated once; each nonzero climate's profile shaping
+    // runs once and is accumulated with its weight gradient. Legacy
+    // worldBiomeZone labels remain for colour/placement only.
+    float biomeSeed = floor(seedOffset.x * 0.01366624301313326 + 0.5); // == round(seed/73.173) for uint world seeds
+    vec2 wp = p + seedOffset;
+    ClimateWeights cw = nativeClimateWeights(p, biomeSeed);
+    vec3 field = vec3(0.0);
+    if (foothills != 0.0) {
+        vec3 hills = rollingHillField(wp);
+        // Hills are linear in the per-climate scale, so fold the scales and
+        // their weight gradients together, then apply the shared field once.
+        float s0 = biomeHillScale(0), s1 = biomeHillScale(1);
+        float s2 = biomeHillScale(2), s3 = biomeHillScale(3);
+        float scale = cw.w.x * s0 + cw.w.y * s1 + cw.w.z * s2 + cw.w.w * s3;
+        vec2 gradScale = vec2(cw.gradX.x * s0 + cw.gradX.y * s1 + cw.gradX.z * s2 + cw.gradX.w * s3,
+                              cw.gradZ.x * s0 + cw.gradZ.y * s1 + cw.gradZ.z * s2 + cw.gradZ.w * s3);
+        field = vec3(hills.x * scale * foothills,
+                     foothills * (scale * hills.yz + hills.x * gradScale));
+        if (cw.w.z > 0.0)
+            field += weightedClimateField(wetlandExtras(wp) * foothills, cw, 2);
+    }
+    if (mountains > 0.0 && length(p) > 150.0) {
+        vec3 m = rollingMountainField(p, wp) * mountains;
+        if (m.x != 0.0 || m.y != 0.0 || m.z != 0.0) {
+            vec3 channelBand = vec3(0.0);
+            vec3 channel = vec3(0.0);
+            if (cw.w.y > 0.0 || cw.w.w > 0.0) {
+                channelBand = band(wp, 0.0013, vec2(-5.9, -18.7));
+                channel = absField(2.0 * channelBand - vec3(1, 0, 0));
+            }
+            if (cw.w.x > 0.0) field += weightedClimateField(biomeMountainField(0, m, p, mountains, channelBand, channel), cw, 0);
+            if (cw.w.y > 0.0) field += weightedClimateField(biomeMountainField(1, m, p, mountains, channelBand, channel), cw, 1);
+            if (cw.w.z > 0.0) field += weightedClimateField(biomeMountainField(2, m, p, mountains, channelBand, channel), cw, 2);
+            if (cw.w.w > 0.0) field += weightedClimateField(biomeMountainField(3, m, p, mountains, channelBand, channel), cw, 3);
+        }
     }
     return field;
 }

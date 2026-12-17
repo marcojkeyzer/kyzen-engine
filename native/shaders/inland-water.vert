@@ -1,6 +1,7 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #include "world-noise.glsl"
+#include "biome.glsl"
 #include "height.glsl"
 #include "view.glsl"
 #include "inland-field.glsl"

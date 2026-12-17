@@ -126,8 +126,11 @@ ContactFootprint contactSnowFootprint(vec2 xz, float surfaceY, float settledSnow
 
     result.press = press;
     result.rim = rim;
-    result.height = rim*0.0085-press*0.030;
-    result.tone = (1.0-0.10*press)*(1.0+0.035*rim);
+    // Slightly stronger than a pure shading hint so prints read as
+    // compressed snow at walking distance; the SSDM layer adds its
+    // own geometric compression on top of this base relief/tone.
+    result.height = rim*0.010-press*0.034;
+    result.tone = (1.0-0.14*press)*(1.0+0.05*rim);
     return result;
 }
 

@@ -12,6 +12,12 @@
 #include "contact-trail.glsl"
 layout(location=0) out vec3 tint;
 layout(location=1) out vec3 worldPos;
+// Blade-local coordinates for the fragment pass: u across the blade
+// (-1..1 at the edges, 0 on the centreline), t along its length, a stable
+// per-blade seed hash, and a kind flag (0 grass, 1 rock/twig/fern). Grass
+// fragments use u/t for the tapered silhouette and biology gradient;
+// clutter and ferns keep their existing flat shading untouched.
+layout(location=2) out vec4 vBlade;
 
 const float grassTau = 6.2831853;
 float grassFract(float v) { return v - floor(v); }
@@ -37,13 +43,17 @@ vec3 grassFoot(vec3 rootPoint, vec3 normal, vec2 offsetXZ) {
 // grows toward the tip. Wind=0 therefore keeps the same neutral shape at every
 // fixed simulation time.
 vec3 grassBladePoint(vec3 foot, vec3 rootPoint, vec3 up, vec3 tangent, vec3 lateral,
-                     float h, float t, float phase, float stiffness) {
+                     float h, float t, float phase, float stiffness,
+                     float bendScale, float arch) {
     float k = t*t;
     float r1 = grassFract(phase*.731 + .27);
     float r2 = grassFract(phase*1.297 + .61);
     // A varied but stateless bend: mostly in the blade's radial plane, with a
     // smaller side component so neighbouring blades do not share one flat arc.
-    vec3 bend = tangent*mix(.08,.34,r2) + lateral*(mix(-.24,.34,r1));
+    // bendScale keeps young blades upright; arch adds the taller outward bow
+    // of sedge-like growth. Both are stable per tuft, never time-driven.
+    vec3 bend = (tangent*mix(.06,.26,r2) + lateral*mix(-.16,.20,r1))*bendScale
+              + tangent*arch;
     vec3 horizontal = bend*(h*k);
     float wind = windAmount();
     if (wind > 0.0) {
@@ -105,6 +115,15 @@ vec3 fernWindSway(vec3 rootPoint, vec3 lateral, float h, float t, float phase) {
     return sway;
 }
 
+// Continuous share of one biome slot in a blended zone (0 outside it).
+// Shape aspect follows these weights gently, so a zone boundary bends
+// blades gradually instead of snapping between steppe and sedge forms.
+float grassBiomeWeight(BiomeZone zone, int biome) {
+    float w = zone.primary == biome ? 1.0-zone.overlap : 0.0;
+    if (zone.overlap > 0.0 && zone.secondary == biome) w += zone.overlap;
+    return w;
+}
+
 void main() {
     vec4 root = vegetation.field[gl_InstanceIndex].root;
     vec4 style = vegetation.field[gl_InstanceIndex].tint;
@@ -117,13 +136,19 @@ void main() {
     vec3 up = groundNormal;
 
     int vi = gl_VertexIndex;
-    int blade = vi < 6 ? 0 : vi < 12 ? 1 : 2;
-    int corner = vi < 6 ? vi : vi < 12 ? vi-6 : vi-12;
+    // Vertex budget is still 15 per tuft, redistributed: blade 0 spends nine
+    // vertices (three triangles) on one properly tapered, curved hero blade;
+    // blades 1 and 2 spend one narrow triangle each. Clutter/fern tufts
+    // below ignore this mapping and still use all fifteen as before.
+    int blade = vi < 9 ? 0 : vi < 12 ? 1 : 2;
+    int corner = vi < 9 ? vi : vi < 12 ? vi-9 : vi-12;
     bool field = root.w < 0.0;
     float scale = abs(root.w);
     root.w = scale;
     vec3 rootPoint = root.xyz;
-    float spread = field ? 2.7 : 1.0;
+    // Field tufts spread their blade roots over a wider footprint so the
+    // clump reads at distance; individual blades stay thin (see width).
+    float spread = field ? 2.4 : 1.0;
 
     float baseSeed = style.w;
     float rnd = grassFract(baseSeed*17.33 + float(blade)*.6180339 + .11);
@@ -141,17 +166,39 @@ void main() {
                 + dot(rootPoint.xz,vec2(.47,.81)) + (rnd-.5)*1.7;
     float stiffness = mix(.62,1.32,grassFract(phase*.37));
 
-    // Three blades per tuft from the fixed 15 vertices: one folded V-section,
-    // one two-triangle curved/tapered blade, and one short young blade. Two
-    // sparse, world-anchored subsets instead spend all fifteen vertices on one
-    // coherent object: a solid ground-clutter rock/twig, or a rooted fern whose
-    // five triangles are five independent leaflets. The host still issues
-    // exactly the existing 15-vertex instanced draw, and most tufts remain
-    // dense grass.
-    float h = scale*(blade == 2 ? mix(.13,.39,rndH) : mix(.27,.69,rndH));
+    // Three blades per tuft from the fixed 15 vertices: one three-triangle
+    // tapered hero blade, one plain narrow blade, and one short upright young
+    // blade. Two sparse, world-anchored subsets instead spend all fifteen
+    // vertices on one coherent object: a solid ground-clutter rock/twig, or a
+    // rooted fern whose five triangles are five independent leaflets. The
+    // host still issues exactly the existing 15-vertex instanced draw.
+    //
+    // Aspect varies continuously with the blended biome zone and a slow
+    // world-anchored patch field: wetland sedge grows taller, thinner and
+    // more arching; dry steppe stays shorter and a touch wider at the base.
+    // This shapes blades only - the compute pass still decides density, so a
+    // zone edge never turns into a wall of extra tufts.
+    BiomeZone zone = worldBiomeZone(rootPoint.xz,view.world.x);
+    float sedge = grassBiomeWeight(zone,2);
+    float steppe = grassBiomeWeight(zone,1);
+    float patchField = noise(rootPoint.xz*0.07 + vec2(3.7,11.2));
+    float arch = sedge*.22 + (patchField-.5)*.12;
+    float h = scale*(blade == 0 ? mix(.24,.54,rndH)
+                        : blade == 1 ? mix(.19,.44,rndH) : mix(.10,.27,rndH));
     h *= mix(.90,1.10,rndW);
-    float width = (0.009 + 0.060*h)*spread*(blade == 0 ? 1.22 : 1.0);
-    vec2 center = radial*((0.010 + 0.015*float(blade))*spread);
+    h *= mix(.88,1.12,patchField) * (1.0 + .20*sedge - .18*steppe);
+    // Base half-widths are centimetre-scale (roughly 8-16 mm full width near
+    // the eye). Width eases up with viewing distance so a blade keeps a
+    // pixel-safe silhouette in the far tiers without turning into a paper
+    // strip up close; the cap keeps even field blades tuft-scale, not sails.
+    float distEye = length(rootPoint - view.eye.xyz);
+    float distWiden = mix(1.0,2.1,smoothstep(2.5,16.0,distEye));
+    float width = (0.0042 + 0.0075*h)
+        * (blade == 0 ? 1.0 : blade == 1 ? .82 : .62)
+        * mix(.78,1.22,rndW) * mix(1.0,.78,sedge) * mix(1.0,1.12,steppe)
+        * distWiden * (field ? 1.30 : 1.0);
+    width = clamp(width,.0022,.020);
+    vec2 center = radial*((0.008 + 0.014*float(blade))*spread);
 
     // Selection is independent of gl_VertexIndex, so every vertex of a chosen
     // tuft agrees on the same object. It is anchored by the root's world XZ and
@@ -188,6 +235,9 @@ void main() {
 
     float t = 0.0;
     vec3 p = vec3(0.0);
+    // Fragment blade coordinates; clutter/fern keep kind=1 and skip the
+    // grass silhouette/biology shaping in grass.frag. u is across, t along.
+    vec4 bladeCoord = vec4(0.0,0.0,grassFract(baseSeed*23.17 + float(blade)*.618 + .31),1.0);
 
     if (clutter) {
         // Five unindexed triangles (15 vertices) build one object. All shape
@@ -342,61 +392,73 @@ void main() {
         float leafShade = mix(.82,1.18,
             grassFract(baseSeed*31.7 + float(tri)*.618 + .11));
         tint = style.rgb*leafShade*mix(.94,1.10,corner3 == 2 ? 1.0 : .45);
-    } else if (vi < 6) {
-        // Folded cross-section: a root V (left/center/right) rises to one tip.
-        // The two wings share the ridge and have different facing, so the blade
-        // reads as a volume while its tip still bends as one plant.
+    } else if (blade == 0) {
+        // Hero blade: three triangles step root -> mid -> tip with the width
+        // tapering at each station, so the silhouette narrows smoothly
+        // instead of fanning from a wide base into one point. The mid edge
+        // is twisted slightly along the blade, giving the lower and upper
+        // triangles different facings; roots stay planted, only the free
+        // mid/tip stations bend, exactly as before.
         vec2 lateralRoot = side2*width;
         vec3 rootL = grassFoot(rootPoint,up,center-lateralRoot);
         vec3 rootC = grassFoot(rootPoint,up,center);
         vec3 rootR = grassFoot(rootPoint,up,center+lateralRoot);
-        vec3 tip = grassBladePoint(rootC,rootPoint,up,tangent,lateral,h,1.0,phase,stiffness);
-        if (corner == 0) p = rootL;
-        else if (corner == 1 || corner == 3) p = rootC;
-        else if (corner == 4) p = rootR;
-        else p = tip;
-        t = corner == 2 || corner == 5 ? 1.0 : 0.0;
-    } else if (vi < 12) {
-        // Two-triangle curved blade. The lower triangle carries the root edge
-        // to a bent mid ridge; the upper triangle continues that shared ridge
-        // to the tapered tip. The non-planar mid makes the cross-section fold
-        // and catches light differently on each side.
+        vec3 midC = grassBladePoint(rootC,rootPoint,up,tangent,lateral,h,.5,phase,stiffness,1.0,arch);
+        vec3 tip = grassBladePoint(rootC,rootPoint,up,tangent,lateral,h,1.0,phase,stiffness,1.0,arch);
+        float twist = mix(-.05,.10,rnd)*(.6+.4*rndW)*h;
+        vec3 midL = midC - lateral*(width*.52) + tangent*twist;
+        vec3 midR = midC + lateral*(width*.52) - tangent*(twist*.55);
+        if (corner == 0 || corner == 3) { p = rootL; bladeCoord = vec4(-1.0,0.0,bladeCoord.z,0.0); }
+        else if (corner == 1) { p = rootR; bladeCoord = vec4(1.0,0.0,bladeCoord.z,0.0); }
+        else if (corner == 2 || corner == 4 || corner == 7) { p = midR; bladeCoord = vec4(1.0,.5,bladeCoord.z,0.0); }
+        else if (corner == 5 || corner == 6) { p = midL; bladeCoord = vec4(-1.0,.5,bladeCoord.z,0.0); }
+        else { p = tip; bladeCoord = vec4(0.0,1.0,bladeCoord.z,0.0); }
+        t = bladeCoord.y;
+    } else if (blade == 1) {
+        // One narrow triangle. At a few millimetres wide with a bent tip its
+        // straight chord edges are invisible; the fragment profile carves
+        // the remaining taper. It is the tuft's varied second blade.
         vec2 lateralRoot = side2*width;
         vec3 rootL = grassFoot(rootPoint,up,center-lateralRoot);
         vec3 rootC = grassFoot(rootPoint,up,center);
         vec3 rootR = grassFoot(rootPoint,up,center+lateralRoot);
-        vec3 mid = grassBladePoint(rootC,rootPoint,up,tangent,lateral,h,.52,phase,stiffness);
-        vec3 tip = grassBladePoint(rootC,rootPoint,up,tangent,lateral,h,1.0,phase,stiffness);
-        if (corner == 0) p = rootL;
-        else if (corner == 1 || corner == 3) p = rootR;
-        else if (corner == 2 || corner == 4) p = mid;
-        else p = tip;
-        t = corner == 2 || corner == 4 ? .52 : corner == 5 ? 1.0 : 0.0;
-    } else {
-        vec2 lateralRoot = side2*width*.82;
-        vec3 rootL = grassFoot(rootPoint,up,center-lateralRoot);
-        vec3 rootC = grassFoot(rootPoint,up,center);
-        vec3 rootR = grassFoot(rootPoint,up,center+lateralRoot);
-        vec3 tip = grassBladePoint(rootC,rootPoint,up,tangent,lateral,h,1.0,phase,stiffness);
+        vec3 tip = grassBladePoint(rootC,rootPoint,up,tangent,lateral,h,1.0,phase,stiffness,.85,arch);
         p = corner == 0 ? rootL : corner == 1 ? rootR : tip;
-        t = corner == 2 ? 1.0 : 0.0;
+        bladeCoord = vec4(corner == 0 ? -1.0 : corner == 1 ? 1.0 : 0.0,
+                          corner == 2 ? 1.0 : 0.0, bladeCoord.z, 0.0);
+        t = bladeCoord.y;
+    } else {
+        // Short young blade: narrowest and most upright (least bend), so a
+        // tuft mixes a soft low shoot between its taller blades.
+        vec2 lateralRoot = side2*width;
+        vec3 rootL = grassFoot(rootPoint,up,center-lateralRoot);
+        vec3 rootC = grassFoot(rootPoint,up,center);
+        vec3 rootR = grassFoot(rootPoint,up,center+lateralRoot);
+        vec3 tip = grassBladePoint(rootC,rootPoint,up,tangent,lateral,h,1.0,phase,stiffness,.5,arch*.4);
+        p = corner == 0 ? rootL : corner == 1 ? rootR : tip;
+        bladeCoord = vec4(corner == 0 ? -1.0 : corner == 1 ? 1.0 : 0.0,
+                          corner == 2 ? 1.0 : 0.0, bladeCoord.z, 0.0);
+        t = bladeCoord.y;
     }
 
     if (!isClutter && !fern) {
-        float bladeShade = mix(.80,1.22,rnd);
-        float heightShade = mix(.62,1.38,smoothstep(0.0,1.0,t));
-        tint = style.rgb*bladeShade*heightShade*mix(.86,1.14,grassFract(phase*.29+.5));
+        // Per-blade brightness only. The root-to-tip biology gradient (dark
+        // roots, greener/straw tips) now lives in the fragment shader, where
+        // it can follow the blade profile instead of interpolating flatly
+        // across each coarse triangle.
+        float bladeShade = mix(.82,1.18,rnd);
+        tint = style.rgb*bladeShade*mix(.88,1.12,grassFract(phase*.29+.5));
     }
+    vBlade = bladeCoord;
     // Grass tint is already sun/shade weighted by the compute pass. Match the
     // scene exposure for frost so sunlit snow does not inherit the much darker
     // blade albedo, while a night/dawn meadow still stays subdued.
     float snow = weatherSnowCover(p,vec3(0,1,0));
     if (p.y > altitudeSnowFloor) {
         // Resolve the blended zone at the stable root, not at the displaced
-        // tip. The tip still uses its own elevation so a blade crossing the
-        // snowline whitens from the top down. Lowland grass skips the biome
-        // field entirely.
-        BiomeZone zone = worldBiomeZone(root.xz,view.world.x);
+        // tip (the zone resolved above for blade aspect). The tip still uses
+        // its own elevation so a blade crossing the snowline whitens from
+        // the top down.
         float snowline = altitudeSnowline(zone.primary,zone.secondary,zone.overlap);
         snow = max(snow,altitudeSnowSurface(p.y,snowline,vec3(0,1,0),1.0));
     }
